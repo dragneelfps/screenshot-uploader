@@ -1,0 +1,17 @@
+# Build output
+/build/
+/bin/
+*.exe
+*.test
+*.out
+
+# Local OAuth credentials
+.env
+.env.*
+client_secret*.json
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
