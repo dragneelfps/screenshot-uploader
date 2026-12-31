@@ -80,6 +80,22 @@ pub async fn disconnect_config(service: State<'_, Arc<Service>>, id: String) -> 
 }
 
 #[tauri::command]
+pub async fn set_steam_enabled(
+    service: State<'_, Arc<Service>>,
+    enabled: bool,
+) -> Result<(), String> {
+    service.set_steam_enabled(enabled).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn set_steam_user(
+    service: State<'_, Arc<Service>>,
+    user_id: String,
+) -> Result<(), String> {
+    service.set_steam_user(&user_id).await.map_err(text_error)
+}
+
+#[tauri::command]
 pub async fn pick_folder() -> Option<String> {
     rfd::AsyncFileDialog::new()
         .set_title("Choose a folder to watch")

@@ -57,7 +57,10 @@ impl From<OAuthError> for DriveError {
 #[derive(Debug, Clone)]
 pub struct UploadRequest {
     pub local_path: PathBuf,
-    pub relative_path: String,
+    /// Path below the configured Drive root. Ordinary folders use the local
+    /// relative path; Steam maps `<AppID>/screenshots/<file>` to
+    /// `<Game Name> [AppID]/<file>`.
+    pub remote_relative_path: String,
     pub remote_root: String,
     pub remote_file_id: String,
 }
@@ -127,14 +130,14 @@ impl DriveClient {
             });
         }
         let size = metadata.len();
-        let normalized = request.relative_path.replace('\\', "/");
+        let normalized = request.remote_relative_path.replace('\\', "/");
         let (dir, name) = match normalized.rsplit_once('/') {
             Some((dir, name)) => (dir, name),
             None => ("", normalized.as_str()),
         };
         if name.is_empty() {
             return Err(DriveError::Permanent {
-                message: format!("invalid relative path: {}", request.relative_path),
+                message: format!("invalid relative path: {}", request.remote_relative_path),
                 status: None,
             });
         }

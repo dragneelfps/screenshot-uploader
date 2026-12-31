@@ -17,6 +17,7 @@ const SKIPPED_DIRS: &[&str] = &[".git", ".hg", ".svn", "node_modules"];
 pub struct FileFilter {
     extensions: HashSet<String>,
     excludes: Vec<Pattern>,
+    steam: bool,
 }
 
 impl FileFilter {
@@ -32,6 +33,7 @@ impl FileFilter {
                 .iter()
                 .filter_map(|pattern| Pattern::new(pattern).ok())
                 .collect(),
+            steam: cfg.steam,
         }
     }
 
@@ -45,6 +47,9 @@ impl FileFilter {
         }
         let base = relative.rsplit('/').next().unwrap_or(relative);
         if is_dir {
+            if self.steam {
+                return crate::steam::is_layout_directory(relative);
+            }
             if SKIPPED_DIRS.contains(&base) {
                 return false;
             }
@@ -52,6 +57,9 @@ impl FileFilter {
                 .excludes
                 .iter()
                 .any(|pattern| pattern.matches(relative));
+        }
+        if self.steam && !crate::steam::is_screenshot_file(relative) {
+            return false;
         }
         let ext = Path::new(relative)
             .extension()
@@ -223,6 +231,7 @@ mod tests {
             exclude_patterns: vec!["private/*".into(), "*.draft.png".into()],
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            steam: false,
         }
     }
 
@@ -237,6 +246,26 @@ mod tests {
         assert!(!filter.matches(".hidden/photo.png", false));
         assert!(filter.matches("nested", true));
         assert!(!filter.matches("node_modules", true));
+    }
+
+    #[test]
+    fn steam_filter_accepts_only_screenshot_layouts() {
+        let mut cfg = config();
+        cfg.steam = true;
+        cfg.include_extensions = vec![".jpg".into(), ".png".into()];
+        cfg.exclude_patterns.clear();
+        let filter = FileFilter::new(&cfg);
+        assert!(filter.matches("730", true));
+        assert!(filter.matches("730/screenshots", true));
+        assert!(filter.matches("730/screenshots/sub", true));
+        assert!(!filter.matches("730/other", true));
+        assert!(!filter.matches("steamapps", true));
+
+        assert!(filter.matches("730/screenshots/20260101_1.jpg", false));
+        assert!(filter.matches("730/screenshots/sub/20260101_1.png", false));
+        assert!(!filter.matches("730/screenshots/notes.txt", false));
+        assert!(!filter.matches("730/other/20260101_1.jpg", false));
+        assert!(!filter.matches("steamapps/appmanifest_730.acf", false));
     }
 
     #[test]

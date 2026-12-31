@@ -2,7 +2,7 @@
 
 A cross-platform desktop app that watches folders for new images and uploads them to Google Drive. The desktop backend is written in Rust with Tauri 2, and the interface is built with Svelte 5 and TypeScript.
 
-This branch (`migration/rust`) contains the Rust/Tauri migration. The previous Go/Fyne implementation is preserved on `main`.
+The previous Go/Fyne implementation is preserved in Git history (commit `820d84b`). The Steam integration is developed on `feature/steam-screenshots`.
 
 ## Features
 
@@ -13,6 +13,7 @@ This branch (`migration/rust`) contains the Rust/Tauri migration. The previous G
 - Creates nested Google Drive folders and uploads with Drive resumable sessions.
 - Retries network failures, rate limits, and server errors with exponential backoff.
 - Supports multiple folder configurations, each with its own Google account token.
+- One-click **Enable Upload for Steam Screenshots** integration that finds the Steam installation, account, and game names automatically.
 - Ships one application-owned OAuth client, so users only sign in and never enter credentials.
 - Stores per-user OAuth tokens in the OS keychain, with an owner-protected file fallback.
 - Runs in the system tray; closing the window keeps uploads running.
@@ -127,6 +128,27 @@ Start hidden in the tray with `--background`. Release builds use the Windows GUI
 
 The status card shows queued, uploading, waiting-to-retry, failed, and uploaded counts plus the latest error. **Retry queue** requeues failed or waiting jobs.
 
+## Steam Screenshots
+
+The Steam card is a one-click integration separate from ordinary folders. Turn on **Enable Upload for Steam Screenshots** and the Rust backend:
+
+1. Finds Steam automatically from the Windows registry (`HKCU\Software\Valve\Steam\SteamPath`, `HKLM\...\Valve\Steam\InstallPath`), `Program Files` locations, or standard macOS/Linux Steam directories.
+2. Finds the user's screenshot folder at `Steam/userdata/<AccountID>/760/remote` and maps SteamID64 entries in `config/loginusers.vdf` to the correct account ID.
+3. Selects the only account automatically, or the most recently used account (`MostRecent` / `AutoLogin` / latest login timestamp). If multiple accounts remain ambiguous, the card shows an account chooser.
+4. Watches only paths shaped like `<AppID>/screenshots/<image>` and ignores other Steam files.
+5. Resolves game names from installed `appmanifest_<AppID>.acf` files across Steam libraries, then from the public Steam Store appdetails endpoint (no API key), with `Steam App <AppID>` as the offline fallback. Successful lookups are cached in `steam_games.json`.
+6. Uploads to:
+
+   ```text
+   Steam Screenshots/<Game Name> [AppID]/<screenshot file>
+   ```
+
+   For example: `Steam Screenshots/Stardew Valley [413150]/20260101120000_1.jpg`.
+
+The integration reuses a working Google Drive token from an existing folder configuration when possible, so enabling Steam normally does not require another sign-in. Otherwise the Steam card offers **Connect Google Drive**. Disabling Steam pauses its watcher and keeps queued jobs and existing Drive files.
+
+The repository includes `C:\Program Files (x86)\Steam\userdata\181608701\760`-style layouts in its unit tests and defaults the integration parent to `Steam Screenshots`.
+
 ## Data locations
 
 | Platform | Configuration | Database and logs |
@@ -135,7 +157,7 @@ The status card shows queued, uploading, waiting-to-retry, failed, and uploaded 
 | macOS | `~/Library/Application Support/screenshot-uploader/config.json` | `~/Library/Caches/screenshot-uploader/` |
 | Linux | `${XDG_CONFIG_HOME:-~/.config}/screenshot-uploader/config.json` | `${XDG_CACHE_HOME:-~/.cache}/screenshot-uploader/` |
 
-The Rust version reads the same configuration and queue schema as the Go baseline. Existing OAuth tokens using the Go `expiry` field are also accepted; the legacy `google` configuration fields are used only when no environment or build-time credentials exist.
+The Rust version reads the same queue schema as the Go baseline. Configuration schema version 2 adds a `steam` section; version 1 files migrate in memory without losing existing folders. Existing OAuth tokens using the Go `expiry` field are also accepted; the legacy `google` configuration fields are used only when no environment or build-time credentials exist.
 
 Per-user tokens are stored under the service name `screenshot-uploader` in Windows Credential Manager, macOS Keychain, or Linux Secret Service. If unavailable, they fall back to `tokens/` in the config directory and the UI shows a warning. Logs rotate in `logs/app.log`.
 
@@ -162,6 +184,7 @@ Key modules in `src-tauri/src`:
 | `service.rs` | Configuration operations, reload orchestration, status views |
 | `engine.rs` | Watchers, reconciliation, workers, retries |
 | `drive.rs` | Google Drive REST calls and folder/upload handling |
+| `steam.rs` | Steam discovery, VDF parsing, account selection, game-name resolution and Steam path mapping |
 | `oauth.rs` | Loopback + PKCE OAuth flow and token refresh |
 | `oauth_config.rs` | Environment / build-time / legacy credential resolution |
 | `credentials.rs` | Keychain storage and file fallback |
@@ -185,7 +208,7 @@ Local deletions and renames are not propagated to Drive. Changed content updates
 ## Tests
 
 - Svelte/TypeScript: `npm run check`.
-- Rust: 20 unit/integration tests covering configuration migration and validation, credential fallback, OAuth credential precedence, token format compatibility, Drive error classification, file filters and hashing, queue lifecycle/recovery, and recursive runtime watching of a new nested image.
+- Rust: 29 unit/integration tests covering configuration migration and validation, credential fallback, OAuth credential precedence, token format compatibility, Drive error classification, file filters and hashing, queue lifecycle/recovery, recursive runtime watching of a new nested image, and Steam account/VDF/library/game-name/path handling.
 - Clippy is clean with warnings denied.
 - Release build script verified with test OAuth credentials embedded in the binary.
 
@@ -198,7 +221,8 @@ Implemented in this migration:
 - Rust/Tauri backend, Svelte UI, tray, background operation.
 - Bundled OAuth client, per-user keychain tokens, Drive upload and retries.
 - Recursive watching, reconciliation, persistent queue, launch at login, single instance.
-- Compatibility with the existing config and queue formats.
+- One-click Steam Screenshots integration with account/auto-discovery and per-game Drive folders.
+- Compatibility with the existing config and queue formats; schema v2 adds Steam settings.
 
 Not yet implemented:
 

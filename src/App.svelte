@@ -5,6 +5,7 @@
   import Icon from "./lib/Icon.svelte";
   import ConfigModal from "./lib/ConfigModal.svelte";
   import ConfigCard from "./lib/ConfigCard.svelte";
+  import SteamCard from "./lib/SteamCard.svelte";
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
   import ConnectOverlay from "./lib/ConnectOverlay.svelte";
 
@@ -24,6 +25,7 @@
   let connecting = $state<{ id: string; name: string } | null>(null);
   let autostart = $state(false);
   let autostartBusy = $state(false);
+  let steamBusy = $state(false);
   let pending = $state<Record<string, boolean>>({});
   let toasts = $state<Toast[]>([]);
 
@@ -32,13 +34,28 @@
   let toastSeq = 0;
   let pollTimer: number | undefined;
 
-  const totalEnabled = $derived(status?.configs.filter((view) => view.config.enabled).length ?? 0);
-  const totalConnected = $derived(status?.configs.filter((view) => view.authReady).length ?? 0);
-  const uploading = $derived(status?.configs.reduce((sum, view) => sum + view.queue.uploading, 0) ?? 0);
-  const waiting = $derived(
-    status?.configs.reduce((sum, view) => sum + view.queue.queued + view.queue.retryWait, 0) ?? 0,
+  const steamActive = $derived(status?.steam.enabled ?? false);
+  const totalEnabled = $derived(
+    (status?.configs.filter((view) => view.config.enabled).length ?? 0) + (steamActive ? 1 : 0),
   );
-  const failed = $derived(status?.configs.reduce((sum, view) => sum + view.queue.failed, 0) ?? 0);
+  const totalConnected = $derived(
+    (status?.configs.filter((view) => view.authReady).length ?? 0) +
+      (steamActive && status?.steam.authReady ? 1 : 0),
+  );
+  const uploading = $derived(
+    (status?.configs.reduce((sum, view) => sum + view.queue.uploading, 0) ?? 0) +
+      (steamActive ? (status?.steam.queue.uploading ?? 0) : 0),
+  );
+  const waiting = $derived(
+    (status?.configs.reduce((sum, view) => sum + view.queue.queued + view.queue.retryWait, 0) ?? 0) +
+      (steamActive ? (status?.steam.queue.queued ?? 0) + (status?.steam.queue.retryWait ?? 0) : 0),
+  );
+  const failed = $derived(
+    (status?.configs.reduce((sum, view) => sum + view.queue.failed, 0) ?? 0) +
+      (steamActive ? (status?.steam.queue.failed ?? 0) : 0),
+  );
+  const steamConfigId = $derived(status?.steam.configId ?? null);
+  const steamPending = $derived(steamBusy || (steamConfigId ? (pending[steamConfigId] ?? false) : false));
 
   async function refresh(silent = true) {
     const seq = ++fetchSeq;
@@ -132,26 +149,33 @@
     }
   }
 
-  async function retryConfig(view: ConfigView) {
-    const id = view.config.id;
+  function retryConfig(view: ConfigView) {
+    void retryTarget(view.config.id, view.config.name);
+  }
+
+  async function retryTarget(id: string, name: string) {
     if (pending[id]) return;
     setPending(id, true);
     try {
       await api.retryConfig(id);
       await refresh(true);
-      notify("info", `Retrying queued uploads for “${view.config.name}”.`);
+      notify("info", `Retrying queued uploads for “${name}”.`);
     } catch (err) {
-      notify("error", `Could not retry “${view.config.name}”: ${errorMessage(err)}`, 8000);
+      notify("error", `Could not retry “${name}”: ${errorMessage(err)}`, 8000);
     } finally {
       setPending(id, false);
     }
   }
 
-  async function connectConfig(view: ConfigView) {
+  function connectConfig(view: ConfigView) {
+    void connectTarget(view.config.id, view.config.name);
+  }
+
+  async function connectTarget(id: string, name: string) {
     if (connecting) return;
-    connecting = { id: view.config.id, name: view.config.name };
+    connecting = { id, name };
     try {
-      const outcome = await api.connectConfig(view.config.id);
+      const outcome = await api.connectConfig(id);
       await refresh(true);
       if (outcome.usedFallback) {
         notify(
@@ -160,10 +184,10 @@
           11000,
         );
       } else {
-        notify("success", `“${view.config.name}” is connected to Google Drive.`);
+        notify("success", `“${name}” is connected to Google Drive.`);
       }
     } catch (err) {
-      notify("error", `Could not connect “${view.config.name}”: ${errorMessage(err)}`, 12000);
+      notify("error", `Could not connect “${name}”: ${errorMessage(err)}`, 12000);
     } finally {
       connecting = null;
       await refresh(true);
@@ -187,19 +211,75 @@
   }
 
   function askDisconnect(view: ConfigView) {
+    askDisconnectTarget(view.config.id, view.config.name);
+  }
+
+  function askDisconnectTarget(id: string, name: string) {
     confirmState = {
-      title: `Disconnect “${view.config.name}”?`,
+      title: `Disconnect “${name}”?`,
       message:
         "New images will wait in the queue until this folder is reconnected. Files already in Google Drive are not changed.",
       confirmLabel: "Disconnect",
       danger: false,
       action: async () => {
-        await api.disconnectConfig(view.config.id);
+        await api.disconnectConfig(id);
         confirmState = null;
         await refresh(true);
-        notify("info", `Disconnected “${view.config.name}”.`);
+        notify("info", `Disconnected “${name}”.`);
       },
     };
+  }
+
+  async function toggleSteam(enabled: boolean) {
+    if (steamBusy) return;
+    steamBusy = true;
+    try {
+      await api.setSteamEnabled(enabled);
+      await refresh(true);
+      if (!enabled) {
+        notify("info", "Steam Screenshots uploads paused. Queued screenshots are kept.");
+      } else if (status?.steam.needsAccount) {
+        notify("info", "Steam Screenshots enabled. Choose which Steam account to use.");
+      } else {
+        notify("success", "Steam Screenshots enabled. New screenshots will upload automatically.");
+      }
+    } catch (err) {
+      notify("error", `Could not update Steam integration: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      steamBusy = false;
+    }
+  }
+
+  async function selectSteamAccount(userId: string) {
+    if (steamBusy) return;
+    steamBusy = true;
+    try {
+      await api.setSteamUser(userId);
+      await refresh(true);
+      const account = status?.steam.selectedAccountName ?? userId;
+      notify("success", `Using Steam account ${account}.`);
+    } catch (err) {
+      notify("error", `Could not select Steam account: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      steamBusy = false;
+    }
+  }
+
+  function connectSteam() {
+    const id = status?.steam.configId;
+    if (id) void connectTarget(id, "Steam Screenshots");
+  }
+
+  function retrySteam() {
+    const id = status?.steam.configId;
+    if (id) void retryTarget(id, "Steam Screenshots");
+  }
+
+  function disconnectSteam() {
+    const id = status?.steam.configId;
+    if (id) askDisconnectTarget(id, "Steam Screenshots");
   }
 
   async function toggleAutostart(enabled: boolean) {
@@ -317,6 +397,18 @@
         </div>
       </section>
 
+      <SteamCard
+        steam={status.steam}
+        oauthConfigured={status.oauthConfigured}
+        pending={steamPending}
+        disabled={connecting !== null}
+        onToggle={(enabled) => void toggleSteam(enabled)}
+        onSelectAccount={(userId) => void selectSteamAccount(userId)}
+        onConnect={connectSteam}
+        onDisconnect={disconnectSteam}
+        onRetry={retrySteam}
+      />
+
       {#if status.configs.length === 0}
         <section class="empty-state">
           <div class="empty-art" aria-hidden="true">
@@ -324,10 +416,14 @@
             <div class="empty-arrow"><span></span><Icon name="upload" size={19} /></div>
             <div class="empty-cloud"><Icon name="drive" size={32} strokeWidth={1.5} /></div>
           </div>
-          <h2>No folders are being watched yet</h2>
-          <p>Add a folder of screenshots or images. Anything new, including images in nested folders, is uploaded to Google Drive automatically.</p>
+          <h2>{status.steam.enabled ? "Steam screenshots are handled separately" : "No custom folders are being watched yet"}</h2>
+          <p>
+            {status.steam.enabled
+              ? "Steam screenshots upload automatically to their own Drive folder. Add a folder here if you also want to upload other images."
+              : "Add a folder of screenshots or images. Anything new, including images in nested folders, is uploaded to Google Drive automatically."}
+          </p>
           <button class="button primary large-button" type="button" onclick={() => openConfig(null)}>
-            <Icon name="plus" size={18} strokeWidth={2.1} /> Add your first folder
+            <Icon name="plus" size={18} strokeWidth={2.1} /> {status.steam.enabled ? "Add another folder" : "Add your first folder"}
           </button>
           <div class="empty-steps">
             <span><b>1</b> Choose a folder</span>

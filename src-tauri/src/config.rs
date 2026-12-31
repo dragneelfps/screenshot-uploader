@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const PROVIDER_GOOGLE_DRIVE: &str = "google-drive";
+pub const DEFAULT_STEAM_REMOTE_ROOT: &str = "Steam Screenshots";
 
 pub fn default_extensions() -> Vec<String> {
     [
@@ -24,6 +25,31 @@ fn now() -> DateTime<Utc> {
 
 fn default_version() -> u32 {
     SCHEMA_VERSION
+}
+
+fn default_steam_remote_root() -> String {
+    DEFAULT_STEAM_REMOTE_ROOT.to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SteamSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default = "default_steam_remote_root")]
+    pub remote_root: String,
+}
+
+impl Default for SteamSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user_id: None,
+            remote_root: default_steam_remote_root(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +79,9 @@ pub struct Config {
     pub created_at: DateTime<Utc>,
     #[serde(default = "now")]
     pub updated_at: DateTime<Utc>,
+    /// True only on the in-memory synthetic configuration used for Steam.
+    #[serde(skip)]
+    pub steam: bool,
 }
 
 fn default_provider() -> String {
@@ -83,6 +112,8 @@ pub struct Settings {
     pub google: GoogleOAuth,
     #[serde(default)]
     pub configurations: Vec<Config>,
+    #[serde(default)]
+    pub steam: SteamSettings,
     #[serde(default = "now")]
     pub updated_at: DateTime<Utc>,
 }
@@ -93,6 +124,7 @@ impl Default for Settings {
             version: SCHEMA_VERSION,
             google: GoogleOAuth::default(),
             configurations: Vec::new(),
+            steam: SteamSettings::default(),
             updated_at: now(),
         }
     }
@@ -118,17 +150,23 @@ impl ConfigStore {
             fs::read(&path).with_context(|| format!("read configuration {}", path.display()))?;
         let mut settings: Settings = serde_json::from_slice(&bytes)
             .with_context(|| format!("decode configuration {}", path.display()))?;
-        if settings.version == 0 {
-            settings.version = SCHEMA_VERSION;
-        }
         if settings.version > SCHEMA_VERSION {
             bail!(
                 "configuration version {} is newer than this application supports ({SCHEMA_VERSION})",
                 settings.version
             );
         }
+        if settings.version < SCHEMA_VERSION {
+            settings.version = SCHEMA_VERSION;
+        }
         for cfg in &mut settings.configurations {
             normalize_config(cfg).with_context(|| format!("invalid configuration {}", cfg.id))?;
+        }
+        if settings.steam.remote_root.trim().is_empty() {
+            settings.steam.remote_root = default_steam_remote_root();
+        } else {
+            settings.steam.remote_root = normalize_remote_root(&settings.steam.remote_root)
+                .context("invalid Steam remote folder")?;
         }
         Ok(Self { path, settings })
     }
@@ -139,6 +177,29 @@ impl ConfigStore {
 
     pub fn google_oauth(&self) -> GoogleOAuth {
         self.settings.google.clone()
+    }
+
+    pub fn steam_settings(&self) -> SteamSettings {
+        self.settings.steam.clone()
+    }
+
+    pub fn set_steam(&mut self, mut steam: SteamSettings) -> Result<()> {
+        steam.user_id = steam
+            .user_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        steam.remote_root = if steam.remote_root.trim().is_empty() {
+            default_steam_remote_root()
+        } else {
+            normalize_remote_root(&steam.remote_root)?
+        };
+        let old = self.settings.steam.clone();
+        self.settings.steam = steam;
+        if let Err(err) = self.persist() {
+            self.settings.steam = old;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<Config> {
@@ -162,6 +223,7 @@ impl ConfigStore {
             exclude_patterns: input.exclude_patterns.unwrap_or_default(),
             created_at: created,
             updated_at: created,
+            steam: false,
         };
         normalize_config(&mut cfg)?;
         validate_config(&cfg, true)?;
@@ -196,6 +258,7 @@ impl ConfigStore {
                 .unwrap_or_else(|| existing.exclude_patterns.clone()),
             created_at: existing.created_at,
             updated_at: now(),
+            steam: false,
         };
         normalize_config(&mut cfg)?;
         validate_config(&cfg, true)?;
@@ -430,6 +493,35 @@ mod tests {
         let mut bad = input(root.path());
         bad.exclude_patterns = Some(vec!["[".into()]);
         assert!(store.add(bad).is_err());
+    }
+
+    #[test]
+    fn migrates_version_one_settings_to_steam_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"google":{"clientId":"","clientSecret":""},"configurations":[],"updatedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let mut store = ConfigStore::open(&path).unwrap();
+        assert_eq!(store.settings.version, SCHEMA_VERSION);
+        assert!(!store.steam_settings().enabled);
+        assert_eq!(store.steam_settings().user_id, None);
+        assert_eq!(store.steam_settings().remote_root, "Steam Screenshots");
+
+        store
+            .set_steam(SteamSettings {
+                enabled: true,
+                user_id: Some("181608701".into()),
+                remote_root: "Steam Screenshots".into(),
+            })
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["version"], 2);
+        assert_eq!(persisted["steam"]["enabled"], true);
+        assert_eq!(persisted["steam"]["userId"], "181608701");
     }
 
     #[test]

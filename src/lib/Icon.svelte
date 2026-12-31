@@ -53,6 +53,11 @@
   {:else if name === "drive"}
     <path d="m8 3 8 0 6 10-4 7H6l-4-7Z" />
     <path d="m8 3 6 10M22 13H12M6 20l6-10" />
+  {:else if name === "gamepad"}
+    <rect x="2" y="6" width="20" height="12" rx="4" />
+    <path d="M6 12h4M8 10v4" />
+    <circle cx="15" cy="11" r="0.8" fill="currentColor" />
+    <circle cx="18" cy="13" r="0.8" fill="currentColor" />
   {:else if name === "clock"}
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7v5l3 2" />

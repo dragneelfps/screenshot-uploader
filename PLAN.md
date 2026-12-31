@@ -69,6 +69,20 @@ The SQLite schema is unchanged from the Go baseline: unique `(config_id, relativ
 - Transient failures use exponential backoff; auth failures wait longer; permanent failures require **Retry queue**.
 - Three shared workers upload concurrently. Folder creation is serialized per Drive client.
 
+### Steam Screenshots integration
+
+- Top-level `steam` settings in schema v2: `enabled`, optional `userId`, and `remoteRoot` defaulting to `Steam Screenshots`.
+- Steam discovery checks Windows registry values, `Program Files` locations, and standard macOS/Linux Steam directories.
+- `config/loginusers.vdf` uses SteamID64 keys; they are converted to 32-bit account IDs before matching `userdata/<AccountID>` folders.
+- Account selection prefers the configured ID, then a single account, then one `MostRecent`/`AutoLogin` account, then the latest login timestamp. Multiple ambiguous accounts show a chooser.
+- Enabling creates an in-memory synthetic configuration (`steam-<AccountID>`) with local root `.../760/remote`; it is never written to `config.json`.
+- The synthetic config reuses watcher, scanner, queue, retry, and worker infrastructure. Its filter accepts only `<numeric AppID>/screenshots/<image>` paths and `.jpg`/`.jpeg`/`.png`.
+- Existing Google tokens are copied to the Steam credential key when enabling or choosing an account so a second sign-in is normally unnecessary. Connecting/disconnecting Steam independently remains supported.
+- Game names resolve in order: installed app manifests across all Steam libraries → public Steam Store `appdetails` API (no key) → cached name → `Steam App <AppID>` fallback. Failed Store lookups are retried after 15 minutes.
+- Successful game-name lookups are cached in `data/steam_games.json`.
+- Upload mapping: `<AppID>/screenshots/<tail>` becomes `<Game Name> [AppID]/<tail>` under the `Steam Screenshots` Drive root. Folder names are sanitized for Drive and capped at 80 characters.
+- A dedicated Svelte Steam card provides the **Enable Upload for Steam Screenshots** one-click toggle, detected account/path, account chooser, connection controls, queue counts, and errors.
+
 ### OAuth and Google Drive
 
 - One application-owned Desktop OAuth client.
@@ -102,14 +116,15 @@ The SQLite schema is unchanged from the Go baseline: unique `(config_id, relativ
 
 Completed:
 
-- Git baseline on `main`; migration branch `migration/rust`.
+- Git baseline `main` (Rust/Tauri), `migration/rust` reference branch, and `feature/steam-screenshots` integration branch.
 - Rust backend modules, Svelte UI, Tauri tray/single-instance/autostart.
 - Rust-native watcher, scanner, queue, workers, OAuth, Drive client.
-- Existing config/token compatibility.
-- Unit/integration tests (20 passing), Clippy clean, Svelte check clean.
+- Steam Screenshots integration: discovery, account selection, VDF parsing, game-name resolution/cache, synthetic watcher, Drive game folders, one-click Svelte card.
+- Existing config/token compatibility; schema v2 migration adds Steam settings.
+- Unit/integration tests, Clippy clean, Svelte check clean.
 - Windows debug and release builds verified.
 - Build-time OAuth injection verified with test credentials.
-- Isolated smoke tests for empty state, folder status, watcher discovery, and embedded OAuth source.
+- Isolated smoke tests for empty state, folder status, watcher discovery, embedded OAuth source, and real Steam account/path discovery.
 
 Follow-up:
 
@@ -147,3 +162,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 6. Multiple configurations operate independently with separate account tokens.
 7. End users never enter API keys or OAuth client credentials.
 8. Existing Go user configuration and queue data remain readable.
+9. Enabling Steam Screenshots automatically finds the Steam account and routes each screenshot to `Steam Screenshots/<Game Name> [AppID]/`.

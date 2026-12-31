@@ -18,6 +18,7 @@ use crate::credentials::CredentialStore;
 use crate::drive::{DriveClient, DriveError, UploadRequest};
 use crate::files::{self, FileFilter};
 use crate::oauth_config;
+use crate::steam::{self, GameNameResolver};
 use crate::store::{Job, UploadStore};
 
 const WORKER_COUNT: usize = 3;
@@ -84,16 +85,24 @@ pub struct Engine {
     store: Arc<UploadStore>,
     credentials: Arc<CredentialStore>,
     http: Client,
+    steam_games: Arc<GameNameResolver>,
     shared: Arc<Shared>,
     runtime: AsyncMutex<Option<Runtime>>,
 }
 
 impl Engine {
-    pub fn new(store: Arc<UploadStore>, credentials: Arc<CredentialStore>, http: Client) -> Self {
+    pub fn new(
+        store: Arc<UploadStore>,
+        credentials: Arc<CredentialStore>,
+        http: Client,
+        steam_cache_path: PathBuf,
+    ) -> Self {
+        let steam_games = Arc::new(GameNameResolver::new(http.clone(), steam_cache_path));
         Self {
             store,
             credentials,
             http,
+            steam_games,
             shared: Arc::new(Shared::new()),
             runtime: AsyncMutex::new(None),
         }
@@ -197,8 +206,18 @@ impl Engine {
             let active_ids = active_ids.clone();
             let shared = self.shared.clone();
             let cancel = cancel.clone();
+            let steam_games = self.steam_games.clone();
             handles.push(tokio::spawn(async move {
-                worker_loop(store, providers, config_map, active_ids, shared, cancel).await;
+                worker_loop(
+                    store,
+                    providers,
+                    config_map,
+                    active_ids,
+                    shared,
+                    cancel,
+                    steam_games,
+                )
+                .await;
             }));
         }
 
@@ -506,6 +525,7 @@ async fn worker_loop(
     active_ids: Vec<String>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
+    steam_games: Arc<GameNameResolver>,
 ) {
     loop {
         if cancel.is_cancelled() {
@@ -513,7 +533,17 @@ async fn worker_loop(
         }
         match store.claim_next(&active_ids, Utc::now()) {
             Ok(Some(job)) => {
-                if process_job(&store, &providers, &configs, &shared, &cancel, &job).await {
+                if process_job(
+                    &store,
+                    &providers,
+                    &configs,
+                    &shared,
+                    &cancel,
+                    &steam_games,
+                    &job,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -542,6 +572,7 @@ async fn process_job(
     configs: &HashMap<String, Config>,
     shared: &Shared,
     cancel: &CancellationToken,
+    steam_games: &GameNameResolver,
     job: &Job,
 ) -> bool {
     if cancel.is_cancelled() {
@@ -581,10 +612,38 @@ async fn process_job(
         return false;
     };
 
-    tracing::info!(path = %job.relative_path, config = %job.config_id, attempt = job.attempts, "uploading");
+    let remote_relative_path = if config.steam {
+        let Some((app_id, _)) = steam::parse_screenshot_path(&job.relative_path) else {
+            let message = format!("invalid Steam screenshot path: {}", job.relative_path);
+            let _ = store.mark_failed(job, &message);
+            shared.set_error(&job.config_id, message.clone());
+            tracing::error!(path = %job.local_path, error = %message, "upload failed permanently");
+            return false;
+        };
+        // Name resolution is cached and never blocks the watcher or other workers.
+        let game_name = steam_games.resolve(app_id).await;
+        match steam::remote_relative_path(game_name.as_deref(), app_id, &job.relative_path) {
+            Some(path) => path,
+            None => {
+                let message = format!("could not map Steam screenshot path: {}", job.relative_path);
+                let _ = store.mark_failed(job, &message);
+                shared.set_error(&job.config_id, message);
+                return false;
+            }
+        }
+    } else {
+        job.relative_path.clone()
+    };
+    tracing::info!(
+        path = %job.relative_path,
+        remote = %remote_relative_path,
+        config = %job.config_id,
+        attempt = job.attempts,
+        "uploading"
+    );
     let request = UploadRequest {
         local_path: local_path.clone(),
-        relative_path: job.relative_path.clone(),
+        remote_relative_path,
         remote_root: config.remote_root.clone(),
         remote_file_id: job.remote_file_id.clone(),
     };
@@ -661,7 +720,12 @@ mod tests {
         let state = tempdir().unwrap();
         let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
         let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
-        let engine = Engine::new(store.clone(), credentials, Client::new());
+        let engine = Engine::new(
+            store.clone(),
+            credentials,
+            Client::new(),
+            state.path().join("steam_games.json"),
+        );
         let now = Utc::now();
         let config = Config {
             id: "cfg".into(),
@@ -674,6 +738,7 @@ mod tests {
             exclude_patterns: vec![],
             created_at: now,
             updated_at: now,
+            steam: false,
         };
         engine
             .reload(&[config], &GoogleOAuth::default())

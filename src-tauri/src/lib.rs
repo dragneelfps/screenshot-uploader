@@ -9,6 +9,7 @@ mod oauth;
 mod oauth_config;
 mod paths;
 mod service;
+mod steam;
 mod store;
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use tauri::{Manager, WindowEvent};
 use crate::commands::{
     WindowState, add_config, connect_config, delete_config, disconnect_config, get_autostart,
     get_status, open_log, pick_folder, quit_app, retry_config, set_autostart, set_enabled,
-    show_main_window, update_config,
+    set_steam_enabled, set_steam_user, show_main_window, update_config,
 };
 use crate::paths::AppPaths;
 use crate::service::Service;
@@ -87,6 +88,8 @@ pub fn run() {
             retry_config,
             connect_config,
             disconnect_config,
+            set_steam_enabled,
+            set_steam_user,
             pick_folder,
             open_log,
             get_autostart,

@@ -40,10 +40,37 @@ export interface ConfigView {
   queue: QueueStats;
 }
 
+export interface SteamAccount {
+  id: string;
+  accountName: string;
+  personaName: string;
+  mostRecent: boolean;
+}
+
+export interface SteamView {
+  enabled: boolean;
+  available: boolean;
+  needsAccount: boolean;
+  installationPath: string | null;
+  screenshotsPath: string | null;
+  accounts: SteamAccount[];
+  selectedUserId: string | null;
+  selectedAccountName: string | null;
+  remoteRoot: string;
+  configId: string | null;
+  connected: boolean;
+  authReady: boolean;
+  watcherActive: boolean;
+  runtimeError: string | null;
+  discoveryError: string | null;
+  queue: QueueStats;
+}
+
 export interface AppStatus {
   running: boolean;
   oauthConfigured: boolean;
   configs: ConfigView[];
+  steam: SteamView;
 }
 
 export interface ConnectOutcome {
