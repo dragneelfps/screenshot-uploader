@@ -1,0 +1,116 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
+
+use crate::config::{Config, ConfigInput};
+use crate::service::{AppStatus, ConnectOutcome, Service};
+
+#[derive(Default)]
+pub struct WindowState {
+    pub quitting: AtomicBool,
+    pub tray_available: AtomicBool,
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn text_error(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+#[tauri::command]
+pub fn get_status(service: State<'_, Arc<Service>>) -> Result<AppStatus, String> {
+    service.status().map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn add_config(
+    service: State<'_, Arc<Service>>,
+    input: ConfigInput,
+) -> Result<Config, String> {
+    service.add_config(input).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn update_config(
+    service: State<'_, Arc<Service>>,
+    id: String,
+    input: ConfigInput,
+) -> Result<Config, String> {
+    service.update_config(&id, input).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn set_enabled(
+    service: State<'_, Arc<Service>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    service.set_enabled(&id, enabled).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn delete_config(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
+    service.delete_config(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn retry_config(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
+    service.retry_config(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn connect_config(
+    service: State<'_, Arc<Service>>,
+    id: String,
+) -> Result<ConnectOutcome, String> {
+    service.connect(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn disconnect_config(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
+    service.disconnect(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn pick_folder() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Choose a folder to watch")
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn open_log(service: State<'_, Arc<Service>>) -> Result<(), String> {
+    open::that(&service.paths.log_file).map_err(text_error)
+}
+
+#[tauri::command]
+pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(text_error)
+}
+
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable().map_err(text_error)?;
+    } else {
+        manager.disable().map_err(text_error)?;
+    }
+    manager.is_enabled().map_err(text_error)
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle, state: State<'_, WindowState>) {
+    state.quitting.store(true, Ordering::SeqCst);
+    app.exit(0);
+}

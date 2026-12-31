@@ -1,0 +1,57 @@
+export interface Config {
+  id: string;
+  name: string;
+  localRoot: string;
+  provider: string;
+  remoteRoot: string;
+  enabled: boolean;
+  includeExtensions: string[];
+  excludePatterns: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConfigInput {
+  name: string;
+  localRoot: string;
+  remoteRoot: string;
+  enabled: boolean;
+  includeExtensions: string[];
+  excludePatterns: string[];
+}
+
+export interface QueueStats {
+  queued: number;
+  uploading: number;
+  uploaded: number;
+  retryWait: number;
+  failed: number;
+  canceled: number;
+  lastError: string | null;
+  lastSuccess: string | null;
+}
+
+export interface ConfigView {
+  config: Config;
+  connected: boolean;
+  authReady: boolean;
+  watcherActive: boolean;
+  runtimeError: string | null;
+  queue: QueueStats;
+}
+
+export interface AppStatus {
+  running: boolean;
+  oauthConfigured: boolean;
+  configs: ConfigView[];
+}
+
+export interface ConnectOutcome {
+  usedFallback: boolean;
+}
+
+export interface Toast {
+  id: number;
+  kind: "success" | "error" | "warning" | "info";
+  message: string;
+}

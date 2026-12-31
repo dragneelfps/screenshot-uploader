@@ -1,0 +1,709 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use chrono::{Duration as ChronoDuration, Utc};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
+use reqwest::Client;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, GoogleOAuth};
+use crate::credentials::CredentialStore;
+use crate::drive::{DriveClient, DriveError, UploadRequest};
+use crate::files::{self, FileFilter};
+use crate::oauth_config;
+use crate::store::{Job, UploadStore};
+
+const WORKER_COUNT: usize = 3;
+const DEBOUNCE: Duration = Duration::from_millis(800);
+const STABILITY_WAIT: Duration = Duration::from_millis(600);
+const SCAN_INTERVAL: Duration = Duration::from_secs(300);
+const WATCH_RETRY: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeSnapshot {
+    pub running: bool,
+    pub auth_ready: HashSet<String>,
+    pub watchers: HashSet<String>,
+    pub errors: HashMap<String, String>,
+}
+
+pub struct Shared {
+    pub info: Mutex<RuntimeSnapshot>,
+    pub wake: Notify,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            info: Mutex::new(RuntimeSnapshot::default()),
+            wake: Notify::new(),
+        }
+    }
+
+    fn set_error(&self, config_id: &str, message: impl Into<String>) {
+        if let Ok(mut info) = self.info.lock() {
+            info.errors.insert(config_id.to_owned(), message.into());
+        }
+    }
+
+    fn clear_error_with_prefix(&self, config_id: &str, prefix: &str) {
+        if let Ok(mut info) = self.info.lock()
+            && info
+                .errors
+                .get(config_id)
+                .is_some_and(|message| message.starts_with(prefix))
+        {
+            info.errors.remove(config_id);
+        }
+    }
+
+    fn set_watcher_active(&self, config_id: &str, active: bool) {
+        if let Ok(mut info) = self.info.lock() {
+            if active {
+                info.watchers.insert(config_id.to_owned());
+            } else {
+                info.watchers.remove(config_id);
+            }
+        }
+    }
+}
+
+struct Runtime {
+    cancel: CancellationToken,
+    handles: Vec<JoinHandle<()>>,
+}
+
+pub struct Engine {
+    store: Arc<UploadStore>,
+    credentials: Arc<CredentialStore>,
+    http: Client,
+    shared: Arc<Shared>,
+    runtime: AsyncMutex<Option<Runtime>>,
+}
+
+impl Engine {
+    pub fn new(store: Arc<UploadStore>, credentials: Arc<CredentialStore>, http: Client) -> Self {
+        Self {
+            store,
+            credentials,
+            http,
+            shared: Arc::new(Shared::new()),
+            runtime: AsyncMutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        self.shared
+            .info
+            .lock()
+            .map(|info| info.clone())
+            .unwrap_or_default()
+    }
+
+    /// Stops the current generation of watchers and workers and starts tasks for
+    /// the supplied configurations. Queued work persists across reloads.
+    pub async fn reload(&self, configs: &[Config], legacy_oauth: &GoogleOAuth) -> Result<()> {
+        let mut runtime_guard = self.runtime.lock().await;
+        if let Some(old) = runtime_guard.take() {
+            old.cancel.cancel();
+            for handle in &old.handles {
+                handle.abort();
+            }
+            for handle in old.handles {
+                let _ = handle.await;
+            }
+        }
+        self.store.recover_interrupted()?;
+        {
+            let mut info = self.shared.info.lock().unwrap_or_else(|e| e.into_inner());
+            *info = RuntimeSnapshot {
+                running: true,
+                ..Default::default()
+            };
+        }
+
+        let cancel = CancellationToken::new();
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        let resolved = oauth_config::resolve(&legacy_oauth.client_id, &legacy_oauth.client_secret);
+        if let Err(err) = &resolved {
+            tracing::warn!(error = %err, "Google OAuth client is not configured");
+            for cfg in configs.iter().filter(|cfg| cfg.enabled) {
+                self.shared.set_error(&cfg.id, err.to_string());
+            }
+        } else if let Ok(client) = &resolved {
+            tracing::info!(source = client.source, "Google OAuth client configured");
+        }
+
+        let mut providers: HashMap<String, Arc<DriveClient>> = HashMap::new();
+        for cfg in configs.iter().filter(|cfg| cfg.enabled) {
+            if let Ok(client) = &resolved {
+                match self.credentials.load(&cfg.id) {
+                    Ok(Some(token)) => {
+                        providers.insert(
+                            cfg.id.clone(),
+                            Arc::new(DriveClient::new(
+                                self.http.clone(),
+                                client.clone(),
+                                token,
+                                cfg.id.clone(),
+                                self.credentials.clone(),
+                            )),
+                        );
+                    }
+                    Ok(None) => self
+                        .shared
+                        .set_error(&cfg.id, "Google Drive is not connected"),
+                    Err(err) => self
+                        .shared
+                        .set_error(&cfg.id, format!("load Google Drive credentials: {err}")),
+                }
+            }
+            handles.push(spawn_scanner(
+                cfg.clone(),
+                self.store.clone(),
+                self.shared.clone(),
+                cancel.clone(),
+            ));
+            handles.push(spawn_watcher_supervisor(
+                cfg.clone(),
+                self.store.clone(),
+                self.shared.clone(),
+                cancel.clone(),
+            ));
+        }
+
+        let mut active_ids: Vec<String> = providers.keys().cloned().collect();
+        active_ids.sort();
+        {
+            let mut info = self.shared.info.lock().unwrap_or_else(|e| e.into_inner());
+            info.auth_ready = active_ids.iter().cloned().collect();
+        }
+        let config_map: HashMap<String, Config> = configs
+            .iter()
+            .map(|cfg| (cfg.id.clone(), cfg.clone()))
+            .collect();
+        let providers = Arc::new(providers);
+        for _ in 0..WORKER_COUNT {
+            let store = self.store.clone();
+            let providers = providers.clone();
+            let config_map = config_map.clone();
+            let active_ids = active_ids.clone();
+            let shared = self.shared.clone();
+            let cancel = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                worker_loop(store, providers, config_map, active_ids, shared, cancel).await;
+            }));
+        }
+
+        *runtime_guard = Some(Runtime { cancel, handles });
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        let mut runtime_guard = self.runtime.lock().await;
+        if let Some(old) = runtime_guard.take() {
+            old.cancel.cancel();
+            for handle in &old.handles {
+                handle.abort();
+            }
+            for handle in old.handles {
+                let _ = handle.await;
+            }
+        }
+        if let Ok(mut info) = self.shared.info.lock() {
+            info.running = false;
+        }
+    }
+}
+
+fn spawn_scanner(
+    config: Config,
+    store: Arc<UploadStore>,
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let cfg = config.clone();
+            let st = store.clone();
+            let sh = shared.clone();
+            let token = cancel.clone();
+            let result =
+                tokio::task::spawn_blocking(move || scan_once(&cfg, &st, &sh, &token)).await;
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) if !cancel.is_cancelled() => {
+                    tracing::warn!(config = %config.id, error = %err, "reconciliation scan failed");
+                    shared.set_error(&config.id, format!("Filesystem scan failed: {err}"));
+                }
+                Err(err) if !cancel.is_cancelled() => {
+                    tracing::warn!(config = %config.id, error = %err, "reconciliation scan task failed");
+                }
+                _ => {}
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(SCAN_INTERVAL) => {}
+            }
+        }
+    })
+}
+
+fn scan_once(
+    config: &Config,
+    store: &UploadStore,
+    shared: &Shared,
+    cancel: &CancellationToken,
+) -> Result<usize> {
+    let filter = FileFilter::new(config);
+    let stop = AtomicBool::new(false);
+    let mut count = 0usize;
+    let result = files::walk_files(
+        Path::new(&config.local_root),
+        &filter,
+        &stop,
+        |path, rel| {
+            if cancel.is_cancelled() {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            match files::fingerprint_if_stable(&path, Duration::from_secs(2)) {
+                Ok(Some(fingerprint)) => {
+                    if let Err(err) =
+                        store.enqueue(&config.id, &path.to_string_lossy(), &rel, &fingerprint)
+                    {
+                        tracing::warn!(path = %path.display(), error = %err, "queue discovered file");
+                        shared.set_error(
+                            &config.id,
+                            format!("Could not queue a discovered file: {err}"),
+                        );
+                        return;
+                    }
+                    count += 1;
+                    shared.wake.notify_one();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "fingerprint file during scan")
+                }
+            }
+        },
+    );
+    if result.is_ok() {
+        tracing::debug!(config = %config.id, files = count, "reconciliation scan complete");
+    }
+    result.map(|_| count)
+}
+
+fn spawn_watcher_supervisor(
+    config: Config,
+    store: Arc<UploadStore>,
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            shared.set_watcher_active(&config.id, false);
+            match watch_root(&config, &store, &shared, &cancel).await {
+                Ok(()) if cancel.is_cancelled() => break,
+                Ok(()) => {}
+                Err(err) if !cancel.is_cancelled() => {
+                    tracing::warn!(config = %config.id, error = %err, "filesystem watcher stopped");
+                    shared.set_error(&config.id, format!("Filesystem watcher stopped: {err}"));
+                }
+                Err(_) => break,
+            }
+            shared.set_watcher_active(&config.id, false);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(WATCH_RETRY) => {}
+            }
+        }
+        shared.set_watcher_active(&config.id, false);
+    })
+}
+
+async fn watch_root(
+    config: &Config,
+    store: &Arc<UploadStore>,
+    shared: &Arc<Shared>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let root = files::canonical_root(Path::new(&config.local_root))?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<notify::Result<Event>>();
+    let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |event| {
+        let _ = tx.send(event);
+    })?;
+    watcher.watch(&root, RecursiveMode::Recursive)?;
+    shared.set_watcher_active(&config.id, true);
+    shared.clear_error_with_prefix(&config.id, "Filesystem watcher");
+    shared.clear_error_with_prefix(&config.id, "Filesystem scan failed");
+    tracing::info!(config = %config.id, root = %root.display(), "watching folder");
+
+    let filter = Arc::new(FileFilter::new(config));
+    let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    loop {
+        let next_deadline = pending.values().min().copied();
+        let sleep = async {
+            match next_deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                shared.set_watcher_active(&config.id, false);
+                return Ok(());
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(Ok(event)) => handle_notify_event(event, &root, &filter, &mut watcher, &mut pending, cancel),
+                    Some(Err(err)) => return Err(anyhow::anyhow!("filesystem watcher error: {err}")),
+                    None => return Err(anyhow::anyhow!("filesystem watcher channel closed")),
+                }
+            }
+            _ = &mut sleep => {
+                let now = Instant::now();
+                let due: Vec<PathBuf> = pending
+                    .iter()
+                    .filter(|(_, deadline)| **deadline <= now)
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in due {
+                    pending.remove(&path);
+                    tokio::spawn(verify_and_enqueue(
+                        path,
+                        root.clone(),
+                        config.clone(),
+                        Arc::clone(store),
+                        Arc::clone(shared),
+                        cancel.clone(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn handle_notify_event(
+    event: Event,
+    root: &Path,
+    filter: &FileFilter,
+    watcher: &mut RecommendedWatcher,
+    pending: &mut HashMap<PathBuf, Instant>,
+    cancel: &CancellationToken,
+) {
+    let deadline = Instant::now() + DEBOUNCE;
+    for path in event.paths {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                // Recursive watches usually add new directories automatically.
+                // Explicitly adding is harmless if already present and repairs
+                // backends that require it.
+                let _ = watcher.watch(&path, RecursiveMode::Recursive);
+                let stop = AtomicBool::new(false);
+                for (file, _) in files::collect_files(root, &path, filter, &stop) {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    pending.insert(file, deadline);
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                if files::relative_path(root, &path).is_some_and(|rel| filter.matches(&rel, false))
+                {
+                    pending.insert(path, deadline);
+                }
+            }
+            _ => {
+                pending.remove(&path);
+            }
+        }
+    }
+}
+
+async fn verify_and_enqueue(
+    path: PathBuf,
+    root: PathBuf,
+    config: Config,
+    store: Arc<UploadStore>,
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+) {
+    tokio::select! {
+        _ = cancel.cancelled() => return,
+        _ = tokio::time::sleep(STABILITY_WAIT) => {}
+    }
+    let Ok(first) = tokio::fs::metadata(&path).await else {
+        return;
+    };
+    if !first.is_file() {
+        return;
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => return,
+        _ = tokio::time::sleep(STABILITY_WAIT) => {}
+    }
+    let Ok(second) = tokio::fs::metadata(&path).await else {
+        return;
+    };
+    if !second.is_file()
+        || second.len() != first.len()
+        || second.modified().ok() != first.modified().ok()
+    {
+        return;
+    }
+    let hash_path = path.clone();
+    let Ok(Ok(fingerprint)) =
+        tokio::task::spawn_blocking(move || files::hash_file(&hash_path)).await
+    else {
+        return;
+    };
+    let Ok(third) = tokio::fs::metadata(&path).await else {
+        return;
+    };
+    if third.len() != second.len() || third.modified().ok() != second.modified().ok() {
+        return;
+    }
+    let Some(relative) = files::relative_path(&root, &path) else {
+        return;
+    };
+    if !FileFilter::new(&config).matches(&relative, false) || cancel.is_cancelled() {
+        return;
+    }
+    if let Err(err) = store.enqueue(&config.id, &path.to_string_lossy(), &relative, &fingerprint) {
+        tracing::warn!(path = %path.display(), error = %err, "queue changed file");
+        shared.set_error(
+            &config.id,
+            format!("Could not queue a discovered file: {err}"),
+        );
+        return;
+    }
+    tracing::info!(path = %relative, "discovered image");
+    shared.wake.notify_one();
+}
+
+async fn worker_loop(
+    store: Arc<UploadStore>,
+    providers: Arc<HashMap<String, Arc<DriveClient>>>,
+    configs: HashMap<String, Config>,
+    active_ids: Vec<String>,
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+) {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        match store.claim_next(&active_ids, Utc::now()) {
+            Ok(Some(job)) => {
+                if process_job(&store, &providers, &configs, &shared, &cancel, &job).await {
+                    return;
+                }
+            }
+            Ok(None) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = shared.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "claim upload job");
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Returns true when shutdown was requested during an upload.
+async fn process_job(
+    store: &UploadStore,
+    providers: &HashMap<String, Arc<DriveClient>>,
+    configs: &HashMap<String, Config>,
+    shared: &Shared,
+    cancel: &CancellationToken,
+    job: &Job,
+) -> bool {
+    if cancel.is_cancelled() {
+        return true;
+    }
+    let local_path = PathBuf::from(&job.local_path);
+    match tokio::fs::metadata(&local_path).await {
+        Ok(meta) if meta.is_file() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = store.mark_canceled(job, "source file is no longer available");
+            return false;
+        }
+        Ok(_) => {
+            let _ = store.mark_failed(job, "source path is not a regular file");
+            return false;
+        }
+        Err(err) => {
+            let message = format!("cannot access source file: {err}");
+            let _ = store.mark_retry(job, &message, Utc::now() + retry_delay(job.attempts));
+            return false;
+        }
+    }
+    let Some(config) = configs.get(&job.config_id) else {
+        let _ = store.mark_canceled(job, "configuration was removed");
+        return false;
+    };
+    if !config.enabled {
+        let _ = store.mark_canceled(job, "configuration was disabled");
+        return false;
+    }
+    let Some(provider) = providers.get(&job.config_id) else {
+        let _ = store.mark_retry(
+            job,
+            "cloud provider is not available",
+            Utc::now() + ChronoDuration::minutes(1),
+        );
+        return false;
+    };
+
+    tracing::info!(path = %job.relative_path, config = %job.config_id, attempt = job.attempts, "uploading");
+    let request = UploadRequest {
+        local_path: local_path.clone(),
+        relative_path: job.relative_path.clone(),
+        remote_root: config.remote_root.clone(),
+        remote_file_id: job.remote_file_id.clone(),
+    };
+    let result = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = store.mark_retry(job, "upload interrupted by application shutdown", Utc::now() + ChronoDuration::minutes(1));
+            return true;
+        }
+        result = provider.upload(&request) => result,
+    };
+
+    match result {
+        Ok(uploaded) => {
+            if let Err(err) = store.mark_success(job, &uploaded.remote_file_id) {
+                tracing::error!(error = %err, "record upload success");
+                shared.set_error(
+                    &job.config_id,
+                    format!("Upload succeeded but its queue state could not be saved: {err}"),
+                );
+            } else {
+                tracing::info!(path = %job.relative_path, config = %job.config_id, "uploaded");
+                shared.clear_error_with_prefix(
+                    &job.config_id,
+                    "Google Drive needs to be reconnected:",
+                );
+            }
+            false
+        }
+        Err(DriveError::Permanent { message, .. }) => {
+            let _ = store.mark_failed(job, &message);
+            shared.set_error(&job.config_id, message.clone());
+            tracing::error!(path = %job.local_path, error = %message, "upload failed permanently");
+            false
+        }
+        Err(DriveError::AuthRequired(message)) => {
+            let next = Utc::now() + ChronoDuration::minutes(10);
+            let _ = store.mark_retry(job, &message, next);
+            shared.set_error(
+                &job.config_id,
+                format!("Google Drive needs to be reconnected: {message}"),
+            );
+            tracing::warn!(path = %job.local_path, error = %message, "upload requires authorization");
+            false
+        }
+        Err(DriveError::Transient(message)) => {
+            let next = Utc::now() + retry_delay(job.attempts);
+            let _ = store.mark_retry(job, &message, next);
+            tracing::warn!(path = %job.local_path, attempt = job.attempts, next = %next, error = %message, "upload failed; will retry");
+            false
+        }
+    }
+}
+
+fn retry_delay(attempts: i64) -> ChronoDuration {
+    let attempts = attempts.clamp(1, 8) as u32;
+    let base_secs = 5u64.saturating_mul(1u64 << (attempts - 1)).min(600);
+    let max_jitter = (base_secs / 4).max(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let jitter = (nanos as u64) % max_jitter;
+    ChronoDuration::seconds((base_secs + jitter) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watcher_queues_a_new_nested_image() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let engine = Engine::new(store.clone(), credentials, Client::new());
+        let now = Utc::now();
+        let config = Config {
+            id: "cfg".into(),
+            name: "Test".into(),
+            local_root: root.path().to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: true,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        engine
+            .reload(&[config], &GoogleOAuth::default())
+            .await
+            .unwrap();
+
+        let mut watching = false;
+        for _ in 0..50 {
+            if engine.snapshot().watchers.contains("cfg") {
+                watching = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(watching, "watcher did not start");
+
+        let nested = root.path().join("one/two/three");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        let image = nested.join("screenshot.png");
+        tokio::fs::write(&image, b"image bytes").await.unwrap();
+
+        let mut queued = false;
+        for _ in 0..100 {
+            if store.stats("cfg").unwrap().queued == 1 {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        engine.shutdown().await;
+        assert!(queued, "new nested image was not queued by the watcher");
+    }
+}

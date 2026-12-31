@@ -1,0 +1,436 @@
+use std::fs;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, Utc};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde::Serialize;
+
+const STATE_QUEUED: &str = "queued";
+const STATE_UPLOADING: &str = "uploading";
+const STATE_UPLOADED: &str = "uploaded";
+const STATE_RETRY_WAIT: &str = "retry_wait";
+const STATE_FAILED: &str = "failed";
+const STATE_CANCELED: &str = "canceled";
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: i64,
+    pub config_id: String,
+    pub local_path: String,
+    pub relative_path: String,
+    pub fingerprint: String,
+    pub remote_file_id: String,
+    pub attempts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStats {
+    pub queued: i64,
+    pub uploading: i64,
+    pub uploaded: i64,
+    pub retry_wait: i64,
+    pub failed: i64,
+    pub canceled: i64,
+    pub last_error: Option<String>,
+    pub last_success: Option<DateTime<Utc>>,
+}
+
+pub struct UploadStore {
+    conn: Mutex<Connection>,
+}
+
+impl UploadStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            CREATE TABLE IF NOT EXISTS uploads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                config_id TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                state TEXT NOT NULL,
+                remote_file_id TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(config_id, relative_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_uploads_ready ON uploads(state, next_attempt_at);
+            CREATE INDEX IF NOT EXISTS idx_uploads_config ON uploads(config_id, state);
+            "#,
+        )
+        .context("initialize upload database")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("upload database lock poisoned"))
+    }
+
+    pub fn recover_interrupted(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET state = ?1, updated_at = ?2 WHERE state = ?3",
+            params![STATE_QUEUED, Utc::now().timestamp(), STATE_UPLOADING],
+        )?;
+        Ok(())
+    }
+
+    /// Records a discovered file. Unchanged content is a no-op; changed content
+    /// replaces completed state while retaining the remote file identity.
+    pub fn enqueue(
+        &self,
+        config_id: &str,
+        local_path: &str,
+        relative_path: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock()?;
+        conn.execute(
+            r#"
+            INSERT INTO uploads(
+                config_id, local_path, relative_path, fingerprint, state,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(config_id, relative_path) DO UPDATE SET
+                local_path = excluded.local_path,
+                fingerprint = excluded.fingerprint,
+                state = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.state
+                    ELSE ?8
+                END,
+                attempts = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.attempts
+                    ELSE 0
+                END,
+                next_attempt_at = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.next_attempt_at
+                    ELSE 0
+                END,
+                last_error = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.last_error
+                    ELSE ''
+                END,
+                updated_at = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.updated_at
+                    ELSE excluded.updated_at
+                END
+            WHERE uploads.fingerprint <> excluded.fingerprint
+                OR uploads.local_path <> excluded.local_path
+                OR uploads.state = 'canceled'
+            "#,
+            params![
+                config_id,
+                local_path,
+                relative_path,
+                fingerprint,
+                STATE_QUEUED,
+                now,
+                now,
+                STATE_QUEUED
+            ],
+        )
+        .context("upsert upload job")?;
+        Ok(())
+    }
+
+    pub fn claim_next(
+        &self,
+        active_config_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Option<Job>> {
+        if active_config_ids.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock()?;
+        let placeholders = vec!["?"; active_config_ids.len()].join(",");
+        let sql = format!(
+            "SELECT id, config_id, local_path, relative_path, fingerprint, remote_file_id, attempts \
+             FROM uploads WHERE state IN (?, ?) AND config_id IN ({placeholders}) AND next_attempt_at <= ? \
+             ORDER BY id LIMIT 1"
+        );
+        let mut values: Vec<Value> = vec![
+            Value::Text(STATE_QUEUED.into()),
+            Value::Text(STATE_RETRY_WAIT.into()),
+        ];
+        values.extend(active_config_ids.iter().cloned().map(Value::Text));
+        values.push(Value::Integer(now.timestamp()));
+
+        let candidate = conn
+            .query_row(&sql, params_from_iter(values.iter()), |row| {
+                Ok(Job {
+                    id: row.get(0)?,
+                    config_id: row.get(1)?,
+                    local_path: row.get(2)?,
+                    relative_path: row.get(3)?,
+                    fingerprint: row.get(4)?,
+                    remote_file_id: row.get(5)?,
+                    attempts: row.get::<_, i64>(6)? + 1,
+                })
+            })
+            .optional()?;
+        let Some(job) = candidate else {
+            return Ok(None);
+        };
+        let changed = conn.execute(
+            "UPDATE uploads SET state = ?1, attempts = attempts + 1, updated_at = ?2 \
+             WHERE id = ?3 AND fingerprint = ?4 AND state IN (?5, ?6)",
+            params![
+                STATE_UPLOADING,
+                Utc::now().timestamp(),
+                job.id,
+                job.fingerprint,
+                STATE_QUEUED,
+                STATE_RETRY_WAIT
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(job))
+    }
+
+    pub fn mark_success(&self, job: &Job, remote_file_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        if !remote_file_id.is_empty() {
+            tx.execute(
+                "UPDATE uploads SET remote_file_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![remote_file_id, now, job.id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', updated_at = ?2 \
+             WHERE id = ?3 AND fingerprint = ?4 AND state = ?5",
+            params![STATE_UPLOADED, now, job.id, job.fingerprint, STATE_UPLOADING],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_retry(&self, job: &Job, message: &str, next: DateTime<Utc>) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET state = ?1, next_attempt_at = ?2, last_error = ?3, updated_at = ?4 \
+             WHERE id = ?5 AND fingerprint = ?6 AND state = ?7",
+            params![
+                STATE_RETRY_WAIT,
+                next.timestamp(),
+                message,
+                Utc::now().timestamp(),
+                job.id,
+                job.fingerprint,
+                STATE_UPLOADING
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_failed(&self, job: &Job, message: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET state = ?1, last_error = ?2, updated_at = ?3 \
+             WHERE id = ?4 AND fingerprint = ?5 AND state = ?6",
+            params![
+                STATE_FAILED,
+                message,
+                Utc::now().timestamp(),
+                job.id,
+                job.fingerprint,
+                STATE_UPLOADING
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_canceled(&self, job: &Job, message: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET state = ?1, last_error = ?2, updated_at = ?3 \
+             WHERE id = ?4 AND fingerprint = ?5 AND state = ?6",
+            params![
+                STATE_CANCELED,
+                message,
+                Utc::now().timestamp(),
+                job.id,
+                job.fingerprint,
+                STATE_UPLOADING
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn retry_config(&self, config_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', updated_at = ?2 \
+             WHERE config_id = ?3 AND state IN (?4, ?5)",
+            params![
+                STATE_QUEUED,
+                Utc::now().timestamp(),
+                config_id,
+                STATE_RETRY_WAIT,
+                STATE_FAILED
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_config(&self, config_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM uploads WHERE config_id = ?1",
+            params![config_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn stats(&self, config_id: &str) -> Result<QueueStats> {
+        let conn = self.lock()?;
+        let mut stats = QueueStats::default();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT state, COUNT(*) FROM uploads WHERE config_id = ?1 GROUP BY state",
+            )?;
+            let rows = stmt.query_map(params![config_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (state, count) = row?;
+                match state.as_str() {
+                    STATE_QUEUED => stats.queued = count,
+                    STATE_UPLOADING => stats.uploading = count,
+                    STATE_UPLOADED => stats.uploaded = count,
+                    STATE_RETRY_WAIT => stats.retry_wait = count,
+                    STATE_FAILED => stats.failed = count,
+                    STATE_CANCELED => stats.canceled = count,
+                    _ => {}
+                }
+            }
+        }
+        stats.last_error = conn
+            .query_row(
+                "SELECT last_error FROM uploads WHERE config_id = ?1 AND last_error <> '' ORDER BY updated_at DESC LIMIT 1",
+                params![config_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let last_success: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(updated_at), 0) FROM uploads WHERE config_id = ?1 AND state = ?2",
+            params![config_id, STATE_UPLOADED],
+            |row| row.get(0),
+        )?;
+        if last_success > 0 {
+            stats.last_success = DateTime::from_timestamp(last_success, 0);
+        }
+        Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use tempfile::tempdir;
+
+    fn store() -> UploadStore {
+        let dir = tempdir().unwrap();
+        UploadStore::open(dir.path().join("uploads.db")).unwrap()
+    }
+
+    #[test]
+    fn enqueue_claim_and_upload_lifecycle() {
+        let s = store();
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-1").unwrap();
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-1").unwrap();
+        assert_eq!(s.stats("cfg").unwrap().queued, 1);
+
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(job.fingerprint, "fp-1");
+        assert_eq!(job.attempts, 1);
+        assert!(s.claim_next(&["cfg".into()], Utc::now()).unwrap().is_none());
+
+        s.mark_success(&job, "drive-file-1").unwrap();
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 1);
+        assert_eq!(stats.queued, 0);
+
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-1").unwrap();
+        assert_eq!(s.stats("cfg").unwrap().queued, 0);
+
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-2").unwrap();
+        let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(next.fingerprint, "fp-2");
+        assert_eq!(next.remote_file_id, "drive-file-1");
+    }
+
+    #[test]
+    fn only_active_configurations_are_claimed() {
+        let s = store();
+        s.enqueue("other", "/tmp/b.png", "b.png", "fp").unwrap();
+        assert!(
+            s.claim_next(&["active".into()], Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        assert!(s.claim_next(&[], Utc::now()).unwrap().is_none());
+    }
+
+    #[test]
+    fn changed_file_during_upload_remains_queued() {
+        let s = store();
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "old").unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "new").unwrap();
+        s.mark_success(&job, "remote-id").unwrap();
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(next.fingerprint, "new");
+        assert_eq!(next.remote_file_id, "remote-id");
+    }
+
+    #[test]
+    fn retry_recovery_and_canceled_requeue() {
+        let s = store();
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp").unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_retry(&job, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+        assert!(s.claim_next(&["cfg".into()], Utc::now()).unwrap().is_none());
+        s.retry_config("cfg").unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(job.attempts, 1);
+        s.recover_interrupted().unwrap();
+        assert_eq!(s.stats("cfg").unwrap().queued, 1);
+
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&job, "missing").unwrap();
+        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp").unwrap();
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.queued, 1);
+        assert_eq!(stats.canceled, 0);
+    }
+}

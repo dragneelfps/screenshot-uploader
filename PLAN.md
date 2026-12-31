@@ -1,319 +1,149 @@
-# Screenshot Uploader Implementation Plan
+# Screenshot Uploader — Rust/Tauri Plan
 
-## Recommended approach
+## Goal
 
-Build a **Go desktop application using Fyne**, with a persistent upload queue and a provider abstraction. Start with **Google Drive**, while keeping the design ready for Dropbox, OneDrive, or S3-compatible storage.
+Replace the Go/Fyne implementation with a Rust desktop backend and a Svelte UI hosted by Tauri 2, while preserving the existing product behavior and user data.
 
-This is a good fit because Go provides:
+The Go implementation is the baseline on `main`. Migration work lives on `migration/rust`.
 
-- Straightforward cross-platform builds for Windows, macOS, and Linux.
-- Good concurrency support for watchers, upload workers, and retries.
-- An official Google Drive API client.
-- Lower runtime overhead than Electron or Python-based desktop applications.
-- A single background process without requiring a separate service and GUI.
+## Stack
 
-The main trade-off is that Fyne applications look consistent rather than completely native. If visual polish is more important than implementation simplicity, **Tauri with React and a Rust backend** would be the main alternative.
+| Area | Choice |
+|---|---|
+| Desktop shell | Tauri 2 |
+| Backend | Rust 2024 edition, Tokio |
+| UI | Svelte 5 + TypeScript + Vite |
+| Filesystem watching | notify 9, recursive mode, debounced stability checks |
+| Reconciliation | Five-minute background scan with stable-file fingerprints |
+| Queue | SQLite via rusqlite (`bundled`), same schema as Go |
+| Configuration | serde JSON, atomic writes, compatible camelCase schema |
+| OAuth | Loopback listener + PKCE, `drive.file`, manual reqwest token calls |
+| Drive API | Drive v3 REST, folder search/create, resumable upload sessions |
+| Credentials | keyring crate + protected-file fallback |
+| Desktop integration | Tauri tray, single-instance plugin, autostart plugin, rfd folder picker |
+| Logging | tracing + rolling file appender |
 
-## 1. Technology stack
-
-| Area | Recommended choice | Purpose |
-|---|---|---|
-| Language | **Go** | Application core, background workers, uploads |
-| GUI | **Fyne v2** | Configuration window, folder selection, status screens |
-| Tray and notifications | **Fyne desktop APIs** | Background operation and status notifications |
-| Filesystem events | **`fsnotify/fsnotify`** | Detect created and modified files |
-| Recursive watching | Custom directory-watch manager | Add/remove watches for nested directories |
-| Missed-event recovery | Periodic filesystem scans | Reconcile filesystem state with upload history |
-| Google authorization | **`golang.org/x/oauth2`** | OAuth 2.0 authorization and token refresh |
-| Google Drive | **Official Drive v3 Go client** | Folder creation and resumable uploads |
-| Configuration | Versioned JSON with atomic writes | Store application and folder configurations |
-| Upload queue/history | **SQLite**, using `modernc.org/sqlite` | Survive restarts and prevent duplicate uploads |
-| Credential storage | **`zalando/go-keyring`** | Windows Credential Manager, macOS Keychain, Linux Secret Service |
-| Logging | **`log/slog`** with rotating files | Diagnostics without logging tokens or sensitive data |
-| Builds | **Fyne packaging tools + GitHub Actions** | Build and test on all three operating systems |
-
-Fyne still has native build prerequisites, particularly on Linux, so packaging should be handled by CI rather than assuming dependency-free cross-compilation.
-
-## 2. High-level architecture
+## Architecture
 
 ```text
-                 Fyne configuration GUI
-                          |
-                  Application coordinator
-                          |
-        +-----------------+------------------+
-        |                                    |
- Recursive watcher                    Configuration store
- + startup scans                      + account references
- + periodic scans
-        |
- File stability checker
-        |
- Persistent SQLite upload queue
-        |
- Bounded upload worker pool
-        |
- Provider interface
-        |
- Google Drive implementation
+Svelte 5 UI
+   │ invoke() commands, 1.5s status poll
+   ▼
+commands.rs
+   ▼
+Service ── ConfigStore (JSON)          Engine
+   │       CredentialStore (keychain)     ├── per-config notify watcher supervisor
+   │       UploadStore (SQLite)           ├── per-config scanner task
+   └── OAuth client resolution            ├── three worker tasks
+                                          ├── DriveClient per connected config
+                                          └── RuntimeSnapshot (status/errors)
 ```
 
-Use separate goroutines for watching, scanning, scheduling, and uploading. The GUI should only observe status and change configuration; it should never perform filesystem scans or uploads synchronously.
+### Runtime lifecycle
 
-### Background-process model
+- A single Rust process with tray integration.
+- Closing the window hides it when the tray is available.
+- Explicit Quit stops background tasks; interrupted uploads return to the queue on restart.
+- Single-instance plugin shows the existing window when launched again.
+- `--background` starts hidden for login autostart.
+- Engine reload cancels old watchers/scanners/workers, recovers interrupted jobs, loads tokens, and starts a fresh generation.
 
-For the first version, use **one per-user desktop process**:
+### Filesystem pipeline
 
-- Start automatically when the user logs in.
-- Closing the configuration window hides it while uploads continue.
-- A tray menu provides **Open**, **Pause/Resume**, and **Quit**.
-- Only **Quit** stops the background workers.
-- Support a `--background` launch option for login startup.
-- Use a single-instance guard to prevent duplicate watchers and uploads.
+- `notify` recursive watcher per enabled configuration.
+- New or modified candidate files wait for an 800 ms debounce and two metadata checks 600 ms apart, then hashing must leave size/mtime unchanged.
+- Newly created directories are explicitly watched and scanned for files written before watch registration.
+- Watcher failures are surfaced and retried every five seconds.
+- A five-minute scan uses the same filters and hashes only files older than two seconds whose metadata remains stable during hashing.
+- Symlinks are never followed; hidden paths and common VCS/dependency directories are skipped.
+- Extension and glob exclusion filters match the Go behavior.
 
-This is simpler than building a system service plus a separate GUI. It does mean “background” requires the user to be logged in. Running before login or on a headless server would require a separate daemon architecture.
+### Upload queue
 
-Linux tray behavior varies between desktop environments, so provide a launcher/IPC path that can reopen the configuration window even when no tray is available.
+The SQLite schema is unchanged from the Go baseline: unique `(config_id, relative_path)`, fingerprint, state, remote file ID, attempts, next attempt time, last error, timestamps.
 
-## 3. Multiple configurations
+- Atomic upsert suppresses unchanged content and requeues changed content while retaining the remote file ID.
+- Canceled jobs are requeued if the same file reappears.
+- Claim only selects jobs for currently authenticated configurations.
+- Content changes during upload keep the newer fingerprint queued.
+- Transient failures use exponential backoff; auth failures wait longer; permanent failures require **Retry queue**.
+- Three shared workers upload concurrently. Folder creation is serialized per Drive client.
 
-Each configuration should contain:
+### OAuth and Google Drive
 
-- Stable internal ID and display name.
-- Enabled/paused state.
-- Local root folder.
-- Provider type.
-- Provider account reference.
-- Remote root folder ID.
-- Included image extensions or glob patterns.
-- Optional exclusion patterns.
-- Provider-specific settings.
+- One application-owned Desktop OAuth client.
+- Credential precedence: runtime env (`SU_GOOGLE_CLIENT_ID`, `SU_GOOGLE_CLIENT_SECRET`) → compile-time embedded values → legacy config fields.
+- Release build scripts require the environment variables and pass them to `cargo build`; `option_env!` captures them at compile time.
+- Sign-in uses a loopback listener, state value, PKCE S256, `drive.file`, offline access, and consent prompt.
+- The token is tested against Drive before being saved; tokens live in the OS keychain with file fallback.
+- Access tokens refresh automatically. Refreshed tokens are written back to the credential store.
+- Remote folders use an app-owned hierarchy. Existing app-created files with the same name are updated.
+- Upload uses a resumable upload session and streams the file body once. Reported size is verified.
+- HTTP 401 triggers one forced refresh. HTTP 403 rate limits retry; storage quota is permanent; permission failures require reconnection. 408/429/5xx retry.
 
-For example:
+### UI
 
-- `Work Screenshots` -> Google Drive account A -> `Screenshots/Work`
-- `Personal Images` -> Google Drive account B -> `Pictures/Uploads`
-- A future configuration -> Dropbox -> `/Screenshots`
+- Add/edit/remove folders, enable/pause switch, connect/reconnect/disconnect, retry queue.
+- Folder picker and path inputs.
+- Status cards with watching/connected state, queue counts, last upload time, and latest error.
+- Browser sign-in overlay, confirmation dialogs, toast notifications, log opener.
+- Launch-at-login footer toggle.
+- Warning banner when a development build has no OAuth client.
+- Styled for light and dark system colour schemes.
 
-Each enabled configuration gets its own watcher and reconciliation scanner. Upload workers can be shared, with rate limits applied per provider account.
+## Compatibility
 
-Allow the same local folder to be uploaded to different providers, but warn about overlapping local roots that could create accidental duplicates.
+- Read and write `config.json` in the Go camelCase format.
+- Read OAuth token JSON using Go's `expiry` field.
+- Keep the SQLite `uploads` table schema and states.
+- Go and Rust builds should not run simultaneously against the same database during migration testing.
 
-## 4. File detection and nested-folder handling
+## Implementation status
 
-`fsnotify` should be treated as a notification mechanism, not the sole source of truth.
+Completed:
 
-### Startup
+- Git baseline on `main`; migration branch `migration/rust`.
+- Rust backend modules, Svelte UI, Tauri tray/single-instance/autostart.
+- Rust-native watcher, scanner, queue, workers, OAuth, Drive client.
+- Existing config/token compatibility.
+- Unit/integration tests (20 passing), Clippy clean, Svelte check clean.
+- Windows debug and release builds verified.
+- Build-time OAuth injection verified with test credentials.
+- Isolated smoke tests for empty state, folder status, watcher discovery, and embedded OAuth source.
 
-1. Load and validate all enabled configurations.
-2. Recover interrupted queue entries.
-3. Recursively scan every configured root.
-4. Add a watch to every existing directory.
-5. Enqueue new or changed image files.
-6. Start filesystem watchers and periodic reconciliation.
+Follow-up:
 
-### Runtime events
+1. Live Google OAuth/Drive test with real credentials and a test account.
+2. Cross-platform CI for Windows, macOS, Linux; verify tray/keychain/autostart differences.
+3. Tauri installer bundles (`cargo tauri build`) and signing/notarization.
+4. Optional Drive folder picker.
+5. Provider abstraction expansion beyond Google Drive.
+6. Per-file progress and richer activity history.
 
-For each relevant create/write/rename event:
+## Verification commands
 
-1. Verify that the path remains inside the configured root.
-2. Apply extension and exclusion filters.
-3. Ignore symlinks by default, avoiding recursive symlink loops.
-4. Debounce repeated events for the same file.
-5. Wait until the file is stable before enqueueing it.
-
-A file is stable when:
-
-- Its size and modification time remain unchanged across multiple checks.
-- It can be opened successfully for reading.
-- No new write events arrive during a short quiet period.
-
-This prevents partially written screenshots from being uploaded. Stability checks should run independently per file so one large growing file does not block others.
-
-When a new directory appears:
-
-- Add watches to its entire subtree.
-- Immediately scan that subtree, because files may have been created before the watches were installed.
-
-Run a full reconciliation scan periodically, such as every five minutes, and after watcher errors or filesystem disconnect/reconnect events. This covers dropped events, network drives, and platform-specific watcher limitations.
-
-## 5. Reliable upload pipeline
-
-Use a persistent state machine such as:
-
-```text
-discovered -> stabilizing -> queued -> uploading -> uploaded
-                              \-> retry_wait
-                              \-> failed
-                              \-> cancelled
+```bash
+npm run check
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-For every local item, record:
+Release build:
 
-- Configuration ID and relative path.
-- Size, modification time, and content hash.
-- Upload state and attempt count.
-- Next retry time.
-- Remote folder and file IDs.
-- Last successful fingerprint.
-- Last error and timestamps.
+```powershell
+$env:SU_GOOGLE_CLIENT_ID = "..."
+$env:SU_GOOGLE_CLIENT_SECRET = "..."
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
 
-The content fingerprint prevents filesystem event storms and application restarts from causing duplicate uploads.
+## Acceptance criteria
 
-### Upload behavior
-
-- Use a small bounded worker pool, initially two or three concurrent uploads per account.
-- Create missing remote directories according to the local relative path.
-- Cache local-directory-to-Drive-folder-ID mappings.
-- Use Drive resumable uploads rather than relying only on simple uploads.
-- Refresh OAuth tokens automatically.
-- Retry network failures, HTTP 408, 429, and 5xx responses with exponential backoff and jitter.
-- Respect `Retry-After` where supplied.
-- Treat permission errors and invalid authorization as user-action-required failures.
-- Verify the uploaded size and provider checksum when available.
-- Recover interrupted `uploading` records as `queued` after a restart.
-
-For v1, use **upload-only semantics**:
-
-- New files are uploaded.
-- Changes to an already uploaded file update the stored remote file as a new revision.
-- Local deletions do **not** delete remote files.
-- Renames may be treated as a new file; reliable rename synchronization can be added later.
-
-## 6. Google Drive authorization and remote layout
-
-Use the installed-application OAuth flow:
-
-1. Open the user's system browser.
-2. Start a temporary loopback HTTP listener.
-3. Use Authorization Code flow with PKCE.
-4. Store refresh tokens in the operating system keychain.
-5. Keep only an account ID and non-sensitive profile information in configuration.
-
-Ship one **application-owned** OAuth client instead of asking each user for credentials. Inject its client ID and secret into release binaries at build time, with environment overrides for development and a legacy configuration fallback. End users only complete Google sign-in. The embedded desktop client secret is necessarily extractable and must not be treated as a confidential server secret.
-
-Prefer the restricted **`drive.file`** scope. To make that work cleanly, v1 should upload beneath an app-managed Drive folder such as `Screenshot Uploader`.
-
-Selecting an arbitrary pre-existing Drive folder may require a Drive picker or broader Drive permissions. That should be a deliberate product decision rather than silently requesting full Drive access.
-
-The provider interface should support operations such as:
-
-- Connect/disconnect account.
-- Test authorization.
-- Ensure a remote folder exists.
-- Upload or update a file.
-- Report progress.
-- Classify retryable and permanent errors.
-
-The watcher and queue should not contain Google Drive-specific logic.
-
-## 7. GUI screens
-
-Keep the GUI small:
-
-### Configuration list
-
-- Name, provider, local folder, and remote destination.
-- Enabled/paused state.
-- Current status: watching, offline, authorization required, or failed.
-- Queue length and last successful upload.
-- Add, edit, duplicate, and remove actions.
-
-### Configuration editor
-
-- Configuration name.
-- Local folder picker.
-- Provider selector.
-- Account connect/disconnect control.
-- Remote destination.
-- Image filters and exclusions.
-- Test-connection action.
-
-### Activity screen
-
-- Recent uploads and failures.
-- Current progress.
-- Retry-now action.
-- Open-log action.
-- Clear explanation of whether an error is transient or requires user action.
-
-Removing a configuration should stop its watchers and pending jobs but never delete remote files.
-
-## 8. Implementation phases
-
-1. **Technical validation**
-   - Verify Fyne folder selection, tray behavior, and hidden-window operation on all three platforms.
-   - Prototype Google OAuth, token refresh, nested-folder creation, and resumable upload.
-
-2. **Application core**
-   - Define configuration models, provider interfaces, platform paths, logging, and the SQLite schema.
-   - Add JSON schema versioning and atomic configuration updates.
-
-3. **Google Drive provider**
-   - Implement account connection, keychain storage, remote folder mapping, uploads, and error classification.
-
-4. **Filesystem pipeline**
-   - Implement recursive watches, dynamic nested-directory handling, stability checks, startup scans, and reconciliation.
-
-5. **Persistent scheduler**
-   - Add queue recovery, deduplication, bounded concurrency, retries, pause/resume, and graceful shutdown.
-
-6. **GUI and desktop integration**
-   - Build configuration and activity screens.
-   - Add tray behavior, single-instance handling, notifications, and per-user login startup:
-     - Windows: per-user Run registry entry.
-     - macOS: user LaunchAgent or native login-item integration.
-     - Linux: XDG autostart desktop entry.
-
-7. **Packaging and hardening**
-   - CI test/build matrix for Windows, macOS, and Linux.
-   - Platform installers and application icons.
-   - Windows signing and macOS signing/notarization for releases.
-   - Linux packages and documented desktop-environment requirements.
-
-## 9. Testing and acceptance criteria
-
-Use a fake provider for most tests, with opt-in Google Drive integration tests using a dedicated test account.
-
-Important scenarios include:
-
-- Existing nested folders at startup.
-- Nested folders created while running.
-- Files created immediately inside newly created folders.
-- Duplicate filesystem events.
-- Slowly written or locked files.
-- Offline-to-online recovery.
-- Token expiration and revoked authorization.
-- Restart during queued and active uploads.
-- Filesystem watcher failure and reconciliation.
-- Multiple configurations uploading independently.
-- External drive disconnects.
-- Rename, deletion, and filename-collision behavior.
-
-The MVP is complete when:
-
-1. A new image in any nested folder uploads without restarting the app.
-2. Partially written files are never uploaded.
-3. Restarting the application does not duplicate already completed uploads.
-4. Offline uploads resume automatically.
-5. Closing the GUI does not stop uploads; explicit Quit does.
-6. Multiple configurations operate independently.
-7. Authorization and permanent upload failures are clearly visible in the GUI.
-
-## 10. Initial implementation scope
-
-The first implementation slice established by this repository includes:
-
-- Cross-platform Go application structure.
-- Versioned JSON configuration with multiple folders.
-- Recursive `fsnotify` watching and periodic reconciliation.
-- File-stability debounce before upload.
-- SQLite upload queue with restart recovery and deduplication.
-- Google Drive OAuth using a loopback callback and `drive.file`.
-- One application-owned OAuth client embedded at build time, so end users only sign in.
-- Resumable Drive uploads, nested remote folders, and retry/backoff.
-- Fyne configuration UI, tray behavior, and background operation.
-- OS keychain token storage with a protected file fallback.
-- Core unit tests and documented build requirements.
-
-Login autostart, single-instance handoff, release signing, and installers remain follow-up work.
+1. New images, including those in newly created nested folders, are queued and uploaded without restart.
+2. Unstable or partially written files are not uploaded.
+3. Restart does not duplicate completed uploads; interrupted jobs resume.
+4. Network failures retry with backoff.
+5. Closing the window keeps the app running in the tray; Quit stops it.
+6. Multiple configurations operate independently with separate account tokens.
+7. End users never enter API keys or OAuth client credentials.
+8. Existing Go user configuration and queue data remain readable.

@@ -1,0 +1,463 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const PROVIDER_GOOGLE_DRIVE: &str = "google-drive";
+
+pub fn default_extensions() -> Vec<String> {
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+fn default_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleOAuth {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    pub id: String,
+    pub name: String,
+    pub local_root: String,
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    pub remote_root: String,
+    pub enabled: bool,
+    #[serde(default = "default_extensions")]
+    pub include_extensions: Vec<String>,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default = "now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_provider() -> String {
+    PROVIDER_GOOGLE_DRIVE.to_owned()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigInput {
+    pub name: String,
+    pub local_root: String,
+    pub remote_root: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub include_extensions: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_patterns: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// Legacy fields from the Go implementation. New installations do not use them.
+    #[serde(default)]
+    pub google: GoogleOAuth,
+    #[serde(default)]
+    pub configurations: Vec<Config>,
+    #[serde(default = "now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            google: GoogleOAuth::default(),
+            configurations: Vec::new(),
+            updated_at: now(),
+        }
+    }
+}
+
+pub struct ConfigStore {
+    path: PathBuf,
+    settings: Settings,
+}
+
+impl ConfigStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            let store = Self {
+                path,
+                settings: Settings::default(),
+            };
+            store.save()?;
+            return Ok(store);
+        }
+        let bytes =
+            fs::read(&path).with_context(|| format!("read configuration {}", path.display()))?;
+        let mut settings: Settings = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decode configuration {}", path.display()))?;
+        if settings.version == 0 {
+            settings.version = SCHEMA_VERSION;
+        }
+        if settings.version > SCHEMA_VERSION {
+            bail!(
+                "configuration version {} is newer than this application supports ({SCHEMA_VERSION})",
+                settings.version
+            );
+        }
+        for cfg in &mut settings.configurations {
+            normalize_config(cfg).with_context(|| format!("invalid configuration {}", cfg.id))?;
+        }
+        Ok(Self { path, settings })
+    }
+
+    pub fn configs(&self) -> Vec<Config> {
+        self.settings.configurations.clone()
+    }
+
+    pub fn google_oauth(&self) -> GoogleOAuth {
+        self.settings.google.clone()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Config> {
+        self.settings
+            .configurations
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+    }
+
+    pub fn add(&mut self, input: ConfigInput) -> Result<Config> {
+        let created = now();
+        let mut cfg = Config {
+            id: Uuid::new_v4().simple().to_string(),
+            name: input.name,
+            local_root: input.local_root,
+            provider: PROVIDER_GOOGLE_DRIVE.to_owned(),
+            remote_root: input.remote_root,
+            enabled: input.enabled.unwrap_or(true),
+            include_extensions: input.include_extensions.unwrap_or_default(),
+            exclude_patterns: input.exclude_patterns.unwrap_or_default(),
+            created_at: created,
+            updated_at: created,
+        };
+        normalize_config(&mut cfg)?;
+        validate_config(&cfg, true)?;
+        self.settings.configurations.push(cfg.clone());
+        if let Err(err) = self.persist() {
+            self.settings.configurations.pop();
+            return Err(err);
+        }
+        Ok(cfg)
+    }
+
+    pub fn update(&mut self, id: &str, input: ConfigInput) -> Result<Config> {
+        let index = self
+            .settings
+            .configurations
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| anyhow!("configuration not found"))?;
+        let existing = self.settings.configurations[index].clone();
+        let mut cfg = Config {
+            id: existing.id.clone(),
+            name: input.name,
+            local_root: input.local_root,
+            provider: PROVIDER_GOOGLE_DRIVE.to_owned(),
+            remote_root: input.remote_root,
+            enabled: input.enabled.unwrap_or(existing.enabled),
+            include_extensions: input
+                .include_extensions
+                .unwrap_or_else(|| existing.include_extensions.clone()),
+            exclude_patterns: input
+                .exclude_patterns
+                .unwrap_or_else(|| existing.exclude_patterns.clone()),
+            created_at: existing.created_at,
+            updated_at: now(),
+        };
+        normalize_config(&mut cfg)?;
+        validate_config(&cfg, true)?;
+        self.settings.configurations[index] = cfg.clone();
+        if let Err(err) = self.persist() {
+            self.settings.configurations[index] = existing;
+            return Err(err);
+        }
+        Ok(cfg)
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
+        let index = self
+            .settings
+            .configurations
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| anyhow!("configuration not found"))?;
+        let old = self.settings.configurations[index].clone();
+        self.settings.configurations[index].enabled = enabled;
+        self.settings.configurations[index].updated_at = now();
+        if let Err(err) = self.persist() {
+            self.settings.configurations[index] = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<()> {
+        let index = self
+            .settings
+            .configurations
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| anyhow!("configuration not found"))?;
+        let old = self.settings.configurations.clone();
+        self.settings.configurations.remove(index);
+        if let Err(err) = self.persist() {
+            self.settings.configurations = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.settings.version = SCHEMA_VERSION;
+        self.settings.updated_at = now();
+        self.save()
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let mut body = serde_json::to_vec_pretty(&self.settings).context("encode configuration")?;
+        body.push(b'\n');
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, &body).with_context(|| format!("write {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &self.path).with_context(|| format!("replace {}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+pub fn normalize_remote_root(input: &str) -> Result<String> {
+    let raw = input.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => bail!("remote folder must not contain parent segments"),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        bail!("remote folder is required");
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn normalize_extensions(values: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        let mut ext = value.trim().to_lowercase();
+        if ext.is_empty() {
+            continue;
+        }
+        if !ext.starts_with('.') {
+            ext.insert(0, '.');
+        }
+        if !out.contains(&ext) {
+            out.push(ext);
+        }
+    }
+    if out.is_empty() {
+        out = default_extensions();
+    }
+    out
+}
+
+pub fn normalize_patterns(values: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        for line in value.replace('\\', "/").split(['\n', '\r']) {
+            let pattern = line.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            glob::Pattern::new(pattern)
+                .with_context(|| format!("invalid exclusion pattern {pattern:?}"))?;
+            if !out.iter().any(|existing| existing == pattern) {
+                out.push(pattern.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn normalize_config(cfg: &mut Config) -> Result<()> {
+    cfg.name = cfg.name.trim().to_owned();
+    cfg.local_root = cfg.local_root.trim().to_owned();
+    if !cfg.local_root.is_empty() {
+        cfg.local_root = std::path::absolute(Path::new(&cfg.local_root))
+            .with_context(|| format!("resolve local folder {}", cfg.local_root))?
+            .to_string_lossy()
+            .into_owned();
+    }
+    if cfg.provider.is_empty() {
+        cfg.provider = PROVIDER_GOOGLE_DRIVE.to_owned();
+    }
+    cfg.remote_root = normalize_remote_root(&cfg.remote_root)?;
+    cfg.include_extensions = normalize_extensions(&cfg.include_extensions);
+    cfg.exclude_patterns = normalize_patterns(&cfg.exclude_patterns)?;
+    Ok(())
+}
+
+pub fn validate_config(cfg: &Config, check_local_root: bool) -> Result<()> {
+    if cfg.name.is_empty() {
+        bail!("name is required");
+    }
+    if cfg.provider != PROVIDER_GOOGLE_DRIVE {
+        bail!("unsupported provider {:?}", cfg.provider);
+    }
+    if cfg.local_root.is_empty() {
+        bail!("local folder is required");
+    }
+    if !Path::new(&cfg.local_root).is_absolute() {
+        bail!("local folder must be an absolute path");
+    }
+    if check_local_root {
+        let meta = fs::metadata(&cfg.local_root)
+            .with_context(|| format!("local folder is not accessible: {}", cfg.local_root))?;
+        if !meta.is_dir() {
+            bail!("local folder is not a directory");
+        }
+    }
+    normalize_remote_root(&cfg.remote_root)?;
+    if cfg.include_extensions.is_empty() {
+        bail!("at least one file extension is required");
+    }
+    normalize_patterns(&cfg.exclude_patterns)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn input(root: &Path) -> ConfigInput {
+        ConfigInput {
+            name: " Screenshots ".into(),
+            local_root: root.to_string_lossy().into_owned(),
+            remote_root: "/My Screenshots/Work/".into(),
+            enabled: Some(true),
+            include_extensions: Some(vec!["PNG".into(), ".jpg".into(), "png".into()]),
+            exclude_patterns: Some(vec![" temp/* ".into(), "temp/*".into()]),
+        }
+    }
+
+    #[test]
+    fn persists_and_normalizes_configuration() {
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut store = ConfigStore::open(&path).unwrap();
+        let added = store.add(input(root.path())).unwrap();
+        assert_eq!(added.name, "Screenshots");
+        assert_eq!(added.remote_root, "My Screenshots/Work");
+        assert_eq!(added.include_extensions, vec![".png", ".jpg"]);
+        assert_eq!(added.exclude_patterns, vec!["temp/*"]);
+
+        let reopened = ConfigStore::open(&path).unwrap();
+        assert_eq!(reopened.configs().len(), 1);
+        assert_eq!(reopened.configs()[0].id, added.id);
+    }
+
+    #[test]
+    fn updates_enabled_state_and_deletes() {
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let mut store = ConfigStore::open(dir.path().join("config.json")).unwrap();
+        let added = store.add(input(root.path())).unwrap();
+        store.set_enabled(&added.id, false).unwrap();
+        assert!(!store.get(&added.id).unwrap().enabled);
+        store.delete(&added.id).unwrap();
+        assert!(store.configs().is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_input() {
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let mut store = ConfigStore::open(dir.path().join("config.json")).unwrap();
+
+        let mut bad = input(root.path());
+        bad.name = " ".into();
+        assert!(store.add(bad).is_err());
+
+        let mut bad = input(root.path());
+        bad.remote_root = "../escape".into();
+        assert!(store.add(bad).is_err());
+
+        let mut bad = input(root.path());
+        bad.local_root = root.path().join("missing").to_string_lossy().into_owned();
+        assert!(store.add(bad).is_err());
+
+        let mut bad = input(root.path());
+        bad.exclude_patterns = Some(vec!["[".into()]);
+        assert!(store.add(bad).is_err());
+    }
+
+    #[test]
+    fn loads_legacy_go_settings_shape() {
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let body = serde_json::json!({
+            "version": 1,
+            "google": {"clientId": "legacy-id", "clientSecret": "legacy-secret"},
+            "configurations": [{
+                "id": "legacy",
+                "name": "Legacy",
+                "localRoot": root.path().to_string_lossy(),
+                "provider": "google-drive",
+                "remoteRoot": "Screenshots",
+                "enabled": true,
+                "includeExtensions": [".png"],
+                "excludePatterns": [],
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }],
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+        let store = ConfigStore::open(&path).unwrap();
+        assert_eq!(store.google_oauth().client_id, "legacy-id");
+        assert_eq!(store.configs().len(), 1);
+        assert_eq!(store.configs()[0].id, "legacy");
+    }
+}

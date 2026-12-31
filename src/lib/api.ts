@@ -1,0 +1,28 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { AppStatus, Config, ConfigInput, ConnectOutcome } from "./types";
+
+export const api = {
+  getStatus: () => invoke<AppStatus>("get_status"),
+  addConfig: (input: ConfigInput) => invoke<Config>("add_config", { input }),
+  updateConfig: (id: string, input: ConfigInput) => invoke<Config>("update_config", { id, input }),
+  setEnabled: (id: string, enabled: boolean) => invoke<void>("set_enabled", { id, enabled }),
+  deleteConfig: (id: string) => invoke<void>("delete_config", { id }),
+  retryConfig: (id: string) => invoke<void>("retry_config", { id }),
+  connectConfig: (id: string) => invoke<ConnectOutcome>("connect_config", { id }),
+  disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),
+  pickFolder: () => invoke<string | null>("pick_folder"),
+  openLog: () => invoke<void>("open_log"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
+  quitApp: () => invoke<void>("quit_app"),
+};
+
+export function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return "Unexpected error";
+  }
+}

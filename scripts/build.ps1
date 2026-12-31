@@ -10,25 +10,38 @@ if ([string]::IsNullOrWhiteSpace($ClientID) -or [string]::IsNullOrWhiteSpace($Cl
     throw "Set SU_GOOGLE_CLIENT_ID and SU_GOOGLE_CLIENT_SECRET in the environment before building a distributable app."
 }
 
-if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-    $winLibs = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter "BrechtSanders.WinLibs.POSIX.UCRT*" -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($winLibs) {
-        $env:PATH = (Join-Path $winLibs.FullName "mingw64\bin") + ";" + $env:PATH
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location $root
+try {
+    if (-not (Test-Path "node_modules")) {
+        Write-Host "Installing frontend dependencies..."
+        npm.cmd ci
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
     }
-}
-if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-    throw "A C compiler is required for Fyne. Install MinGW-w64 (for example: winget install BrechtSanders.WinLibs.POSIX.UCRT) and reopen the shell."
-}
 
-$outputDir = Split-Path -Parent $Output
-if ($outputDir) {
-    New-Item -ItemType Directory -Force $outputDir | Out-Null
+    Write-Host "Building Svelte frontend..."
+    npm.cmd run build
+    if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
+
+    $env:SU_GOOGLE_CLIENT_ID = $ClientID
+    $env:SU_GOOGLE_CLIENT_SECRET = $ClientSecret
+
+    Write-Host "Building Rust/Tauri application with the bundled Google OAuth client..."
+    Push-Location "src-tauri"
+    try {
+        cargo build --release --features custom-protocol
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    } finally {
+        Pop-Location
+    }
+
+    $outputPath = if ([System.IO.Path]::IsPathRooted($Output)) { $Output } else { Join-Path $root $Output }
+    $outputDir = Split-Path -Parent $outputPath
+    if ($outputDir) {
+        New-Item -ItemType Directory -Force $outputDir | Out-Null
+    }
+    Copy-Item "src-tauri/target/release/screenshot-uploader.exe" $outputPath -Force
+    Write-Host "Build complete: $outputPath"
+} finally {
+    Pop-Location
 }
-
-$env:CGO_ENABLED = "1"
-$ldflags = "-X screenshot-uploader/internal/oauthconfig.DefaultClientID=$ClientID -X screenshot-uploader/internal/oauthconfig.DefaultClientSecret=$ClientSecret"
-
-Write-Host "Building $Output with the bundled Google OAuth client..."
-go build -trimpath -ldflags $ldflags -o $Output ./cmd/screenshot-uploader
-Write-Host "Build complete: $Output"

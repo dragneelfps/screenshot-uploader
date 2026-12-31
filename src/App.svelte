@@ -1,0 +1,410 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { api, errorMessage } from "./lib/api";
+  import type { AppStatus, Config, ConfigView, Toast } from "./lib/types";
+  import Icon from "./lib/Icon.svelte";
+  import ConfigModal from "./lib/ConfigModal.svelte";
+  import ConfigCard from "./lib/ConfigCard.svelte";
+  import ConfirmDialog from "./lib/ConfirmDialog.svelte";
+  import ConnectOverlay from "./lib/ConnectOverlay.svelte";
+
+  type ConfirmState = {
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger: boolean;
+    action: () => Promise<void>;
+  };
+
+  let status = $state<AppStatus | null>(null);
+  let loading = $state(true);
+  let loadError = $state<string | null>(null);
+  let configModal = $state<{ config: Config | null } | null>(null);
+  let confirmState = $state<ConfirmState | null>(null);
+  let connecting = $state<{ id: string; name: string } | null>(null);
+  let autostart = $state(false);
+  let autostartBusy = $state(false);
+  let pending = $state<Record<string, boolean>>({});
+  let toasts = $state<Toast[]>([]);
+
+  let mounted = false;
+  let fetchSeq = 0;
+  let toastSeq = 0;
+  let pollTimer: number | undefined;
+
+  const totalEnabled = $derived(status?.configs.filter((view) => view.config.enabled).length ?? 0);
+  const totalConnected = $derived(status?.configs.filter((view) => view.authReady).length ?? 0);
+  const uploading = $derived(status?.configs.reduce((sum, view) => sum + view.queue.uploading, 0) ?? 0);
+  const waiting = $derived(
+    status?.configs.reduce((sum, view) => sum + view.queue.queued + view.queue.retryWait, 0) ?? 0,
+  );
+  const failed = $derived(status?.configs.reduce((sum, view) => sum + view.queue.failed, 0) ?? 0);
+
+  async function refresh(silent = true) {
+    const seq = ++fetchSeq;
+    try {
+      const next = await api.getStatus();
+      if (!mounted || seq !== fetchSeq) return;
+      status = next;
+      loadError = null;
+    } catch (err) {
+      if (!mounted || seq !== fetchSeq) return;
+      if (!silent || !status) loadError = errorMessage(err);
+    }
+  }
+
+  async function loadAutostart() {
+    try {
+      autostart = await api.getAutostart();
+    } catch {
+      autostart = false;
+    }
+  }
+
+  async function initialize() {
+    await Promise.all([refresh(false), loadAutostart()]);
+    if (mounted) loading = false;
+  }
+
+  onMount(() => {
+    mounted = true;
+    void initialize();
+    pollTimer = window.setInterval(() => {
+      if (!connecting) void refresh(true);
+    }, 1500);
+    return () => {
+      mounted = false;
+      if (pollTimer) window.clearInterval(pollTimer);
+    };
+  });
+
+  function dismissToast(id: number) {
+    toasts = toasts.filter((toast) => toast.id !== id);
+  }
+
+  function notify(kind: Toast["kind"], message: string, timeout = 5200) {
+    const id = ++toastSeq;
+    toasts = [...toasts, { id, kind, message }];
+    if (timeout > 0) {
+      window.setTimeout(() => dismissToast(id), timeout);
+    }
+  }
+
+  function toastIcon(kind: Toast["kind"]): string {
+    if (kind === "success") return "check";
+    if (kind === "error" || kind === "warning") return "alert";
+    return "info";
+  }
+
+  function setPending(id: string, value: boolean) {
+    if (value) {
+      pending = { ...pending, [id]: true };
+    } else {
+      const next = { ...pending };
+      delete next[id];
+      pending = next;
+    }
+  }
+
+  function openConfig(config: Config | null) {
+    configModal = { config };
+  }
+
+  function handleSaved(saved: Config) {
+    const edited = status?.configs.some((view) => view.config.id === saved.id) ?? false;
+    configModal = null;
+    void refresh(true);
+    notify("success", edited ? `Updated “${saved.name}”.` : `Added “${saved.name}”.`);
+  }
+
+  async function toggleConfig(view: ConfigView, enabled: boolean) {
+    const id = view.config.id;
+    if (pending[id]) return;
+    setPending(id, true);
+    try {
+      await api.setEnabled(id, enabled);
+      await refresh(true);
+    } catch (err) {
+      notify("error", `Could not update “${view.config.name}”: ${errorMessage(err)}`, 8000);
+      await refresh(true);
+    } finally {
+      setPending(id, false);
+    }
+  }
+
+  async function retryConfig(view: ConfigView) {
+    const id = view.config.id;
+    if (pending[id]) return;
+    setPending(id, true);
+    try {
+      await api.retryConfig(id);
+      await refresh(true);
+      notify("info", `Retrying queued uploads for “${view.config.name}”.`);
+    } catch (err) {
+      notify("error", `Could not retry “${view.config.name}”: ${errorMessage(err)}`, 8000);
+    } finally {
+      setPending(id, false);
+    }
+  }
+
+  async function connectConfig(view: ConfigView) {
+    if (connecting) return;
+    connecting = { id: view.config.id, name: view.config.name };
+    try {
+      const outcome = await api.connectConfig(view.config.id);
+      await refresh(true);
+      if (outcome.usedFallback) {
+        notify(
+          "warning",
+          "Connected, but the OS keychain was unavailable. The token was saved to a protected file in the app configuration directory.",
+          11000,
+        );
+      } else {
+        notify("success", `“${view.config.name}” is connected to Google Drive.`);
+      }
+    } catch (err) {
+      notify("error", `Could not connect “${view.config.name}”: ${errorMessage(err)}`, 12000);
+    } finally {
+      connecting = null;
+      await refresh(true);
+    }
+  }
+
+  function askRemove(view: ConfigView) {
+    confirmState = {
+      title: `Remove “${view.config.name}”?`,
+      message:
+        "Its watcher and pending queue entries will be removed. Files already uploaded to Google Drive are not deleted.",
+      confirmLabel: "Remove folder",
+      danger: true,
+      action: async () => {
+        await api.deleteConfig(view.config.id);
+        confirmState = null;
+        await refresh(true);
+        notify("success", `Removed “${view.config.name}”.`);
+      },
+    };
+  }
+
+  function askDisconnect(view: ConfigView) {
+    confirmState = {
+      title: `Disconnect “${view.config.name}”?`,
+      message:
+        "New images will wait in the queue until this folder is reconnected. Files already in Google Drive are not changed.",
+      confirmLabel: "Disconnect",
+      danger: false,
+      action: async () => {
+        await api.disconnectConfig(view.config.id);
+        confirmState = null;
+        await refresh(true);
+        notify("info", `Disconnected “${view.config.name}”.`);
+      },
+    };
+  }
+
+  async function toggleAutostart(enabled: boolean) {
+    if (autostartBusy) return;
+    const previous = autostart;
+    autostart = enabled;
+    autostartBusy = true;
+    try {
+      autostart = await api.setAutostart(enabled);
+      notify("success", autostart ? "Screenshot Uploader will launch at login in the background." : "Launch at login disabled.");
+    } catch (err) {
+      autostart = previous;
+      notify("error", `Could not change launch-at-login: ${errorMessage(err)}`, 8000);
+    } finally {
+      autostartBusy = false;
+    }
+  }
+
+  async function openLog() {
+    try {
+      await api.openLog();
+    } catch (err) {
+      notify("error", `Could not open the log file: ${errorMessage(err)}`);
+    }
+  }
+
+  async function quitApp() {
+    try {
+      await api.quitApp();
+    } catch (err) {
+      notify("error", `Could not quit: ${errorMessage(err)}`);
+    }
+  }
+</script>
+
+{#snippet folderCard(view: ConfigView)}
+  <ConfigCard
+    {view}
+    pending={pending[view.config.id] ?? false}
+    disabled={(pending[view.config.id] ?? false) || connecting !== null}
+    oauthConfigured={status?.oauthConfigured ?? false}
+    onToggle={(enabled) => void toggleConfig(view, enabled)}
+    onConnect={() => void connectConfig(view)}
+    onRetry={() => void retryConfig(view)}
+    onEdit={() => openConfig(view.config)}
+    onRemove={() => askRemove(view)}
+    onDisconnect={() => askDisconnect(view)}
+  />
+{/snippet}
+
+<div class="app-shell">
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><Icon name="upload" size={24} strokeWidth={2.1} /></div>
+      <div>
+        <h1>Screenshot Uploader</h1>
+        <p>New images, automatically sent to Google Drive.</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="button primary" type="button" onclick={() => openConfig(null)} disabled={!status}>
+        <Icon name="plus" size={17} strokeWidth={2.1} /> Add folder
+      </button>
+      <button class="icon-button quiet" type="button" title="Quit Screenshot Uploader" aria-label="Quit Screenshot Uploader" onclick={quitApp}>
+        <Icon name="power" size={18} />
+      </button>
+    </div>
+  </header>
+
+  <main class="app-main">
+    {#if loading}
+      <section class="center-state">
+        <span class="spinner large"></span>
+        <p>Starting Screenshot Uploader…</p>
+      </section>
+    {:else if !status}
+      <section class="center-state error-state">
+        <div class="state-icon"><Icon name="alert" size={28} /></div>
+        <h2>Could not reach the uploader service</h2>
+        <p>{loadError ?? "The background service did not respond."}</p>
+        <button class="button primary" type="button" onclick={() => void initialize()}>Try again</button>
+      </section>
+    {:else}
+      {#if !status.oauthConfigured}
+        <div class="banner warning" role="status">
+          <Icon name="alert" size={19} />
+          <div>
+            <strong>Google sign-in is not configured in this build.</strong>
+            <span>Rebuild with <code>SU_GOOGLE_CLIENT_ID</code> and <code>SU_GOOGLE_CLIENT_SECRET</code>, or install an official release. You can still prepare folders now.</span>
+          </div>
+        </div>
+      {/if}
+
+      <section class="overview-bar" aria-label="Uploader overview">
+        <div class="service-state">
+          <span class="pulse {status.running ? 'live' : ''}"></span>
+          <div>
+            <strong>{status.running ? "Background service is running" : "Background service is stopped"}</strong>
+            <span>{status.running ? "Closing this window keeps uploads going." : "Use Retry or restart the app."}</span>
+          </div>
+        </div>
+        <div class="overview-stats">
+          <div class="stat">
+            <span class="stat-value">{totalConnected}<small>/{totalEnabled}</small></span>
+            <span class="stat-label">connected</span>
+          </div>
+          <div class="stat">
+            <span class="stat-value">{uploading}</span>
+            <span class="stat-label">uploading</span>
+          </div>
+          <div class="stat {failed > 0 ? 'attention' : ''}">
+            <span class="stat-value">{waiting + uploading}</span>
+            <span class="stat-label">in queue</span>
+          </div>
+        </div>
+      </section>
+
+      {#if status.configs.length === 0}
+        <section class="empty-state">
+          <div class="empty-art" aria-hidden="true">
+            <div class="empty-folder"><Icon name="folder" size={38} strokeWidth={1.5} /></div>
+            <div class="empty-arrow"><span></span><Icon name="upload" size={19} /></div>
+            <div class="empty-cloud"><Icon name="drive" size={32} strokeWidth={1.5} /></div>
+          </div>
+          <h2>No folders are being watched yet</h2>
+          <p>Add a folder of screenshots or images. Anything new, including images in nested folders, is uploaded to Google Drive automatically.</p>
+          <button class="button primary large-button" type="button" onclick={() => openConfig(null)}>
+            <Icon name="plus" size={18} strokeWidth={2.1} /> Add your first folder
+          </button>
+          <div class="empty-steps">
+            <span><b>1</b> Choose a folder</span>
+            <span><b>2</b> Connect Google Drive</span>
+            <span><b>3</b> Let it run in the tray</span>
+          </div>
+        </section>
+      {:else}
+        <div class="section-heading">
+          <div>
+            <h2>Watched folders</h2>
+            <p>{status.configs.length} configured · changes are saved automatically</p>
+          </div>
+          <span class="security-note"><Icon name="check" size={14} /> Uses Google’s <code>drive.file</code> scope</span>
+        </div>
+
+        <div class="config-list">
+          {#each status.configs as view (view.config.id)}
+            {@render folderCard(view)}
+          {/each}
+
+          <button class="add-another" type="button" onclick={() => openConfig(null)} disabled={connecting !== null}>
+            <Icon name="plus" size={17} /> Add another folder
+          </button>
+        </div>
+      {/if}
+    {/if}
+  </main>
+
+  <footer class="app-footer">
+    <div class="footer-left">
+      <button class="footer-link" type="button" onclick={() => void openLog()}>
+        <Icon name="file" size={15} /> Open log
+      </button>
+      <span class="footer-divider">·</span>
+      <span>Runs in the system tray when closed</span>
+    </div>
+    <label class="autostart">
+      <input
+        type="checkbox"
+        checked={autostart}
+        disabled={autostartBusy}
+        onchange={(event) => void toggleAutostart((event.currentTarget as HTMLInputElement).checked)}
+      />
+      <span class="mini-check" aria-hidden="true"><Icon name="check" size={12} strokeWidth={2.6} /></span>
+      Launch at login
+    </label>
+  </footer>
+</div>
+
+{#if configModal}
+  <ConfigModal config={configModal.config} onClose={() => (configModal = null)} onSaved={handleSaved} />
+{/if}
+
+{#if confirmState}
+  <ConfirmDialog
+    title={confirmState.title}
+    message={confirmState.message}
+    confirmLabel={confirmState.confirmLabel}
+    danger={confirmState.danger}
+    onClose={() => (confirmState = null)}
+    onConfirm={confirmState.action}
+  />
+{/if}
+
+{#if connecting}
+  <ConnectOverlay name={connecting.name} />
+{/if}
+
+<div class="toast-region" aria-live="polite" aria-atomic="false">
+  {#each toasts as toast (toast.id)}
+    <div class="toast {toast.kind}" role={toast.kind === "error" ? "alert" : "status"}>
+      <span class="toast-icon"><Icon name={toastIcon(toast.kind)} size={17} /></span>
+      <p>{toast.message}</p>
+      <button class="toast-close" type="button" aria-label="Dismiss notification" onclick={() => dismissToast(toast.id)}>
+        <Icon name="x" size={15} />
+      </button>
+    </div>
+  {/each}
+</div>
