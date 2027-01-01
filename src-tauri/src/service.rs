@@ -20,6 +20,7 @@ use crate::oauth_config;
 use crate::paths::AppPaths;
 use crate::steam::{self, AccountSelection, SteamAccount, SteamInstallation};
 use crate::store::{QueueStats, UploadStore};
+use crate::updates::{self, UpdateStatus};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -822,6 +823,22 @@ impl Service {
             .map_err(|err| anyhow!("{err}"))?;
         open::that(&link).with_context(|| format!("open {link} in default browser"))?;
         Ok(())
+    }
+
+    pub async fn check_for_updates(&self) -> Result<UpdateStatus> {
+        let status = updates::check_for_updates(&self.http, env!("CARGO_PKG_VERSION")).await?;
+        tracing::debug!(
+            current = %status.current_version,
+            latest = %status.latest_version,
+            available = status.update_available,
+            url = %status.release_url,
+            "GitHub release update check completed"
+        );
+        Ok(status)
+    }
+
+    pub fn open_release_page(&self, url: &str) -> Result<()> {
+        updates::open_release_page(url)
     }
 
     pub async fn disconnect(&self, id: &str) -> Result<()> {

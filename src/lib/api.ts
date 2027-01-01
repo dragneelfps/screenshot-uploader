@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppStatus, Config, ConfigInput, ConnectOutcome } from "./types";
+import type { AppStatus, Config, ConfigInput, ConnectOutcome, UpdateStatus } from "./types";
 
 export const api = {
   getStatus: () => invoke<AppStatus>("get_status"),
@@ -17,6 +17,8 @@ export const api = {
   setNvidiaGalleryRoot: (galleryRoot: string | null) =>
     invoke<void>("set_nvidia_gallery_root", { galleryRoot }),
   pickFolder: () => invoke<string | null>("pick_folder"),
+  checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
+  openReleasePage: (url: string) => invoke<void>("open_release_page", { url }),
   openLog: () => invoke<void>("open_log"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),

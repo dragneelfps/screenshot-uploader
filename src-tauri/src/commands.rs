@@ -6,6 +6,7 @@ use tauri_plugin_autostart::ManagerExt;
 
 use crate::config::{Config, ConfigInput};
 use crate::service::{AppStatus, ConnectOutcome, Service};
+use crate::updates::UpdateStatus;
 
 #[derive(Default)]
 pub struct WindowState {
@@ -120,6 +121,16 @@ pub async fn set_nvidia_gallery_root(
 #[tauri::command]
 pub async fn open_drive_folder(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
     service.open_drive_folder(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn check_for_updates(service: State<'_, Arc<Service>>) -> Result<UpdateStatus, String> {
+    service.check_for_updates().await.map_err(text_error)
+}
+
+#[tauri::command]
+pub fn open_release_page(service: State<'_, Arc<Service>>, url: String) -> Result<(), String> {
+    service.open_release_page(&url).map_err(text_error)
 }
 
 #[tauri::command]

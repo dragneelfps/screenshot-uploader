@@ -354,6 +354,42 @@ select:focus-visible {
   border-color: color-mix(in srgb, var(--warn) 28%, transparent);
 }
 
+.banner.update {
+  align-items: center;
+  flex-wrap: wrap;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.banner.update .banner-copy {
+  flex: 1;
+  min-width: 220px;
+}
+
+.banner.update .banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.banner.update .banner-actions .button {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.banner.update .button.ghost {
+  color: var(--accent-text);
+}
+
+.banner.update .button.ghost:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
 .overview-bar {
   display: flex;
   align-items: center;
@@ -1038,9 +1074,27 @@ select:focus-visible {
   cursor: pointer;
 }
 
-.footer-link:hover {
+.footer-link:hover:not(:disabled) {
   color: var(--accent-text);
   background: var(--accent-soft);
+}
+
+.footer-link:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.footer-link .spinner {
+  width: 13px;
+  height: 13px;
+}
+
+.footer-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 14px;
 }
 
 .autostart {

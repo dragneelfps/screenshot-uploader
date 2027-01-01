@@ -111,6 +111,13 @@ export interface ConnectOutcome {
   usedFallback: boolean;
 }
 
+export interface UpdateStatus {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+}
+
 export interface Toast {
   id: number;
   kind: "success" | "error" | "warning" | "info";

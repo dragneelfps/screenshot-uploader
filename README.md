@@ -10,6 +10,7 @@ A cross-platform desktop app that watches folders for new images and uploads the
 - Creates nested Drive folders, uploads with resumable sessions, and opens destinations in the browser.
 - One-click **Steam Screenshots** and **NVIDIA Screenshots** integrations with per-game Drive folders.
 - Multiple folder configurations, bundled OAuth client, per-user tokens in the OS keychain, tray operation, launch at login, and single-instance handling.
+- Automatic GitHub release checks notify when a newer version is available and open its release page for manual download and installation.
 - Uses Google's restricted `drive.file` scope.
 
 ## Requirements
@@ -60,7 +61,8 @@ Embedded desktop OAuth credentials are extractable and must not be treated as se
 1. Click **Add folder**, choose a local folder, and enter a Drive destination such as `Screenshot Uploader/Work`.
 2. Click **Connect Google Drive** and finish sign-in in the browser.
 3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder.
-4. Closing the window keeps the app in the tray; use **Quit** to stop it. **Launch at login** is in the footer.
+4. Closing the window keeps the app in the tray; use **Quit** to stop it. **Launch at login** and **Check for updates** are in the footer.
+5. Update checks run at startup and every six hours. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually.
 
 **Steam Screenshots:** enable the card to auto-detect the Steam account and screenshots, then upload to `Steam Screenshots/<Game Name> [AppID]/<file>`.
 
@@ -113,4 +115,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-r
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-release\scripts\publish-release.ps1 -Execute
 ```
 
-Current limitations: only Windows has been exercised; auto-updates, code signing, macOS/Linux installers, remote deletion/rename sync, and live Drive verification with real credentials remain outstanding.
+Current limitations: only Windows has been exercised; in-app automatic installation, code signing, macOS/Linux installers, remote deletion/rename sync, and live Drive verification with real credentials remain outstanding.

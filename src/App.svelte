@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, errorMessage } from "./lib/api";
-  import type { AppStatus, Config, ConfigView, Toast } from "./lib/types";
+  import type { AppStatus, Config, ConfigView, Toast, UpdateStatus } from "./lib/types";
   import Icon from "./lib/Icon.svelte";
   import ConfigModal from "./lib/ConfigModal.svelte";
   import ConfigCard from "./lib/ConfigCard.svelte";
@@ -31,12 +31,21 @@
   let nvidiaBusy = $state(false);
   let pending = $state<Record<string, boolean>>({});
   let openingDrive = $state<Record<string, boolean>>({});
+  let updateStatus = $state<UpdateStatus | null>(null);
+  let updateChecking = $state(false);
+  let updateOpening = $state(false);
+  let updateDismissed = $state(false);
   let toasts = $state<Toast[]>([]);
 
   let mounted = false;
   let fetchSeq = 0;
   let toastSeq = 0;
   let pollTimer: number | undefined;
+  let updateStartupTimer: number | undefined;
+  let updatePollTimer: number | undefined;
+  let updateNotifiedVersion: string | null = null;
+
+  const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
   const steamActive = $derived(status?.steam.enabled ?? false);
   const nvidiaActive = $derived(status?.nvidia.enabled ?? false);
@@ -105,11 +114,64 @@
     pollTimer = window.setInterval(() => {
       if (!connecting) void refresh(true);
     }, 1500);
+    updateStartupTimer = window.setTimeout(() => {
+      if (!connecting) void checkUpdates(true);
+    }, 1500);
+    updatePollTimer = window.setInterval(() => {
+      if (!connecting) void checkUpdates(true);
+    }, UPDATE_CHECK_INTERVAL_MS);
     return () => {
       mounted = false;
       if (pollTimer) window.clearInterval(pollTimer);
+      if (updateStartupTimer) window.clearTimeout(updateStartupTimer);
+      if (updatePollTimer) window.clearInterval(updatePollTimer);
     };
   });
+
+  async function checkUpdates(automatic = false) {
+    if (updateChecking) return;
+    updateChecking = true;
+    try {
+      const result = await api.checkForUpdates();
+      if (!mounted) return;
+      updateStatus = result;
+      if (result.updateAvailable) {
+        const newlySeen = updateNotifiedVersion !== result.latestVersion;
+        if (newlySeen) {
+          updateNotifiedVersion = result.latestVersion;
+        }
+        if (!automatic) {
+          updateDismissed = false;
+        } else if (newlySeen) {
+          updateDismissed = false;
+          notify("info", `Screenshot Uploader ${result.latestVersion} is available.`, 9000);
+        }
+      } else if (!automatic) {
+        notify("success", `Screenshot Uploader ${result.currentVersion} is up to date.`);
+      }
+    } catch (err) {
+      if (automatic) {
+        console.debug("Automatic update check failed", err);
+      } else {
+        notify("error", `Could not check for updates: ${errorMessage(err)}`, 9000);
+      }
+    } finally {
+      updateChecking = false;
+    }
+  }
+
+  async function openUpdateRelease() {
+    const url = updateStatus?.releaseUrl;
+    if (!url || updateOpening) return;
+    updateOpening = true;
+    try {
+      await api.openReleasePage(url);
+    } catch (err) {
+      notify("error", `Could not open the release page: ${errorMessage(err)}`, 9000);
+    } finally {
+      updateOpening = false;
+    }
+  }
 
   function dismissToast(id: number) {
     toasts = toasts.filter((toast) => toast.id !== id);
@@ -496,6 +558,24 @@
         </div>
       {/if}
 
+      {#if updateStatus?.updateAvailable && !updateDismissed}
+        <div class="banner update" role="status">
+          <Icon name="download" size={19} />
+          <div class="banner-copy">
+            <strong>Screenshot Uploader {updateStatus.latestVersion} is available</strong>
+            <span>You are using version {updateStatus.currentVersion}. Download the new installer from the GitHub release page and install it manually.</span>
+          </div>
+          <div class="banner-actions">
+            <button class="button primary" type="button" onclick={() => void openUpdateRelease()} disabled={updateOpening}>
+              <Icon name="external" size={15} /> {updateOpening ? "Opening…" : "View release on GitHub"}
+            </button>
+            <button class="button ghost" type="button" onclick={() => (updateDismissed = true)} disabled={updateOpening}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      {/if}
+
       <section class="overview-bar" aria-label="Uploader overview">
         <div class="service-state">
           <span class="pulse {status.running ? 'live' : ''}"></span>
@@ -605,16 +685,22 @@
       <span class="footer-divider">·</span>
       <span>Runs in the system tray when closed</span>
     </div>
-    <label class="autostart">
-      <input
-        type="checkbox"
-        checked={autostart}
-        disabled={autostartBusy}
-        onchange={(event) => void toggleAutostart((event.currentTarget as HTMLInputElement).checked)}
-      />
-      <span class="mini-check" aria-hidden="true"><Icon name="check" size={12} strokeWidth={2.6} /></span>
-      Launch at login
-    </label>
+    <div class="footer-right">
+      <button class="footer-link" type="button" onclick={() => void checkUpdates(false)} disabled={updateChecking}>
+        {#if updateChecking}<span class="spinner small dark"></span>{:else}<Icon name="refresh" size={14} />{/if}
+        {updateChecking ? "Checking…" : "Check for updates"}
+      </button>
+      <label class="autostart">
+        <input
+          type="checkbox"
+          checked={autostart}
+          disabled={autostartBusy}
+          onchange={(event) => void toggleAutostart((event.currentTarget as HTMLInputElement).checked)}
+        />
+        <span class="mini-check" aria-hidden="true"><Icon name="check" size={12} strokeWidth={2.6} /></span>
+        Launch at login
+      </label>
+    </div>
   </footer>
 </div>
 
