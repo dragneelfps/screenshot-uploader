@@ -264,14 +264,15 @@ Only `contents: read` permission is used. Forked pull requests never receive Goo
 
 Triggered by pushing a version tag such as `v0.3.0`:
 
-1. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
-2. Reads repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`. The job runs in the `production` environment; optional environment secrets with the same names override repository secrets.
-3. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
-4. Publishes a GitHub Release with:
+1. Checks out full history and tags (`fetch-depth: 0`) so the previous release can be found.
+2. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
+3. Reads repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`. The job runs in the `production` environment; optional environment secrets with the same names override repository secrets.
+4. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
+5. Generates a Markdown release summary from the commits between the previous merged release tag and the new tag, grouped by Conventional Commit type, with commit links, contributors, and a compare link.
+6. Passes that summary to `softprops/action-gh-release@v2` as `body_path` (instead of GitHub's automatic commit list) and publishes:
    - `Screenshot-Uploader-Setup-<version>.exe`
    - `screenshot-uploader-<version>.exe`
    - `SHA256SUMS.txt`
-   - Generated release notes.
 
 Configure repository secrets once under **Settings → Secrets and variables → Actions**, or with GitHub CLI (values are read without being printed):
 
@@ -280,20 +281,49 @@ gh secret set SU_GOOGLE_CLIENT_ID --repo dragneelfps/screenshot-uploader
 gh secret set SU_GOOGLE_CLIENT_SECRET --repo dragneelfps/screenshot-uploader
 ```
 
-To publish a release:
+The `production` GitHub environment exists for optional protection rules such as manual approval before the release job runs. CI never references the OAuth secrets, so pull-request builds cannot read them. The release workflow requires `contents: write`; credentials are never printed.
 
-1. Update the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
-2. Run `cargo check --manifest-path src-tauri/Cargo.toml` so `src-tauri/Cargo.lock` records the new version.
-3. Commit, tag, and push:
+### Release skill and preflight scripts
+
+A project-level OpenCode skill lives at `.opencode/skills/publish-release/SKILL.md` and is available by invoking `publish-release`. It validates the repository, prints the generated release summary, and publishes only after every check passes.
+
+Scripts under `.opencode/skills/publish-release/scripts/`:
+
+- `validate-release.ps1` — read-only preflight. Checks branch/cleanliness/sync with `origin/main`, all six version fields, required files, secret references and secret names, the `production` environment, absence of existing local/remote tags and GitHub Releases, at least one commit since the previous merged release tag, successful CI for the exact `HEAD`, and the generated release summary.
+- `generate-release-notes.ps1` — shared by the skill and release workflow to build the release summary from commits since the previous merged `v*` release tag (or all commits for the initial release).
+- `publish-release.ps1` — runs full preflight, previews the generated summary, and is dry-run by default. With `-Execute`, it creates an annotated tag and pushes only that tag without force.
+
+Typical flow:
+
+1. Bump the version consistently:
+   - `npm version <version> --no-git-tag-version`
+   - Update `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
+   - Run `cargo check --manifest-path src-tauri/Cargo.toml` to update `src-tauri/Cargo.lock`.
+   - Commit and push the version bump to `main`; wait for CI to pass.
+2. Run the preflight and show the generated summary:
 
    ```powershell
-   git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
-   git commit -m "release: v0.3.0"
-   git tag v0.3.0
-   git push origin main --tags
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-release\scripts\validate-release.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-release\scripts\publish-release.ps1
    ```
 
-The `production` GitHub environment exists for optional protection rules such as manual approval before the release job runs. CI never references the OAuth secrets, so pull-request builds cannot read them. The release workflow requires `contents: write`; credentials are never printed.
+3. Publish:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-release\scripts\publish-release.ps1 -Execute
+   ```
+
+4. Watch the printed workflow run:
+
+   ```powershell
+   gh run watch <run-id> --repo dragneelfps/screenshot-uploader --exit-status
+   ```
+
+5. Verify the release, its assets, and that the body starts with `## Release Summary`:
+
+   ```powershell
+   gh release view v0.3.0 --repo dragneelfps/screenshot-uploader --json url,isDraft,isPrerelease,assets,body
+   ```
 
 ## Current scope
 

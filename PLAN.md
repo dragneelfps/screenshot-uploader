@@ -127,7 +127,9 @@ Completed:
 - Installer bundle built and inspected (4.08 MiB, unsigned test build with dummy credentials removed afterward).
 - Build-time OAuth injection verified with test credentials.
 - Isolated smoke tests for empty state, folder status, watcher discovery, embedded OAuth source, and real Steam account/path discovery.
-- GitHub Actions Windows CI (`ci.yml`) for `main` pushes and pull requests, plus tag-triggered release workflow (`release.yml`) publishing an unsigned NSIS installer, portable executable, checksums, and generated release notes.
+- GitHub Actions Windows CI (`ci.yml`) for `main` pushes and pull requests, plus tag-triggered release workflow (`release.yml`) publishing an unsigned NSIS installer, portable executable, and checksums.
+- Release workflow checks out full history, builds a release summary from commits since the previous merged release tag, and passes it to `softprops/action-gh-release@v2` via `body_path` instead of GitHub's automatic commit list.
+- Project-level `publish-release` OpenCode skill with preflight, summary generation, and guarded publish scripts; preflight checks branch, clean/synced `main`, six version fields, newer version and new commits since previous release, summary generation, required files, secret references/names, production environment, missing tags/releases, and green CI for the exact HEAD.
 - `production` GitHub environment for release OAuth secrets; CI uses no secrets and only read permissions.
 
 Follow-up:
