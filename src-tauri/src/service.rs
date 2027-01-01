@@ -199,6 +199,9 @@ impl Service {
     pub fn new(paths: AppPaths) -> Result<Arc<Self>> {
         let config_store = ConfigStore::open(&paths.config_file)?;
         let uploads = Arc::new(UploadStore::open(&paths.database)?);
+        uploads
+            .recover_interrupted()
+            .context("recover interrupted uploads at startup")?;
         let credentials = Arc::new(CredentialStore::new(&paths.token_dir)?);
         let http = Client::builder()
             .user_agent(format!("ScreenshotUploader/{}", env!("CARGO_PKG_VERSION")))

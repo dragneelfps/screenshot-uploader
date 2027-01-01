@@ -223,7 +223,6 @@ impl Engine {
     /// their watcher tasks and in-flight worker uploads are never aborted by a
     /// configuration edit.
     pub async fn reload(&self, configs: &[Config], legacy_oauth: &GoogleOAuth) -> Result<()> {
-        self.store.recover_interrupted()?;
         let resolved = oauth_config::resolve(&legacy_oauth.client_id, &legacy_oauth.client_secret);
         if let Err(err) = &resolved {
             tracing::warn!(error = %err, "Google OAuth client is not configured");
@@ -460,11 +459,16 @@ impl Engine {
         let mut workers = self.workers.lock().await;
         if let Some(old) = workers.take() {
             old.cancel.cancel();
-            for handle in &old.handles {
-                handle.abort();
-            }
-            for handle in old.handles {
-                let _ = handle.await;
+            let mut handles = old.handles;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            for index in 0..handles.len() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if tokio::time::timeout(remaining, &mut handles[index])
+                    .await
+                    .is_err()
+                {
+                    handles[index].abort();
+                }
             }
         }
         if let Ok(mut info) = self.shared.info.lock() {
@@ -916,9 +920,10 @@ async fn process_job(
         session_uri: job.session_uri.clone(),
         session_size: job.session_size,
         session_remote_id: job.session_remote_id.clone(),
+        lease_id: job.lease_id,
     };
     shared.set_upload_progress(job.id, 0, total_size);
-    if let Err(err) = store.set_bytes_total(job.id, total_size) {
+    if let Err(err) = store.set_bytes_total(job, total_size) {
         tracing::warn!(error = %err, job = job.id, "record upload size");
     }
     let progress_shared = Arc::clone(shared);
@@ -1181,6 +1186,67 @@ mod tests {
             engine.worker_generation().await.unwrap(),
             workers_generation
         );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_does_not_requeue_inflight_uploads() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let engine = Engine::new(
+            store.clone(),
+            credentials,
+            Client::new(),
+            state.path().join("steam_games.json"),
+        );
+        let now = Utc::now();
+        let config = Config {
+            id: "cfg".into(),
+            name: "Test".into(),
+            local_root: root.path().to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: false,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: None,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        };
+        store
+            .enqueue(
+                "cfg",
+                &root.path().join("a.png").to_string_lossy(),
+                "a.png",
+                "fp",
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        let job = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+
+        engine
+            .reload(&[config], &GoogleOAuth::default())
+            .await
+            .unwrap();
+
+        let stats = store.stats("cfg").unwrap();
+        assert_eq!(stats.uploading, 1);
+        assert_eq!(stats.queued, 0);
+        assert!(
+            store
+                .claim_next(&["cfg".into()], Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.mark_success(&job, "remote-id").unwrap());
         engine.shutdown().await;
     }
 

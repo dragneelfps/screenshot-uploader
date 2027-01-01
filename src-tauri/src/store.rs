@@ -30,6 +30,7 @@ pub struct Job {
     pub session_uri: String,
     pub session_size: u64,
     pub session_remote_id: String,
+    pub lease_id: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -114,6 +115,7 @@ impl UploadStore {
                 session_uri TEXT NOT NULL DEFAULT '',
                 session_size INTEGER NOT NULL DEFAULT 0,
                 session_remote_id TEXT NOT NULL DEFAULT '',
+                lease_id INTEGER NOT NULL DEFAULT 0,
                 account_id TEXT NOT NULL DEFAULT '',
                 remote_root TEXT NOT NULL DEFAULT '',
                 attempts INTEGER NOT NULL DEFAULT 0,
@@ -154,6 +156,7 @@ impl UploadStore {
             "ALTER TABLE uploads ADD COLUMN session_uri TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE uploads ADD COLUMN session_size INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE uploads ADD COLUMN session_remote_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN lease_id INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE uploads ADD COLUMN remote_root TEXT NOT NULL DEFAULT ''",
         ] {
@@ -310,7 +313,7 @@ impl UploadStore {
     pub fn recover_interrupted(&self) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
-            "UPDATE uploads SET state = ?1, updated_at = ?2 WHERE state = ?3",
+            "UPDATE uploads SET state = ?1, lease_id = lease_id + 1, updated_at = ?2 WHERE state = ?3",
             params![STATE_QUEUED, Utc::now().timestamp(), STATE_UPLOADING],
         )?;
         Ok(())
@@ -413,7 +416,7 @@ impl UploadStore {
         let placeholders = vec!["?"; active_config_ids.len()].join(",");
         let sql = format!(
             "SELECT id, config_id, local_path, relative_path, fingerprint, remote_file_id, attempts, \
-                    md5, pregenerated_id, session_uri, session_size, session_remote_id \
+                    md5, pregenerated_id, session_uri, session_size, session_remote_id, lease_id \
              FROM uploads WHERE state IN (?, ?) AND config_id IN ({placeholders}) AND next_attempt_at <= ? \
              ORDER BY id LIMIT 1"
         );
@@ -439,99 +442,124 @@ impl UploadStore {
                     session_uri: row.get(9)?,
                     session_size: row.get::<_, i64>(10)?.max(0) as u64,
                     session_remote_id: row.get(11)?,
+                    lease_id: row.get::<_, i64>(12)?,
                 })
             })
             .optional()?;
-        let Some(job) = candidate else {
+        let Some(mut job) = candidate else {
             return Ok(None);
         };
         let changed = conn.execute(
-            "UPDATE uploads SET state = ?1, attempts = attempts + 1, updated_at = ?2 \
-             WHERE id = ?3 AND fingerprint = ?4 AND state IN (?5, ?6)",
+            "UPDATE uploads SET state = ?1, attempts = attempts + 1, lease_id = lease_id + 1, updated_at = ?2 \
+             WHERE id = ?3 AND fingerprint = ?4 AND state IN (?5, ?6) AND lease_id = ?7",
             params![
                 STATE_UPLOADING,
                 Utc::now().timestamp(),
                 job.id,
                 job.fingerprint,
                 STATE_QUEUED,
-                STATE_RETRY_WAIT
+                STATE_RETRY_WAIT,
+                job.lease_id
             ],
         )?;
         if changed == 0 {
             return Ok(None);
         }
+        job.lease_id += 1;
         Ok(Some(job))
     }
 
-    pub fn set_bytes_total(&self, job_id: i64, bytes_total: u64) -> Result<()> {
+    pub fn set_bytes_total(&self, job: &Job, bytes_total: u64) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
-            "UPDATE uploads SET bytes_total = ?1 WHERE id = ?2",
-            params![bytes_total as i64, job_id],
+        let changed = conn.execute(
+            "UPDATE uploads SET bytes_total = ?1 \
+             WHERE id = ?2 AND fingerprint = ?3 AND lease_id = ?4 AND state = ?5",
+            params![
+                bytes_total as i64,
+                job.id,
+                job.fingerprint,
+                job.lease_id,
+                STATE_UPLOADING
+            ],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn set_pregenerated_id(&self, job_id: i64, pregenerated_id: &str) -> Result<()> {
+    pub fn set_pregenerated_id(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+        pregenerated_id: &str,
+    ) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
-            "UPDATE uploads SET pregenerated_id = ?1 WHERE id = ?2",
-            params![pregenerated_id, job_id],
+        let changed = conn.execute(
+            "UPDATE uploads SET pregenerated_id = ?1 \
+             WHERE id = ?2 AND lease_id = ?3 AND state = ?4",
+            params![pregenerated_id, job_id, lease_id, STATE_UPLOADING],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn set_session(
         &self,
         job_id: i64,
+        lease_id: i64,
         session_uri: &str,
         session_size: u64,
         session_remote_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE uploads SET session_uri = ?1, session_size = ?2, session_remote_id = ?3 \
-             WHERE id = ?4",
-            params![session_uri, session_size as i64, session_remote_id, job_id],
+             WHERE id = ?4 AND lease_id = ?5 AND state = ?6",
+            params![
+                session_uri,
+                session_size as i64,
+                session_remote_id,
+                job_id,
+                lease_id,
+                STATE_UPLOADING
+            ],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn clear_session(&self, job_id: i64) -> Result<()> {
+    pub fn clear_session(&self, job_id: i64, lease_id: i64) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE uploads SET session_uri = '', session_size = 0, session_remote_id = '' \
-             WHERE id = ?1",
-            params![job_id],
+             WHERE id = ?1 AND lease_id = ?2 AND state = ?3",
+            params![job_id, lease_id, STATE_UPLOADING],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn mark_success(&self, job: &Job, remote_file_id: &str) -> Result<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        let now = Utc::now().timestamp();
-        if !remote_file_id.is_empty() {
-            tx.execute(
-                "UPDATE uploads SET remote_file_id = ?1, updated_at = ?2 WHERE id = ?3",
-                params![remote_file_id, now, job.id],
-            )?;
-        }
-        tx.execute(
-            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', \
-             pregenerated_id = '', session_uri = '', session_size = 0, session_remote_id = '', updated_at = ?2 \
-             WHERE id = ?3 AND fingerprint = ?4 AND state = ?5",
-            params![STATE_UPLOADED, now, job.id, job.fingerprint, STATE_UPLOADING],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn mark_retry(&self, job: &Job, message: &str, next: DateTime<Utc>) -> Result<()> {
+    pub fn mark_success(&self, job: &Job, remote_file_id: &str) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
+        let now = Utc::now().timestamp();
+        let changed = conn.execute(
+            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', \
+             pregenerated_id = '', session_uri = '', session_size = 0, session_remote_id = '', \
+             remote_file_id = CASE WHEN ?2 = '' THEN remote_file_id ELSE ?2 END, updated_at = ?3 \
+             WHERE id = ?4 AND fingerprint = ?5 AND lease_id = ?6 AND state = ?7",
+            params![
+                STATE_UPLOADED,
+                remote_file_id,
+                now,
+                job.id,
+                job.fingerprint,
+                job.lease_id,
+                STATE_UPLOADING
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_retry(&self, job: &Job, message: &str, next: DateTime<Utc>) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
             "UPDATE uploads SET state = ?1, next_attempt_at = ?2, last_error = ?3, updated_at = ?4 \
-             WHERE id = ?5 AND fingerprint = ?6 AND state = ?7",
+             WHERE id = ?5 AND fingerprint = ?6 AND lease_id = ?7 AND state = ?8",
             params![
                 STATE_RETRY_WAIT,
                 next.timestamp(),
@@ -539,46 +567,49 @@ impl UploadStore {
                 Utc::now().timestamp(),
                 job.id,
                 job.fingerprint,
+                job.lease_id,
                 STATE_UPLOADING
             ],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn mark_failed(&self, job: &Job, message: &str) -> Result<()> {
+    pub fn mark_failed(&self, job: &Job, message: &str) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
              session_uri = '', session_size = 0, session_remote_id = '', updated_at = ?3 \
-             WHERE id = ?4 AND fingerprint = ?5 AND state = ?6",
+             WHERE id = ?4 AND fingerprint = ?5 AND lease_id = ?6 AND state = ?7",
             params![
                 STATE_FAILED,
                 message,
                 Utc::now().timestamp(),
                 job.id,
                 job.fingerprint,
+                job.lease_id,
                 STATE_UPLOADING
             ],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn mark_canceled(&self, job: &Job, message: &str) -> Result<()> {
+    pub fn mark_canceled(&self, job: &Job, message: &str) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
              session_uri = '', session_size = 0, session_remote_id = '', updated_at = ?3 \
-             WHERE id = ?4 AND fingerprint = ?5 AND state = ?6",
+             WHERE id = ?4 AND fingerprint = ?5 AND lease_id = ?6 AND state = ?7",
             params![
                 STATE_CANCELED,
                 message,
                 Utc::now().timestamp(),
                 job.id,
                 job.fingerprint,
+                job.lease_id,
                 STATE_UPLOADING
             ],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn retry_config(&self, config_id: &str) -> Result<()> {
@@ -608,11 +639,11 @@ impl UploadStore {
         conn.execute(
             "UPDATE uploads SET \
                 remote_file_id = '', pregenerated_id = '', session_uri = '', session_size = 0, \
-                session_remote_id = '', account_id = ?1, remote_root = ?2, \
-                state = CASE WHEN state = 'uploaded' THEN 'queued' ELSE state END, \
-                attempts = CASE WHEN state = 'uploaded' THEN 0 ELSE attempts END, \
-                next_attempt_at = CASE WHEN state = 'uploaded' THEN 0 ELSE next_attempt_at END, \
-                last_error = CASE WHEN state = 'uploaded' THEN '' ELSE last_error END, \
+                session_remote_id = '', lease_id = lease_id + 1, account_id = ?1, remote_root = ?2, \
+                state = CASE WHEN state IN ('uploaded', 'uploading') THEN 'queued' ELSE state END, \
+                attempts = CASE WHEN state IN ('uploaded', 'uploading') THEN 0 ELSE attempts END, \
+                next_attempt_at = CASE WHEN state IN ('uploaded', 'uploading') THEN 0 ELSE next_attempt_at END, \
+                last_error = CASE WHEN state IN ('uploaded', 'uploading') THEN '' ELSE last_error END, \
                 updated_at = ?3 \
              WHERE config_id = ?4",
             params![account_id, remote_root, now, config_id],
@@ -922,13 +953,70 @@ mod tests {
             "Screenshots",
         )
         .unwrap();
-        s.mark_success(&job, "remote-id").unwrap();
+        assert!(!s.mark_success(&job, "remote-id").unwrap());
         let stats = s.stats("cfg").unwrap();
         assert_eq!(stats.uploaded, 0);
         assert_eq!(stats.queued, 1);
         let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         assert_eq!(next.fingerprint, "new");
-        assert_eq!(next.remote_file_id, "remote-id");
+        assert!(next.remote_file_id.is_empty());
+    }
+
+    #[test]
+    fn destination_change_invalidates_inflight_lease() {
+        let s = store();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "acct-old",
+            "Old Folder",
+        )
+        .unwrap();
+        let stale_job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.reset_destination("cfg", "acct-new", "New Folder")
+            .unwrap();
+        assert!(!s.mark_success(&stale_job, "drive-old").unwrap());
+        assert!(!s.mark_retry(&stale_job, "late", Utc::now()).unwrap());
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+
+        let fresh_job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_ne!(fresh_job.lease_id, stale_job.lease_id);
+        assert!(fresh_job.remote_file_id.is_empty());
+        assert!(s.mark_success(&fresh_job, "drive-new").unwrap());
+        assert_eq!(s.stats("cfg").unwrap().uploaded, 1);
+    }
+
+    #[test]
+    fn stale_lease_cannot_update_session_or_bytes() {
+        let s = store();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        let stale_job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.reset_destination("cfg", "account", "Screenshots")
+            .unwrap();
+        assert!(!s.set_bytes_total(&stale_job, 42).unwrap());
+        assert!(
+            !s.set_pregenerated_id(stale_job.id, stale_job.lease_id, "file")
+                .unwrap()
+        );
+        assert!(
+            !s.set_session(stale_job.id, stale_job.lease_id, "session", 42, "")
+                .unwrap()
+        );
+        assert!(!s.clear_session(stale_job.id, stale_job.lease_id).unwrap());
     }
 
     #[test]

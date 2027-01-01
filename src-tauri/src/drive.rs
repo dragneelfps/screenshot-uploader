@@ -120,6 +120,7 @@ pub struct UploadRequest {
     pub session_uri: String,
     pub session_size: u64,
     pub session_remote_id: String,
+    pub lease_id: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -301,7 +302,7 @@ impl DriveClient {
             String::new()
         } else if request.pregenerated_id.is_empty() {
             let id = self.generate_id().await?;
-            self.persist_pregenerated(request.job_id, &id)?;
+            self.persist_pregenerated(request.job_id, request.lease_id, &id)?;
             id
         } else {
             request.pregenerated_id.clone()
@@ -316,6 +317,7 @@ impl DriveClient {
             match self
                 .resume_existing_session(
                     request.job_id,
+                    request.lease_id,
                     &request.session_uri,
                     &request.local_path,
                     mime_type,
@@ -338,7 +340,7 @@ impl DriveClient {
                 Err(err) => return Err(err),
             }
         } else if !request.session_uri.is_empty() {
-            self.clear_persisted_session(request.job_id)?;
+            self.clear_persisted_session(request.job_id, request.lease_id)?;
         }
 
         let upload_result = if size <= MULTIPART_LIMIT {
@@ -689,6 +691,7 @@ impl DriveClient {
                 .await?;
             self.persist_session(
                 request.job_id,
+                request.lease_id,
                 &session_uri,
                 size,
                 if use_update { remote_id } else { "" },
@@ -707,7 +710,7 @@ impl DriveClient {
             {
                 Ok(result) => return Ok(result),
                 Err(err) if err.is_session_expired() => {
-                    let _ = self.clear_persisted_session(request.job_id);
+                    let _ = self.clear_persisted_session(request.job_id, request.lease_id);
                     if restarts >= MAX_SESSION_RESTARTS {
                         return Err(DriveError::Transient(format!(
                             "Google Drive upload session expired repeatedly: {err}"
@@ -846,6 +849,7 @@ impl DriveClient {
     async fn resume_existing_session(
         &self,
         job_id: i64,
+        lease_id: i64,
         session_url: &str,
         local_path: &Path,
         mime_type: &str,
@@ -858,7 +862,7 @@ impl DriveClient {
                 verify_uploaded_file(&value, size, expected_md5).map(Some)
             }
             SessionStatus::Expired => {
-                let _ = self.clear_persisted_session(job_id);
+                let _ = self.clear_persisted_session(job_id, lease_id);
                 Ok(None)
             }
             SessionStatus::Incomplete(offset) => {
@@ -877,7 +881,7 @@ impl DriveClient {
                 {
                     Ok(result) => Ok(Some(result)),
                     Err(err) if err.is_session_expired() => {
-                        let _ = self.clear_persisted_session(job_id);
+                        let _ = self.clear_persisted_session(job_id, lease_id);
                         Ok(None)
                     }
                     Err(err) => Err(err),
@@ -1233,11 +1237,16 @@ impl DriveClient {
             .unwrap_or(false))
     }
 
-    fn persist_pregenerated(&self, job_id: i64, id: &str) -> Result<(), DriveError> {
-        if let Some(store) = &self.store {
-            store
-                .set_pregenerated_id(job_id, id)
+    fn persist_pregenerated(&self, job_id: i64, lease_id: i64, id: &str) -> Result<(), DriveError> {
+        if job_id > 0
+            && let Some(store) = &self.store
+        {
+            let stored = store
+                .set_pregenerated_id(job_id, lease_id, id)
                 .map_err(|err| DriveError::Transient(format!("save upload ID: {err}")))?;
+            if !stored {
+                return Err(DriveError::Transient("upload job was superseded".into()));
+            }
         }
         Ok(())
     }
@@ -1245,23 +1254,34 @@ impl DriveClient {
     fn persist_session(
         &self,
         job_id: i64,
+        lease_id: i64,
         session_uri: &str,
         size: u64,
         remote_id: &str,
     ) -> Result<(), DriveError> {
-        if let Some(store) = &self.store {
-            store
-                .set_session(job_id, session_uri, size, remote_id)
+        if job_id > 0
+            && let Some(store) = &self.store
+        {
+            let stored = store
+                .set_session(job_id, lease_id, session_uri, size, remote_id)
                 .map_err(|err| DriveError::Transient(format!("save upload session: {err}")))?;
+            if !stored {
+                return Err(DriveError::Transient("upload job was superseded".into()));
+            }
         }
         Ok(())
     }
 
-    fn clear_persisted_session(&self, job_id: i64) -> Result<(), DriveError> {
-        if let Some(store) = &self.store {
-            store
-                .clear_session(job_id)
+    fn clear_persisted_session(&self, job_id: i64, lease_id: i64) -> Result<(), DriveError> {
+        if job_id > 0
+            && let Some(store) = &self.store
+        {
+            let cleared = store
+                .clear_session(job_id, lease_id)
                 .map_err(|err| DriveError::Transient(format!("clear upload session: {err}")))?;
+            if !cleared {
+                return Err(DriveError::Transient("upload job was superseded".into()));
+            }
         }
         Ok(())
     }
@@ -2092,6 +2112,7 @@ mod tests {
             session_uri: String::new(),
             session_size: 0,
             session_remote_id: String::new(),
+            lease_id: 0,
         };
         let result = client.upload(&request, on_progress).await.unwrap();
         assert_eq!(result.remote_file_id, "file-1");
@@ -2141,6 +2162,7 @@ mod tests {
             session_uri: String::new(),
             session_size: 0,
             session_remote_id: String::new(),
+            lease_id: 0,
         };
         let error = client
             .upload(&request, Arc::new(|_, _| {}))
@@ -2208,6 +2230,7 @@ mod tests {
             session_uri: String::new(),
             session_size: 0,
             session_remote_id: String::new(),
+            lease_id: 0,
         };
         let progress = Arc::new(StdMutex::new(Vec::<(u64, u64)>::new()));
         let sink = Arc::clone(&progress);
@@ -2280,9 +2303,11 @@ mod tests {
             .unwrap();
         let session_uri =
             format!("{base}/upload/drive/v3/files?uploadType=resumable&upload_id=sess");
-        store.set_pregenerated_id(job.id, "file-large").unwrap();
         store
-            .set_session(job.id, &session_uri, 6 * 1024 * 1024, "")
+            .set_pregenerated_id(job.id, job.lease_id, "file-large")
+            .unwrap();
+        store
+            .set_session(job.id, job.lease_id, &session_uri, 6 * 1024 * 1024, "")
             .unwrap();
         let client = test_client(&base, store.clone(), &dir.path().join("tokens"));
         let request = UploadRequest {
@@ -2297,6 +2322,7 @@ mod tests {
             session_uri,
             session_size: 6 * 1024 * 1024,
             session_remote_id: String::new(),
+            lease_id: job.lease_id,
         };
         let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
         assert_eq!(result.remote_file_id, "file-large");
@@ -2361,6 +2387,7 @@ mod tests {
             session_uri: String::new(),
             session_size: 0,
             session_remote_id: String::new(),
+            lease_id: 0,
         };
         let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
         assert_eq!(result.remote_file_id, "file-1");
@@ -2408,6 +2435,7 @@ mod tests {
             session_uri: String::new(),
             session_size: 0,
             session_remote_id: String::new(),
+            lease_id: 0,
         };
         let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
         assert_eq!(result.remote_file_id, "file-1");
