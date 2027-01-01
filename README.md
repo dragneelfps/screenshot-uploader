@@ -265,7 +265,7 @@ Only `contents: read` permission is used. Forked pull requests never receive Goo
 Triggered by pushing a version tag such as `v0.3.0`:
 
 1. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
-2. Uses the `production` GitHub environment's `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` secrets.
+2. Reads repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`. The job runs in the `production` environment; optional environment secrets with the same names override repository secrets.
 3. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
 4. Publishes a GitHub Release with:
    - `Screenshot-Uploader-Setup-<version>.exe`
@@ -273,11 +273,11 @@ Triggered by pushing a version tag such as `v0.3.0`:
    - `SHA256SUMS.txt`
    - Generated release notes.
 
-Configure the environment secrets once with GitHub CLI (values are read without being printed):
+Configure repository secrets once under **Settings → Secrets and variables → Actions**, or with GitHub CLI (values are read without being printed):
 
 ```powershell
-gh secret set SU_GOOGLE_CLIENT_ID --env production --repo dragneelfps/screenshot-uploader
-gh secret set SU_GOOGLE_CLIENT_SECRET --env production --repo dragneelfps/screenshot-uploader
+gh secret set SU_GOOGLE_CLIENT_ID --repo dragneelfps/screenshot-uploader
+gh secret set SU_GOOGLE_CLIENT_SECRET --repo dragneelfps/screenshot-uploader
 ```
 
 To publish a release:
@@ -293,7 +293,7 @@ To publish a release:
    git push origin main --tags
    ```
 
-GitHub environment protection rules can optionally require manual approval before the release job runs. The workflow requires `contents: write` only for the release job; credentials are never printed and PR builds do not use them.
+The `production` GitHub environment exists for optional protection rules such as manual approval before the release job runs. CI never references the OAuth secrets, so pull-request builds cannot read them. The release workflow requires `contents: write`; credentials are never printed.
 
 ## Current scope
 
