@@ -157,6 +157,10 @@ jobs:
           ) -join " "
           $env:CFLAGS = (@($env:CFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
           $env:CXXFLAGS = (@($env:CXXFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
+          foreach ($crate in @("aws-lc-sys", "libsqlite3-sys", "vswhom-sys")) {
+            cargo clean --manifest-path "src-tauri/Cargo.toml" --release -p $crate
+            if ($LASTEXITCODE -ne 0) { throw "cargo clean failed for $crate" }
+          }
           npm run bundle:windows
 
       - name: Scan built executable for embedded paths

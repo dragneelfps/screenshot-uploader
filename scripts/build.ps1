@@ -46,6 +46,15 @@ function Copy-BuildOutput([string]$source, [string]$destination) {
     Copy-Item $source $destination -Force
 }
 
+function Reset-NativeBuildCache {
+    # C/CMake build outputs cache absolute source paths; rebuild them with the
+    # current path-trimming flags so cached artifacts cannot reintroduce them.
+    foreach ($crate in @("aws-lc-sys", "libsqlite3-sys", "vswhom-sys")) {
+        cargo clean --manifest-path "src-tauri/Cargo.toml" --release -p $crate
+        if ($LASTEXITCODE -ne 0) { throw "cargo clean failed for $crate" }
+    }
+}
+
 Push-Location $root
 try {
     if (-not (Test-Path "node_modules")) {
@@ -69,6 +78,8 @@ try {
             }
         }
     }
+
+    Reset-NativeBuildCache
 
     if ($PortableOnly) {
         Write-Host "Building portable Rust/Tauri executable with the bundled Google OAuth client..."

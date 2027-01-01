@@ -27,6 +27,12 @@ fi
 echo "Building Svelte frontend..."
 npm run build
 
+# C/CMake build outputs cache absolute source paths; rebuild them with the
+# current path-trimming flags so cached artifacts cannot reintroduce them.
+for crate in aws-lc-sys libsqlite3-sys vswhom-sys; do
+    cargo clean --manifest-path src-tauri/Cargo.toml --release -p "$crate" >/dev/null 2>&1 || true
+done
+
 echo "Building Rust/Tauri application with the bundled Google OAuth client..."
 (
     cd src-tauri
