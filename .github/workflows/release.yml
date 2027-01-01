@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -16,13 +16,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build and publish Windows release
+  gate:
+    name: Validate release gate
     runs-on: windows-latest
-    timeout-minutes: 60
-    environment:
-      name: production
-      url: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Check out repository
@@ -30,10 +32,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Validate release version
+      - name: Verify trusted release source and CI
         id: version
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
           if ($tag -notmatch '^v(?<version>\d+\.\d+\.\d+)$') {
             throw "Release tags must look like v0.2.0; received '$tag'."
@@ -49,8 +54,57 @@ jobs:
             throw "Version mismatch for tag ${tag}: Cargo.toml=$cargoVersion, tauri.conf.json=$tauriVersion, package.json=$packageVersion."
           }
 
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not fetch origin/main for release validation."
+          }
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release commit $env:GITHUB_SHA is not reachable from origin/main. Publish releases only from main."
+          }
+
+          $guarded = @(
+            ".github/workflows/release.yml",
+            ".opencode/skills/publish-release/scripts/generate-release-notes.ps1",
+            ".opencode/skills/publish-release/scripts/publish-release.ps1",
+            ".opencode/skills/publish-release/scripts/validate-release.ps1"
+          )
+          git diff --exit-code origin/main HEAD -- $guarded
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release workflow/scripts on the tag differ from origin/main. Merge the release tooling changes to main before tagging."
+          }
+
+          $runsJson = gh api "repos/$($env:GITHUB_REPOSITORY)/actions/workflows/ci.yml/runs?head_sha=$($env:GITHUB_SHA)&status=completed&per_page=100" | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not query CI runs for commit $env:GITHUB_SHA."
+          }
+          $runs = ($runsJson | ConvertFrom-Json).workflow_runs
+          $successful = @($runs | Where-Object {
+            $_.head_sha -eq $env:GITHUB_SHA -and $_.conclusion -eq "success"
+          })
+          if ($successful.Count -eq 0) {
+            throw "No successful CI run was found for commit $env:GITHUB_SHA. Wait for CI to pass on main before tagging."
+          }
+
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Validated release version $version"
+          Write-Host "Release gate passed for $tag at $env:GITHUB_SHA (CI run $($successful[0].id))."
+
+  release:
+    name: Build and publish Windows release
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment:
+      name: production
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify release secrets
         shell: pwsh
@@ -91,7 +145,7 @@ jobs:
       - name: Generate release summary
         shell: pwsh
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.gate.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           & ".opencode/skills/publish-release/scripts/generate-release-notes.ps1" `
@@ -106,7 +160,7 @@ jobs:
       - name: Prepare release assets
         shell: pwsh
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.gate.outputs.version }}
         run: |
           $installerDir = "src-tauri/target/release/bundle/nsis"
           $installer = Get-ChildItem $installerDir -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue |
@@ -137,7 +191,7 @@ jobs:
       - name: Upload release workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: screenshot-uploader-windows-release-${{ steps.version.outputs.version }}
+          name: screenshot-uploader-windows-release-${{ needs.gate.outputs.version }}
           path: release/
           retention-days: 3
           if-no-files-found: error
@@ -164,4 +218,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed."
           }
-          Write-Host "Published GitHub Release $($env:TAG)."
+          Write-Host "Published GitHub Release $env:TAG."

@@ -111,10 +111,9 @@ The Windows release build can take 20–30 minutes from a cold cache. If the env
 
 The workflow:
 
-- Checks out full Git history and tags (`fetch-depth: 0`) so the previous release tag is available.
-- Validates tag format and version consistency.
+- Runs a secretless gate job that checks out full Git history and tags (`fetch-depth: 0`), validates tag format and version consistency, verifies the tagged commit is reachable from `origin/main`, and confirms the release workflow/scripts on the tag match `origin/main`.
+- Confirms a successful Windows CI run exists for the exact tagged commit before the build job can enter the protected `production` environment. Releases only deploy from `v*` tags and require maintainer approval of the `production` environment deployment.
 - Verifies release secrets are configured.
-- Runs frontend checks, Rust formatting/tests/Clippy.
 - Builds the NSIS installer with production OAuth credentials.
 - Passes the workflow token to `generate-release-notes.ps1` so it can identify the previous published GitHub Release and write `release-notes.md`.
 - Publishes `Screenshot-Uploader-Setup-<version>.exe`, `screenshot-uploader-<version>.exe`, and `SHA256SUMS.txt`.
