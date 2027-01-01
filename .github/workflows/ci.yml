@@ -64,9 +64,11 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Build Windows installer
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: npm run bundle:windows
 
       - name: Prepare CI artifacts
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $installerDir = "src-tauri/target/release/bundle/nsis"
@@ -92,6 +94,7 @@ jobs:
           Get-ChildItem artifact | Format-Table Name, Length
 
       - name: Upload CI artifacts
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: screenshot-uploader-windows-ci

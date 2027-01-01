@@ -280,8 +280,7 @@ Runs on pushes to `main`, pull requests targeting `main`, and manual dispatch:
 
 - Installs the Svelte frontend and runs `npm run check` and `npm run build`.
 - Runs `cargo fmt --check`, Rust tests, and Clippy with warnings denied.
-- Builds the NSIS installer with `npm run bundle:windows` using no Google OAuth secrets.
-- Uploads the test installer, portable executable, and SHA-256 checksum as a workflow artifact for 7 days.
+- On pull requests and manual runs, builds the NSIS installer with `npm run bundle:windows` using no Google OAuth secrets and uploads the test installer, portable executable, and SHA-256 checksum as a workflow artifact for 7 days. Routine `main` pushes are validation-only; release tags build the distributable installer.
 
 Only `contents: read` permission is used. Forked pull requests never receive Google credentials.
 
@@ -292,7 +291,7 @@ Triggered by pushing a version tag such as `v0.4.1`:
 1. Checks out full history and tags (`fetch-depth: 0`) so the previous release can be found.
 2. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
 3. Reads repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`. The job runs in the `production` environment; optional environment secrets with the same names override repository secrets.
-4. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
+4. Restores the Rust cache warmed by CI for the tagged commit and builds the NSIS installer with the bundled OAuth client. Frontend checks and Rust formatting/tests/Clippy already ran in CI for that commit.
 5. Generates a Markdown release summary from the commits between the previous published GitHub Release tag and the new tag, grouped by Conventional Commit type, with commit links, contributors, and a compare link. A tag left by a failed workflow is ignored as a comparison base.
 6. Creates the GitHub Release with the preinstalled GitHub CLI (`gh release create --notes-file release-notes.md --verify-tag`), replacing GitHub's automatic commit-list notes with the generated summary, and publishes:
    - `Screenshot-Uploader-Setup-<version>.exe`
