@@ -32,6 +32,10 @@ fn default_steam_remote_root() -> String {
     DEFAULT_STEAM_REMOTE_ROOT.to_owned()
 }
 
+fn default_include_existing() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SteamSettings {
@@ -118,6 +122,10 @@ pub struct Config {
     /// Google account (permission ID) this folder uploads with.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Whether files already present when the folder was added should be uploaded.
+    /// Existing configurations default to true to preserve their prior behavior.
+    #[serde(default = "default_include_existing")]
+    pub include_existing: bool,
     #[serde(default = "now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "now")]
@@ -145,6 +153,8 @@ pub struct ConfigInput {
     pub exclude_patterns: Option<Vec<String>>,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub include_existing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +319,7 @@ impl ConfigStore {
             include_extensions: input.include_extensions.unwrap_or_default(),
             exclude_patterns: input.exclude_patterns.unwrap_or_default(),
             account_id: normalize_account_id(input.account_id),
+            include_existing: input.include_existing.unwrap_or(true),
             created_at: created,
             updated_at: created,
             integration: None,
@@ -345,6 +356,7 @@ impl ConfigStore {
                 .exclude_patterns
                 .unwrap_or_else(|| existing.exclude_patterns.clone()),
             account_id: normalize_account_id(input.account_id),
+            include_existing: existing.include_existing,
             created_at: existing.created_at,
             updated_at: now(),
             integration: None,
@@ -565,6 +577,7 @@ mod tests {
             include_extensions: Some(vec!["PNG".into(), ".jpg".into(), "png".into()]),
             exclude_patterns: Some(vec![" temp/* ".into(), "temp/*".into()]),
             account_id: None,
+            include_existing: None,
         }
     }
 

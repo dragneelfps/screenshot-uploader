@@ -145,6 +145,13 @@ impl UploadStore {
                 storage_usage INTEGER,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS baseline_files (
+                config_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                modified_ms INTEGER NOT NULL,
+                PRIMARY KEY(config_id, relative_path)
+            );
             "#,
         )
         .context("initialize upload database")?;
@@ -686,6 +693,83 @@ impl UploadStore {
         )?;
         conn.execute(
             "DELETE FROM remote_folders WHERE account_id = ?1",
+            params![config_id],
+        )?;
+        conn.execute(
+            "DELETE FROM baseline_files WHERE config_id = ?1",
+            params![config_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_baseline(&self, config_id: &str, entries: &[(String, i64, i64)]) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM baseline_files WHERE config_id = ?1",
+            params![config_id],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO baseline_files(config_id, relative_path, size, modified_ms) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (relative_path, size, modified_ms) in entries {
+                stmt.execute(params![config_id, relative_path, size, modified_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_baseline(&self, config_id: &str) -> Result<HashMap<String, (i64, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT relative_path, size, modified_ms FROM baseline_files WHERE config_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![config_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+            ))
+        })?;
+        let mut baseline = HashMap::new();
+        for row in rows {
+            let (relative_path, metadata) = row?;
+            baseline.insert(relative_path, metadata);
+        }
+        Ok(baseline)
+    }
+
+    pub fn baseline_matches(
+        &self,
+        config_id: &str,
+        relative_path: &str,
+        size: i64,
+        modified_ms: i64,
+    ) -> Result<bool> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM baseline_files \
+             WHERE config_id = ?1 AND relative_path = ?2 AND size = ?3 AND modified_ms = ?4)",
+            params![config_id, relative_path, size, modified_ms],
+            |row| row.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    pub fn remove_baseline(&self, config_id: &str, relative_path: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM baseline_files WHERE config_id = ?1 AND relative_path = ?2",
+            params![config_id, relative_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_baseline(&self, config_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM baseline_files WHERE config_id = ?1",
             params![config_id],
         )?;
         Ok(())

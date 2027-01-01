@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -161,6 +162,13 @@ pub struct AppStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectOutcome {
     pub used_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderPreview {
+    pub file_count: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -339,6 +347,7 @@ impl Service {
             include_extensions: vec![".jpg".into(), ".jpeg".into(), ".png".into()],
             exclude_patterns: Vec::new(),
             account_id: settings.account_id.clone(),
+            include_existing: true,
             created_at: now,
             updated_at: now,
             integration: Some(IntegrationKind::Steam),
@@ -391,6 +400,7 @@ impl Service {
             include_extensions: vec![".png".into(), ".jpg".into(), ".jpeg".into()],
             exclude_patterns: Vec::new(),
             account_id: settings.account_id.clone(),
+            include_existing: true,
             created_at: now,
             updated_at: now,
             integration: Some(IntegrationKind::Nvidia),
@@ -993,6 +1003,89 @@ impl Service {
         Ok(items)
     }
 
+    pub fn preview_folder(
+        local_root: &str,
+        include_extensions: Option<Vec<String>>,
+        exclude_patterns: Option<Vec<String>>,
+    ) -> Result<FolderPreview> {
+        let local_root = local_root.trim();
+        if local_root.is_empty() {
+            bail!("Choose a local folder to watch.");
+        }
+        let root = Path::new(local_root);
+        if !root.is_absolute() {
+            bail!("local folder must be an absolute path");
+        }
+        if !root.is_dir() {
+            bail!("local folder is not accessible");
+        }
+        let defaults = crate::config::default_extensions();
+        let extensions =
+            crate::config::normalize_extensions(include_extensions.as_deref().unwrap_or(&defaults));
+        let excludes =
+            crate::config::normalize_patterns(exclude_patterns.as_deref().unwrap_or_default())?;
+        let now = Utc::now();
+        let preview_config = Config {
+            id: "preview".into(),
+            name: "Preview".into(),
+            local_root: local_root.to_owned(),
+            provider: PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshot Uploader".into(),
+            enabled: false,
+            include_extensions: extensions,
+            exclude_patterns: excludes,
+            account_id: None,
+            include_existing: false,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        };
+        let filter = files::FileFilter::new(&preview_config);
+        let stop = AtomicBool::new(false);
+        let mut preview = FolderPreview {
+            file_count: 0,
+            total_bytes: 0,
+        };
+        files::walk_files(root, &filter, &stop, |path, _relative| {
+            if let Ok(metadata) = fs::metadata(path)
+                && metadata.is_file()
+            {
+                preview.file_count += 1;
+                preview.total_bytes = preview.total_bytes.saturating_add(metadata.len());
+            }
+        })?;
+        Ok(preview)
+    }
+
+    fn write_baseline(config: &Config, store: &UploadStore) -> Result<usize> {
+        let filter = files::FileFilter::new(config);
+        let stop = AtomicBool::new(false);
+        let mut entries = Vec::new();
+        files::walk_files(
+            Path::new(&config.local_root),
+            &filter,
+            &stop,
+            |path, relative| {
+                if let Ok(metadata) = fs::metadata(&path)
+                    && metadata.is_file()
+                    && let Some(modified_ms) = files::modified_ms(&metadata)
+                {
+                    entries.push((relative, metadata.len() as i64, modified_ms));
+                }
+            },
+        )?;
+        store.replace_baseline(&config.id, &entries)?;
+        Ok(entries.len())
+    }
+
+    async fn record_baseline(&self, config: &Config) -> Result<usize> {
+        let config = config.clone();
+        let store = self.uploads.clone();
+        tokio::task::spawn_blocking(move || Self::write_baseline(&config, &store))
+            .await
+            .context("snapshot existing files task failed")?
+    }
+
     pub async fn add_config(&self, input: ConfigInput) -> Result<Config> {
         self.validate_account_choice(input.account_id.as_deref())?;
         let config = {
@@ -1002,6 +1095,19 @@ impl Service {
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
             store.add(input)?
         };
+        if !config.include_existing {
+            if let Err(err) = self.record_baseline(&config).await {
+                let mut store = self
+                    .configs
+                    .lock()
+                    .map_err(|_| anyhow!("configuration lock poisoned"))?;
+                let _ = store.delete(&config.id);
+                let _ = self.uploads.delete_config(&config.id);
+                return Err(err.context("snapshot existing files for new folder"));
+            }
+        } else {
+            self.uploads.clear_baseline(&config.id)?;
+        }
         if let Some(account_id) = config.account_id.as_deref() {
             self.uploads
                 .bind_config_account(&config.id, account_id, &config.remote_root)?;
@@ -1020,6 +1126,15 @@ impl Service {
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
             store.update(id, input)?
         };
+        if previous.local_root != config.local_root {
+            if config.include_existing {
+                self.uploads.clear_baseline(&config.id)?;
+            } else {
+                self.record_baseline(&config)
+                    .await
+                    .context("snapshot existing files after changing local folder")?;
+            }
+        }
         if previous.remote_root != config.remote_root {
             self.uploads.reset_destination(
                 &config.id,
@@ -1708,6 +1823,7 @@ mod tests {
                     include_extensions: None,
                     exclude_patterns: None,
                     account_id: Some(account_id.clone()),
+                    include_existing: None,
                 })
                 .unwrap();
             let second = store
@@ -1719,6 +1835,7 @@ mod tests {
                     include_extensions: None,
                     exclude_patterns: None,
                     account_id: Some(account_id.clone()),
+                    include_existing: None,
                 })
                 .unwrap();
             (first, second)
@@ -1813,6 +1930,7 @@ mod tests {
                 include_extensions: Some(vec![".png".into()]),
                 exclude_patterns: None,
                 account_id: None,
+                include_existing: None,
             })
             .unwrap();
         service
@@ -1838,6 +1956,7 @@ mod tests {
                     include_extensions: Some(vec![".png".into()]),
                     exclude_patterns: None,
                     account_id: None,
+                    include_existing: None,
                 },
             )
             .await
@@ -1851,6 +1970,48 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(next.remote_file_id.is_empty());
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn adding_folder_can_preview_and_baseline_existing_images() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        let nested = folder.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(folder.join("a.png"), b"12345").unwrap();
+        std::fs::write(nested.join("b.jpg"), b"1234").unwrap();
+        std::fs::write(folder.join("notes.txt"), b"ignored").unwrap();
+
+        let preview = Service::preview_folder(&folder.to_string_lossy(), None, None).unwrap();
+        assert_eq!(
+            preview,
+            FolderPreview {
+                file_count: 2,
+                total_bytes: 9
+            }
+        );
+
+        let service = test_service(dir.path());
+        let config = service
+            .add_config(ConfigInput {
+                name: "Folder".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: None,
+                exclude_patterns: None,
+                account_id: None,
+                include_existing: Some(false),
+            })
+            .await
+            .unwrap();
+        assert!(!config.include_existing);
+        let baseline = service.uploads.load_baseline(&config.id).unwrap();
+        assert_eq!(baseline.len(), 2);
+        assert!(baseline.contains_key("a.png"));
+        assert!(baseline.contains_key("nested/b.jpg"));
+        assert!(!baseline.contains_key("notes.txt"));
         service.engine.shutdown().await;
     }
 
@@ -1873,6 +2034,7 @@ mod tests {
                 include_extensions: Some(vec![".png".into()]),
                 exclude_patterns: None,
                 account_id: Some(account_id.clone()),
+                include_existing: None,
             })
             .unwrap();
         service
@@ -1906,6 +2068,7 @@ mod tests {
                     include_extensions: Some(vec![".png".into()]),
                     exclude_patterns: None,
                     account_id: None,
+                    include_existing: None,
                 },
             )
             .await
@@ -1941,6 +2104,7 @@ mod tests {
                 include_extensions: Some(vec![".png".into()]),
                 exclude_patterns: None,
                 account_id: None,
+                include_existing: None,
             })
             .unwrap();
         let token = OAuthToken {
@@ -2018,6 +2182,7 @@ mod tests {
                 include_extensions: None,
                 exclude_patterns: None,
                 account_id: None,
+                include_existing: None,
             })
             .unwrap();
         let err = service.open_drive_folder(&config.id).await.unwrap_err();
@@ -2052,6 +2217,7 @@ mod tests {
                 include_extensions: Some(vec![".png".into(), ".jpg".into()]),
                 exclude_patterns: None,
                 account_id: None,
+                include_existing: None,
             })
             .unwrap();
 

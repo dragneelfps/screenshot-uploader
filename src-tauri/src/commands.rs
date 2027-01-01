@@ -5,7 +5,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::config::{Config, ConfigInput};
-use crate::service::{AppStatus, ConnectOutcome, GalleryItem, Service};
+use crate::service::{AppStatus, ConnectOutcome, FolderPreview, GalleryItem, Service};
 use crate::updates::UpdateStatus;
 
 #[derive(Default)]
@@ -70,6 +70,20 @@ pub async fn update_config(
     input: ConfigInput,
 ) -> Result<Config, String> {
     service.update_config(&id, input).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn preview_folder(
+    local_root: String,
+    include_extensions: Option<Vec<String>>,
+    exclude_patterns: Option<Vec<String>>,
+) -> Result<FolderPreview, String> {
+    tokio::task::spawn_blocking(move || {
+        Service::preview_folder(&local_root, include_extensions, exclude_patterns)
+    })
+    .await
+    .map_err(text_error)?
+    .map_err(text_error)
 }
 
 #[tauri::command]

@@ -10,6 +10,7 @@ export interface Config {
   includeExtensions: string[];
   excludePatterns: string[];
   accountId: string | null;
+  includeExisting: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -22,6 +23,12 @@ export interface ConfigInput {
   includeExtensions: string[];
   excludePatterns: string[];
   accountId: string | null;
+  includeExisting: boolean;
+}
+
+export interface FolderPreview {
+  fileCount: number;
+  totalBytes: number;
 }
 
 export interface AccountView {

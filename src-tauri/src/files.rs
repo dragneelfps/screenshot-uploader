@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use glob::Pattern;
@@ -108,6 +108,15 @@ pub struct FileHashes {
 
 /// Removes Windows' verbatim `\\?\` prefix so paths can be opened or shown
 /// by native applications and the webview.
+pub fn modified_ms(metadata: &fs::Metadata) -> Option<i64> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as i64)
+}
+
 pub fn clean_path(path: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -371,6 +380,7 @@ mod tests {
             include_extensions: vec![".png".into(), ".jpg".into()],
             exclude_patterns: vec!["private/*".into(), "*.draft.png".into()],
             account_id: None,
+            include_existing: true,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             integration: None,

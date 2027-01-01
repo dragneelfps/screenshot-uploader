@@ -520,6 +520,7 @@ fn scan_once(
     cancel: &CancellationToken,
 ) -> Result<usize> {
     let filter = FileFilter::new(config);
+    let baseline = store.load_baseline(&config.id).unwrap_or_default();
     let stop = AtomicBool::new(false);
     let mut count = 0usize;
     let result = files::walk_files(
@@ -530,6 +531,17 @@ fn scan_once(
             if cancel.is_cancelled() {
                 stop.store(true, Ordering::Relaxed);
                 return;
+            }
+            if let Some((baseline_size, baseline_modified)) = baseline.get(&rel) {
+                if let Ok(metadata) = fs::metadata(&path)
+                    && metadata.len() as i64 == *baseline_size
+                    && files::modified_ms(&metadata) == Some(*baseline_modified)
+                {
+                    return;
+                }
+                if let Err(err) = store.remove_baseline(&config.id, &rel) {
+                    tracing::warn!(path = %path.display(), error = %err, "release file baseline");
+                }
             }
             match files::fingerprint_if_stable(&path, Duration::from_secs(2)) {
                 Ok(Some(hashes)) => {
@@ -745,6 +757,16 @@ async fn verify_and_enqueue(
     };
     if !FileFilter::new(&config).matches(&relative, false) || cancel.is_cancelled() {
         return;
+    }
+    if let Some(modified_ms) = files::modified_ms(&third)
+        && store
+            .baseline_matches(&config.id, &relative, third.len() as i64, modified_ms)
+            .unwrap_or(false)
+    {
+        return;
+    }
+    if let Err(err) = store.remove_baseline(&config.id, &relative) {
+        tracing::warn!(path = %relative, error = %err, "release file baseline");
     }
     if let Err(err) = store.enqueue(
         &config.id,
@@ -1156,6 +1178,7 @@ mod tests {
             include_extensions: vec![".png".into()],
             exclude_patterns: vec![],
             account_id: None,
+            include_existing: true,
             created_at: now,
             updated_at: now,
             integration: None,
@@ -1189,6 +1212,63 @@ mod tests {
         engine.shutdown().await;
     }
 
+    #[test]
+    fn scan_skips_baselined_files_until_they_change() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = UploadStore::open(state.path().join("uploads.db")).unwrap();
+        let file = root.path().join("shot.png");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        std::fs::write(&file, b"original").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        let metadata = fs::metadata(&file).unwrap();
+        let baseline = vec![(
+            "shot.png".to_owned(),
+            metadata.len() as i64,
+            files::modified_ms(&metadata).unwrap(),
+        )];
+        store.replace_baseline("cfg", &baseline).unwrap();
+
+        let now = Utc::now();
+        let config = Config {
+            id: "cfg".into(),
+            name: "Test".into(),
+            local_root: root.path().to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: true,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: None,
+            include_existing: false,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        };
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+        assert_eq!(store.stats("cfg").unwrap().queued, 0);
+
+        std::fs::write(&file, b"changed content").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        assert_eq!(store.stats("cfg").unwrap().queued, 1);
+        assert!(store.load_baseline("cfg").unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reload_does_not_requeue_inflight_uploads() {
         let root = tempdir().unwrap();
@@ -1212,6 +1292,7 @@ mod tests {
             include_extensions: vec![".png".into()],
             exclude_patterns: vec![],
             account_id: None,
+            include_existing: true,
             created_at: now,
             updated_at: now,
             integration: None,
@@ -1273,6 +1354,7 @@ mod tests {
             include_extensions: vec![".png".into()],
             exclude_patterns: vec![],
             account_id: None,
+            include_existing: true,
             created_at: now,
             updated_at: now,
             integration: None,
@@ -1355,6 +1437,7 @@ mod tests {
             include_extensions: vec![".png".into(), ".jpg".into(), ".jpeg".into()],
             exclude_patterns: vec![],
             account_id: None,
+            include_existing: true,
             created_at: now,
             updated_at: now,
             integration: Some(crate::config::IntegrationKind::Nvidia),

@@ -1,10 +1,10 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api, errorMessage } from "./api";
-  import type { AccountView, Config, ConfigInput } from "./types";
+  import type { AccountView, Config, ConfigInput, FolderPreview } from "./types";
   import { accountStorage } from "./account";
   import Icon from "./Icon.svelte";
-  import { filePathStem } from "./ui";
+  import { filePathStem, formatBytes } from "./ui";
 
   const DEFAULT_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic"];
 
@@ -34,6 +34,11 @@
     untrack(() => (config ? (config.accountId ?? "") : (accounts[0]?.permissionId ?? ""))),
   );
   let enabled = $state(untrack(() => config?.enabled ?? true));
+  let includeExisting = $state(untrack(() => config?.includeExisting ?? false));
+  let preview = $state<FolderPreview | null>(null);
+  let previewLoading = $state(false);
+  let previewError = $state<string | null>(null);
+  let previewSeq = 0;
   let step = $state<1 | 2>(untrack(() => (config ? 2 : 1)));
   let showAdvanced = $state(
     untrack(() => {
@@ -89,6 +94,35 @@
   $effect(() => {
     if (step === 1) folderInput?.focus();
     else remoteInput?.focus();
+  });
+
+  $effect(() => {
+    const root = localRoot.trim();
+    const extensions = extensionList;
+    const excludes = excludeList;
+    const seq = ++previewSeq;
+    if (isEdit || !root) {
+      preview = null;
+      previewLoading = false;
+      previewError = null;
+      return;
+    }
+    previewLoading = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api.previewFolder(root, extensions, excludes);
+        if (seq !== previewSeq) return;
+        preview = result;
+        previewError = null;
+      } catch (err) {
+        if (seq !== previewSeq) return;
+        preview = null;
+        previewError = errorMessage(err);
+      } finally {
+        if (seq === previewSeq) previewLoading = false;
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
   });
 
   function splitExtensions(value: string): string[] {
@@ -180,6 +214,7 @@
       includeExtensions: extensionList,
       excludePatterns: excludeList,
       accountId: accountId || null,
+      includeExisting: isEdit ? (config?.includeExisting ?? true) : includeExisting,
     };
     try {
       const saved = config ? await api.updateConfig(config.id, input) : await api.addConfig(input);
@@ -288,16 +323,59 @@
             </div>
           {/if}
 
+          {#if !isEdit && localRoot.trim()}
+            <div class="existing-files-choice">
+              {#if previewLoading}
+                <span class="field-help">Checking existing images…</span>
+              {:else if previewError}
+                <span class="field-help">
+                  Could not inspect existing images. Only images added or changed after setup will upload.
+                </span>
+              {:else if preview}
+                {#if preview.fileCount > 0}
+                  <label class="toggle-row">
+                    <input type="checkbox" bind:checked={includeExisting} disabled={saving} />
+                    <span>
+                      <strong>Also upload existing images</strong>
+                      <small>
+                        Found {preview.fileCount} existing
+                        {preview.fileCount === 1 ? "image" : "images"} ({formatBytes(preview.totalBytes)}).
+                        Leave unchecked to upload only images added or changed after setup.
+                      </small>
+                    </span>
+                  </label>
+                {:else}
+                  <span class="field-help">
+                    No existing images found. New images will upload automatically after setup.
+                  </span>
+                {/if}
+              {/if}
+            </div>
+          {/if}
+
           <div class="step-tip">
             <Icon name="shield" size={16} />
-            <span>Your folder stays local. Only new images are sent to the Google Drive destination you choose next.</span>
+            <span>
+              {!isEdit
+                ? includeExisting
+                  ? "Existing images will also be queued for upload. "
+                  : "Only images added or changed after setup will upload. "
+                : "Changes affect how this folder is watched. "}
+              Your original files stay local; only queued images are sent to the Google Drive destination.
+            </span>
           </div>
         {:else}
           <div class="selected-source">
             <span class="source-icon cyan"><Icon name="folder" size={17} /></span>
             <div class="selected-copy">
               <strong>{folderName}</strong>
-              <span title={localRoot}>{localRoot} · Subfolders included</span>
+              <span title={localRoot}>
+                {localRoot} · Subfolders included{!isEdit
+                  ? includeExisting
+                    ? " · Existing images included"
+                    : " · Only images added after setup"
+                  : ""}
+              </span>
             </div>
             <span class="selected-check"><Icon name="check" size={13} />Selected</span>
             <button class="text-link" type="button" onclick={goBack} disabled={saving}>Change</button>
