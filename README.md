@@ -268,7 +268,7 @@ Triggered by pushing a version tag such as `v0.3.0`:
 2. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
 3. Reads repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`. The job runs in the `production` environment; optional environment secrets with the same names override repository secrets.
 4. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
-5. Generates a Markdown release summary from the commits between the previous merged release tag and the new tag, grouped by Conventional Commit type, with commit links, contributors, and a compare link.
+5. Generates a Markdown release summary from the commits between the previous published GitHub Release tag and the new tag, grouped by Conventional Commit type, with commit links, contributors, and a compare link. A tag left by a failed workflow is ignored as a comparison base.
 6. Creates the GitHub Release with the preinstalled GitHub CLI (`gh release create --notes-file release-notes.md --verify-tag`), replacing GitHub's automatic commit-list notes with the generated summary, and publishes:
    - `Screenshot-Uploader-Setup-<version>.exe`
    - `screenshot-uploader-<version>.exe`
@@ -290,7 +290,7 @@ A project-level OpenCode skill lives at `.opencode/skills/publish-release/SKILL.
 Scripts under `.opencode/skills/publish-release/scripts/`:
 
 - `validate-release.ps1` — read-only preflight. Checks branch/cleanliness/sync with `origin/main`, all six version fields, required files, secret references and secret names, the `production` environment, absence of existing local/remote tags and GitHub Releases, at least one commit since the previous merged release tag, successful CI for the exact `HEAD`, and the generated release summary.
-- `generate-release-notes.ps1` — shared by the skill and release workflow to build the release summary from commits since the previous merged `v*` release tag (or all commits for the initial release).
+- `generate-release-notes.ps1` — shared by the skill and release workflow to build the release summary from commits since the previous merged `v*` tag that has a published GitHub Release (or all commits for the initial release). Failed-release tags are ignored when published releases can be queried.
 - `publish-release.ps1` — runs full preflight, previews the generated summary, and is dry-run by default. With `-Execute`, it creates an annotated tag and pushes only that tag without force.
 
 Typical flow:

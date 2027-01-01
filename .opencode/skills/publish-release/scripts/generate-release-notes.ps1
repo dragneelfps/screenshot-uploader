@@ -82,21 +82,19 @@ try {
         exit 1
     }
 
-    $previousTag = $null
-    $previousVersion = $null
-    $candidates = @(
+    $mergedCandidates = @(
         $tagsResult.Output |
             ForEach-Object { ($_ -join "").Trim() } |
             Where-Object { $_ -and $_ -ne $tag -and $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } |
             Sort-Object { [version]($_.Substring(1)) } -Descending
     )
-    if ($candidates.Count -gt 0) {
-        $previousTag = $candidates[0]
-        $previousVersion = [version]($previousTag.Substring(1))
-    }
-    if ($previousTag -and $previousVersion -ge $versionObject) {
-        Write-Host "Target version $tag must be newer than the previous merged release tag $previousTag." -ForegroundColor Red
-        exit 1
+    if ($mergedCandidates.Count -gt 0) {
+        $highestMergedTag = $mergedCandidates[0]
+        $highestMergedVersion = [version]($highestMergedTag.Substring(1))
+        if ($highestMergedVersion -ge $versionObject) {
+            Write-Host "Target version $tag must be newer than the newest merged release tag $highestMergedTag." -ForegroundColor Red
+            exit 1
+        }
     }
 
     if (-not $Repo) {
@@ -112,6 +110,42 @@ try {
             }
         }
     }
+
+    # Compare against the newest merged tag that has a published GitHub Release.
+    # A tag left behind by a failed workflow is not a released version. If the
+    # release list cannot be queried, fall back to the newest merged tag.
+    $previousTag = $null
+    $publishedReleaseTags = $null
+    $ghCommand = Get-Command gh -ErrorAction SilentlyContinue
+    if ($Repo -and $ghCommand) {
+        $releaseListResult = Invoke-Capture gh @(
+            "release", "list",
+            "--repo", $Repo,
+            "--exclude-drafts",
+            "--exclude-pre-releases",
+            "--limit", "200",
+            "--json", "tagName"
+        )
+        if ($releaseListResult.ExitCode -eq 0) {
+            try {
+                $releaseListText = ($releaseListResult.Output -join "`n").Trim()
+                $publishedReleaseTags = @()
+                if ($releaseListText) {
+                    $publishedReleaseTags = @((($releaseListText | ConvertFrom-Json)) | ForEach-Object { $_.tagName } | Where-Object { $_ })
+                }
+            } catch {
+                $publishedReleaseTags = $null
+            }
+        }
+    }
+    $releaseCandidates = $mergedCandidates
+    if ($null -ne $publishedReleaseTags) {
+        $releaseCandidates = @($mergedCandidates | Where-Object { $publishedReleaseTags -contains $_ })
+    }
+    if ($releaseCandidates.Count -gt 0) {
+        $previousTag = $releaseCandidates[0]
+    }
+
     $serverUrl = if ($env:GITHUB_SERVER_URL) { $env:GITHUB_SERVER_URL.TrimEnd("/") } else { "https://github.com" }
     $repoUrl = if ($Repo) { "$serverUrl/$Repo" } else { $null }
 

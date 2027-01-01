@@ -12,7 +12,7 @@ Publishes a Windows release of Screenshot Uploader by validating the repository,
 Run all commands from the repository root on Windows.
 
 - `scripts/validate-release.ps1` — read-only release preflight. Accepts optional `-Version 0.3.0` and `-Repo owner/name`; defaults to the version in `package.json` and the repository detected by `gh`.
-- `scripts/generate-release-notes.ps1` — builds the release summary from commits between the previous merged `v*` release tag and the target ref. Used by the preflight, the publish preview, and the release GitHub Action. Supports `-Version`, `-ToRef`, `-OutputPath`, and `-Repo`. Without `-OutputPath` it prints Markdown to stdout.
+- `scripts/generate-release-notes.ps1` — builds the release summary from commits between the previous merged `v*` tag that has a published GitHub Release and the target ref. A tag left by a failed release is not counted as the previous release; if the GitHub Release list cannot be queried it falls back to the newest merged tag. Used by the preflight, the publish preview, and the release GitHub Action. Supports `-Version`, `-ToRef`, `-OutputPath`, and `-Repo`. Without `-OutputPath` it prints Markdown to stdout.
 - `scripts/publish-release.ps1` — re-runs the full preflight, previews the generated release summary, and is dry-run by default. With `-Execute`, creates an annotated tag and pushes only that tag without force.
 
 ## Guardrails
@@ -71,7 +71,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-r
 
 Without `-Execute`, this re-runs validation, prints the generated Markdown release summary, and prints the version/repository without creating or pushing anything.
 
-The summary is generated from `git log --no-merges` between the previous merged `v*` release tag and `HEAD`. Commits are grouped into Features, Fixes, Performance, Refactoring, Documentation, Tests, Build and CI, and Other Changes using their Conventional Commit prefix. It includes short commit links, contributors, and a compare link. If there is no previous release tag, the whole history is summarized as the initial release.
+The summary is generated from `git log --no-merges` between the previous merged `v*` tag with a published GitHub Release and `HEAD`. Commits are grouped into Features, Fixes, Performance, Refactoring, Documentation, Tests, Build and CI, and Other Changes using their Conventional Commit prefix. It includes short commit links, contributors, and a compare link. If there is no previous published release, the whole history is summarized as the initial release.
 
 To preview only the summary, run:
 
@@ -116,7 +116,7 @@ The workflow:
 - Verifies release secrets are configured.
 - Runs frontend checks, Rust formatting/tests/Clippy.
 - Builds the NSIS installer with production OAuth credentials.
-- Runs the same `generate-release-notes.ps1` script to write `release-notes.md`.
+- Passes the workflow token to `generate-release-notes.ps1` so it can identify the previous published GitHub Release and write `release-notes.md`.
 - Publishes `Screenshot-Uploader-Setup-<version>.exe`, `screenshot-uploader-<version>.exe`, and `SHA256SUMS.txt`.
 - Publishes with the preinstalled GitHub CLI: `gh release create <tag> <assets...> --title ... --notes-file release-notes.md --verify-tag`. This replaces GitHub's automatic commit-list notes with the generated summary and requires no third-party release action.
 
@@ -155,7 +155,7 @@ Report the tag, commit, release URL, workflow run URL, asset names, and the gene
 | No commits since the previous release | There is nothing new to release. Do not tag until new commits are on `main`. |
 | Release summary is missing or wrong | Run `generate-release-notes.ps1` directly, inspect the previous-tag selection and commit range, and fix the script before tagging. |
 | Tag push rejected | Leave the remote untouched. The script cleans up the local tag. Diagnose permissions/protection and retry only if the tag was not created remotely. |
-| Release workflow fails after tag push | Inspect with `gh run view <run-id> --log-failed` (redact secrets), fix on `main`, bump the patch version, and publish the next tag. Do not retag the failed version. |
+| Release workflow fails after tag push | Inspect with `gh run view <run-id> --log-failed` (redact secrets), fix on `main`, bump the patch version, and publish the next tag. The failed tag is not treated as the previous published release by the summary generator. Do not retag the failed version. |
 | Release assets missing | Treat the workflow as failed and follow the previous row. |
 
 ## Useful commands

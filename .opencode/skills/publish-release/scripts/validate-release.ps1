@@ -226,6 +226,12 @@ try {
     } else {
         Write-Pass "Release workflow uses the generated release summary instead of automatic notes."
     }
+    $badInterpolations = [regex]::Matches($workflowText, '\$[A-Za-z_][A-Za-z0-9_]*:(?![A-Za-z_])')
+    if ($badInterpolations.Count -gt 0) {
+        Write-Fail "Release workflow has invalid PowerShell interpolation (use `${name}: instead of `$name:: $($badInterpolations[0].Value))."
+    } else {
+        Write-Pass "Release workflow inline PowerShell has no unscoped variable-before-colon interpolation."
+    }
 
     Write-Host ""
     Write-Host "5. GitHub repository, secrets and tags"
