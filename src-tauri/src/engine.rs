@@ -461,13 +461,10 @@ impl Engine {
             old.cancel.cancel();
             let mut handles = old.handles;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            for index in 0..handles.len() {
+            for handle in &mut handles {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if tokio::time::timeout(remaining, &mut handles[index])
-                    .await
-                    .is_err()
-                {
-                    handles[index].abort();
+                if tokio::time::timeout(remaining, &mut *handle).await.is_err() {
+                    handle.abort();
                 }
             }
         }
