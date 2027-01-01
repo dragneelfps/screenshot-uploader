@@ -106,7 +106,7 @@ Tokens are stored under the service name `screenshot-uploader` in the OS keychai
 
 ## Releases
 
-CI runs checks, tests, Clippy, and fmt on Windows. Pushing a version tag such as `v0.4.1` (matching `package.json`, `Cargo.toml`, and `tauri.conf.json`) runs the release workflow, which requires repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` and publishes the installer, portable executable, and `SHA256SUMS.txt`.
+CI runs checks, tests, Clippy, and fmt on Windows. Pushing a version tag such as `v0.5.0` (matching `package.json`, `Cargo.toml`, and `tauri.conf.json`) runs the release workflow, which requires repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` and publishes the installer, portable executable, and `SHA256SUMS.txt`.
 
 To validate and publish a release, use the `publish-release` skill (see [SKILL.md](.opencode/skills/publish-release/SKILL.md)):
 
