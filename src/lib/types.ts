@@ -66,11 +66,27 @@ export interface SteamView {
   queue: QueueStats;
 }
 
+export interface UploadActivity {
+  jobId: number;
+  configId: string;
+  configName: string;
+  fileName: string;
+  relativePath: string;
+  isSteam: boolean;
+  state: "queued" | "uploading" | "uploaded" | "retry_wait" | "failed" | "canceled" | string;
+  bytesUploaded: number;
+  bytesTotal: number;
+  attempts: number;
+  error: string | null;
+  updatedAt: string;
+}
+
 export interface AppStatus {
   running: boolean;
   oauthConfigured: boolean;
   configs: ConfigView[];
   steam: SteamView;
+  activity: UploadActivity[];
 }
 
 export interface ConnectOutcome {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,23 @@ pub struct ConfigView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UploadActivity {
+    pub job_id: i64,
+    pub config_id: String,
+    pub config_name: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub is_steam: bool,
+    pub state: String,
+    pub bytes_uploaded: u64,
+    pub bytes_total: u64,
+    pub attempts: i64,
+    pub error: Option<String>,
+    pub updated_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SteamView {
     pub enabled: bool,
     pub available: bool,
@@ -58,6 +75,7 @@ pub struct AppStatus {
     pub oauth_configured: bool,
     pub configs: Vec<ConfigView>,
     pub steam: SteamView,
+    pub activity: Vec<UploadActivity>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,15 +291,19 @@ impl Service {
             .lock()
             .map(|cache| cache.clone())
             .unwrap_or_default();
+        let mut config_lookup: HashMap<String, (String, bool)> = configs
+            .iter()
+            .map(|config| (config.id.clone(), (config.name.clone(), config.steam)))
+            .collect();
         let mut views = Vec::with_capacity(configs.len());
-        for config in configs {
+        for config in &configs {
             let auth_ready = snapshot.auth_ready.contains(&config.id);
             let connected = auth_ready || connected_cache.contains(&config.id);
             let watcher_active = snapshot.watchers.contains(&config.id);
             let runtime_error = snapshot.errors.get(&config.id).cloned();
             let queue = self.uploads.stats(&config.id)?;
             views.push(ConfigView {
-                config,
+                config: config.clone(),
                 connected,
                 auth_ready,
                 watcher_active,
@@ -351,11 +373,61 @@ impl Service {
             queue,
         };
 
+        if let Some(config) = synthetic {
+            config_lookup.insert(config.id.clone(), (config.name.clone(), config.steam));
+        }
+        let live_progress = self.engine.upload_progress();
+        let records = self.uploads.recent_activity(100)?;
+        let mut activity = Vec::with_capacity(records.len());
+        for record in records {
+            let (config_name, is_steam) = config_lookup
+                .get(&record.config_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let is_steam = record.config_id.starts_with("steam-");
+                    (
+                        if is_steam {
+                            "Steam Screenshots".to_owned()
+                        } else {
+                            "Removed folder".to_owned()
+                        },
+                        is_steam,
+                    )
+                });
+            let live = live_progress.get(&record.id).copied().unwrap_or_default();
+            let mut bytes_uploaded = live.bytes_uploaded;
+            let bytes_total = live.bytes_total;
+            if record.state == "uploaded" {
+                bytes_uploaded = bytes_total;
+            }
+            let file_name = record
+                .relative_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&record.relative_path)
+                .to_owned();
+            activity.push(UploadActivity {
+                job_id: record.id,
+                config_id: record.config_id,
+                config_name,
+                file_name,
+                relative_path: record.relative_path,
+                is_steam,
+                state: record.state,
+                bytes_uploaded,
+                bytes_total,
+                attempts: record.attempts,
+                error: record.last_error,
+                updated_at: record.updated_at,
+            });
+        }
+
         Ok(AppStatus {
             running: snapshot.running,
             oauth_configured,
             configs: views,
             steam: steam_view,
+            activity,
         })
     }
 

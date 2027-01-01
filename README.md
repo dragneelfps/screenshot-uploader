@@ -10,6 +10,7 @@ The previous Go/Fyne implementation is preserved in Git history (commit `820d84b
 - Waits for files to settle before upload, avoiding partially written screenshots.
 - Runs a reconciliation scan every five minutes for missed events and reconnects.
 - Uses a persistent SQLite upload queue with content fingerprints and restart recovery.
+- Shows per-file upload activity with live progress bars, queued/uploading/retrying/uploaded/failed states, and per-file errors.
 - Creates nested Google Drive folders and uploads with Drive resumable sessions.
 - Retries network failures, rate limits, and server errors with exponential backoff.
 - Supports multiple folder configurations, each with its own Google account token.
@@ -159,6 +160,8 @@ Start hidden in the tray with `--background`. Release builds use the Windows GUI
 
 The status card shows queued, uploading, waiting-to-retry, failed, and uploaded counts plus the latest error. **Retry queue** requeues failed or waiting jobs.
 
+The **Upload activity** panel lists up to 100 recent files, with active work first. Each row shows the file name, folder/configuration, state badge, a progress bar with uploaded/total bytes and percentage while uploading, completed progress, partial progress for interrupted/failed transfers, and any error. Progress is measured as the request body streams to Google Drive and updates through the status poll.
+
 ## Steam Screenshots
 
 The Steam card is a one-click integration separate from ordinary folders. Turn on **Enable Upload for Steam Screenshots** and the Rust backend:
@@ -239,7 +242,7 @@ Local deletions and renames are not propagated to Drive. Changed content updates
 ## Tests
 
 - Svelte/TypeScript: `npm run check`.
-- Rust: 29 unit/integration tests covering configuration migration and validation, credential fallback, OAuth credential precedence, token format compatibility, Drive error classification, file filters and hashing, queue lifecycle/recovery, recursive runtime watching of a new nested image, and Steam account/VDF/library/game-name/path handling.
+- Rust: 31 unit/integration tests covering configuration migration and validation, credential fallback, OAuth credential precedence, token format compatibility, Drive error classification, streaming upload progress accounting, file filters and hashing, queue lifecycle/recovery/activity ordering, recursive runtime watching of a new nested image, and Steam account/VDF/library/game-name/path handling.
 - Clippy is clean with warnings denied.
 - Release build script and Windows NSIS installer verified with test OAuth credentials embedded in the binary. The test installer was removed afterward.
 
@@ -333,6 +336,7 @@ Implemented in this migration:
 - Bundled OAuth client, per-user keychain tokens, Drive upload and retries.
 - Recursive watching, reconciliation, persistent queue, launch at login, single instance.
 - One-click Steam Screenshots integration with account/auto-discovery and per-game Drive folders.
+- Live per-file upload activity with progress bars, state badges, partial-progress reporting, and errors.
 - Windows NSIS installer with per-user installation, Start Menu shortcut, uninstall entry, and WebView2 bootstrap.
 - Compatibility with the existing config and queue formats; schema v2 adds Steam settings.
 
@@ -344,6 +348,6 @@ Not yet implemented:
 - Google Drive folder picker for arbitrary existing folders.
 - Remote deletion/rename synchronization or bidirectional sync.
 - Additional providers such as Dropbox, OneDrive, or S3.
-- Per-file progress and a detailed activity history screen.
+- Request cancellation/pause controls per file and a searchable multi-day upload history.
 
 See [PLAN.md](PLAN.md) for the migration plan and acceptance criteria.

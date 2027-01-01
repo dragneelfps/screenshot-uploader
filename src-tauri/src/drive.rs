@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
+use futures_util::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
@@ -54,6 +56,9 @@ impl From<OAuthError> for DriveError {
     }
 }
 
+/// Called with `(bytes_uploaded, bytes_total)` as the request body is streamed.
+pub type UploadProgress = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct UploadRequest {
     pub local_path: PathBuf,
@@ -104,7 +109,11 @@ impl DriveClient {
         self.request_json(Method::GET, &url, None).await.map(|_| ())
     }
 
-    pub async fn upload(&self, request: &UploadRequest) -> Result<UploadResult, DriveError> {
+    pub async fn upload(
+        &self,
+        request: &UploadRequest,
+        on_progress: UploadProgress,
+    ) -> Result<UploadResult, DriveError> {
         let metadata = tokio::fs::metadata(&request.local_path)
             .await
             .map_err(|err| {
@@ -150,7 +159,16 @@ impl DriveClient {
 
         if !remote_id.is_empty() {
             match self.start_session(&remote_id, name, size).await {
-                Ok(session) => return self.put_upload(&session, &request.local_path, size).await,
+                Ok(session) => {
+                    return self
+                        .put_upload(
+                            &session,
+                            &request.local_path,
+                            size,
+                            Arc::clone(&on_progress),
+                        )
+                        .await;
+                }
                 Err(err) if err.is_not_found() => {
                     // The previously recorded file was deleted in Drive. Recreate it below.
                 }
@@ -161,7 +179,8 @@ impl DriveClient {
         let session = self
             .start_session_for_create(&folder_id, name, size)
             .await?;
-        self.put_upload(&session, &request.local_path, size).await
+        self.put_upload(&session, &request.local_path, size, on_progress)
+            .await
     }
 
     async fn access_token(&self, force_refresh: bool) -> Result<String, DriveError> {
@@ -308,11 +327,12 @@ impl DriveClient {
         session_url: &str,
         local_path: &Path,
         size: u64,
+        on_progress: UploadProgress,
     ) -> Result<UploadResult, DriveError> {
         let file = tokio::fs::File::open(local_path).await.map_err(|err| {
             DriveError::Transient(format!("open {}: {err}", local_path.display()))
         })?;
-        let stream = ReaderStream::new(file);
+        let stream = stream_with_progress(file, size, on_progress);
         let body = reqwest::Body::wrap_stream(stream);
         let response = self
             .http
@@ -456,6 +476,23 @@ impl DriveClient {
             .unwrap_or_default()
             .to_owned())
     }
+}
+
+fn stream_with_progress(
+    file: tokio::fs::File,
+    size: u64,
+    on_progress: UploadProgress,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    let uploaded = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&uploaded);
+    ReaderStream::new(file).map(move |result| {
+        if let Ok(chunk) = &result {
+            let sent =
+                counter.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+            on_progress(sent, size);
+        }
+        result
+    })
 }
 
 fn files_url(file_id: Option<&str>, query: &[(&str, &str)]) -> String {
@@ -613,6 +650,35 @@ mod tests {
     fn json_sizes_support_strings_and_numbers() {
         assert_eq!(json_i64(&json!("1234")), Some(1234));
         assert_eq!(json_i64(&json!(1234)), Some(1234));
+    }
+
+    #[tokio::test]
+    async fn progress_reports_each_chunk_up_to_the_total_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screenshot.bin");
+        let data = vec![7u8; 70_000];
+        std::fs::write(&path, &data).unwrap();
+        let updates = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let update_sink = Arc::clone(&updates);
+        let on_progress: UploadProgress = Arc::new(move |sent, total| {
+            update_sink.lock().unwrap().push((sent, total));
+        });
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let mut stream = Box::pin(stream_with_progress(file, data.len() as u64, on_progress));
+        let mut bytes_read = 0usize;
+        while let Some(chunk) = stream.next().await {
+            bytes_read += chunk.unwrap().len();
+        }
+        assert_eq!(bytes_read, data.len());
+
+        let updates = updates.lock().unwrap();
+        assert!(!updates.is_empty());
+        assert!(updates.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(updates.iter().all(|(_, total)| *total == data.len() as u64));
+        assert_eq!(
+            updates.last().copied(),
+            Some((data.len() as u64, data.len() as u64))
+        );
     }
 
     #[test]
