@@ -344,7 +344,7 @@ impl ConfigStore {
             exclude_patterns: input
                 .exclude_patterns
                 .unwrap_or_else(|| existing.exclude_patterns.clone()),
-            account_id: normalize_account_id(input.account_id).or(existing.account_id.clone()),
+            account_id: normalize_account_id(input.account_id),
             created_at: existing.created_at,
             updated_at: now(),
             integration: None,
@@ -595,6 +595,25 @@ mod tests {
         assert!(!store.get(&added.id).unwrap().enabled);
         store.delete(&added.id).unwrap();
         assert!(store.configs().is_empty());
+    }
+
+    #[test]
+    fn update_preserves_explicit_account_choice_and_allows_clearing() {
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let mut store = ConfigStore::open(dir.path().join("config.json")).unwrap();
+        let mut add_input = input(root.path());
+        add_input.account_id = Some("acct-1".into());
+        let added = store.add(add_input).unwrap();
+        assert_eq!(added.account_id.as_deref(), Some("acct-1"));
+
+        let mut same = input(root.path());
+        same.account_id = Some("acct-1".into());
+        let kept = store.update(&added.id, same).unwrap();
+        assert_eq!(kept.account_id.as_deref(), Some("acct-1"));
+
+        let cleared = store.update(&added.id, input(root.path())).unwrap();
+        assert!(cleared.account_id.is_none());
     }
 
     #[test]

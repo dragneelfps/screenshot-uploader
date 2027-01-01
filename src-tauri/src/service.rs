@@ -1026,12 +1026,22 @@ impl Service {
                 config.account_id.as_deref().unwrap_or(""),
                 &config.remote_root,
             )?;
-        } else if previous.account_id != config.account_id
-            && let Some(account_id) = config.account_id.as_deref()
-        {
-            self.uploads
-                .bind_config_account(&config.id, account_id, &config.remote_root)?;
-            let _ = self.credentials.delete_async(&config.id).await;
+        } else if previous.account_id != config.account_id {
+            match config.account_id.as_deref() {
+                Some(account_id) => {
+                    self.uploads.bind_config_account(
+                        &config.id,
+                        account_id,
+                        &config.remote_root,
+                    )?;
+                    let _ = self.credentials.delete_async(&config.id).await;
+                }
+                None => {
+                    self.uploads
+                        .reset_destination(&config.id, "", &config.remote_root)?;
+                    let _ = self.credentials.delete_async(&config.id).await;
+                }
+            }
         }
         self.reload().await?;
         Ok(config)
@@ -1832,6 +1842,75 @@ mod tests {
             )
             .await
             .unwrap();
+        let stats = service.uploads.stats(&config.id).unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        let next = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(next.remote_file_id.is_empty());
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn editing_config_clears_account_binding_and_remote_identity() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let account_id = format!("test-account-{}", Uuid::new_v4().simple());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Folder".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: Some(account_id.clone()),
+            })
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                "/tmp/a.png",
+                "a.png",
+                "fp",
+                "md5",
+                &account_id,
+                "Screenshots",
+            )
+            .unwrap();
+        let job = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(service.uploads.mark_success(&job, "drive-old").unwrap());
+        assert_eq!(service.uploads.stats(&config.id).unwrap().uploaded, 1);
+
+        let updated = service
+            .update_config(
+                &config.id,
+                ConfigInput {
+                    name: "Folder".into(),
+                    local_root: folder.to_string_lossy().into_owned(),
+                    remote_root: "Screenshots".into(),
+                    enabled: Some(false),
+                    include_extensions: Some(vec![".png".into()]),
+                    exclude_patterns: None,
+                    account_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated.account_id.is_none());
         let stats = service.uploads.stats(&config.id).unwrap();
         assert_eq!(stats.uploaded, 0);
         assert_eq!(stats.queued, 1);
