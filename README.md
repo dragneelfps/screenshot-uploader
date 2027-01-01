@@ -287,7 +287,7 @@ Only `contents: read` permission is used. Forked pull requests never receive Goo
 
 ### Release (`release.yml`)
 
-Triggered by pushing a version tag such as `v0.3.0`:
+Triggered by pushing a version tag such as `v0.4.0`:
 
 1. Checks out full history and tags (`fetch-depth: 0`) so the previous release can be found.
 2. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
@@ -347,7 +347,7 @@ Typical flow:
 5. Verify the release, its assets, and that the body starts with `## Release Summary`:
 
    ```powershell
-   gh release view v0.3.0 --repo dragneelfps/screenshot-uploader --json url,isDraft,isPrerelease,assets,body
+   gh release view v0.4.0 --repo dragneelfps/screenshot-uploader --json url,isDraft,isPrerelease,assets,body
    ```
 
 ## Current scope
