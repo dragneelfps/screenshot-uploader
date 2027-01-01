@@ -142,19 +142,40 @@ jobs:
           SU_GOOGLE_CLIENT_ID: ${{ secrets.SU_GOOGLE_CLIENT_ID }}
           SU_GOOGLE_CLIENT_SECRET: ${{ secrets.SU_GOOGLE_CLIENT_SECRET }}
         run: |
+          function Get-ShortPath([string]$value) {
+            if (-not (Test-Path -LiteralPath $value)) { return $value }
+            try {
+              $fso = New-Object -ComObject Scripting.FileSystemObject
+              if (Test-Path -LiteralPath $value -PathType Container) {
+                return $fso.GetFolder($value).ShortPath
+              }
+              return $fso.GetFile($value).ShortPath
+            } catch {
+              return $value
+            }
+          }
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $workspace = $env:GITHUB_WORKSPACE
+          $cargoHomeShort = Get-ShortPath $cargoHome
+          $rustupHomeShort = Get-ShortPath $rustupHome
+          $workspaceShort = Get-ShortPath $workspace
+          $profileShort = Get-ShortPath $env:USERPROFILE
           $env:RUSTFLAGS = (@($env:RUSTFLAGS) + @(
             "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$cargoHomeShort=/cargo",
             "--remap-path-prefix=$rustupHome=/rustup",
-            "--remap-path-prefix=$env:GITHUB_WORKSPACE=."
-          ) | Where-Object { $_ }) -join " "
-          $trimFlags = @(
-            "/d1trimfile:$cargoHome",
-            "/d1trimfile:$rustupHome",
-            "/d1trimfile:$env:GITHUB_WORKSPACE",
-            "/d1trimfile:$env:USERPROFILE"
-          ) -join " "
+            "--remap-path-prefix=$rustupHomeShort=/rustup",
+            "--remap-path-prefix=$workspace=.",
+            "--remap-path-prefix=$workspaceShort=."
+          ) | Select-Object -Unique | Where-Object { $_ }) -join " "
+          $trimPaths = @(
+            $cargoHome, $cargoHomeShort,
+            $rustupHome, $rustupHomeShort,
+            $workspace, $workspaceShort,
+            $env:USERPROFILE, $profileShort
+          ) | Select-Object -Unique
+          $trimFlags = ($trimPaths | ForEach-Object { "/d1trimfile:$_" }) -join " "
           $env:CFLAGS = (@($env:CFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
           $env:CXXFLAGS = (@($env:CXXFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
           foreach ($crate in @("aws-lc-sys", "libsqlite3-sys", "vswhom-sys")) {

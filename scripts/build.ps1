@@ -12,23 +12,44 @@ if ([string]::IsNullOrWhiteSpace($ClientID) -or [string]::IsNullOrWhiteSpace($Cl
     throw "Set SU_GOOGLE_CLIENT_ID and SU_GOOGLE_CLIENT_SECRET in the environment before building a distributable app."
 }
 
+function Get-ShortPath([string]$value) {
+    if (-not (Test-Path -LiteralPath $value)) { return $value }
+    try {
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        if (Test-Path -LiteralPath $value -PathType Container) {
+            return $fso.GetFolder($value).ShortPath
+        }
+        return $fso.GetFile($value).ShortPath
+    } catch {
+        return $value
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $previousRustFlags = $env:RUSTFLAGS
 $previousCFlags = $env:CFLAGS
 $previousCxxFlags = $env:CXXFLAGS
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+$cargoHomeShort = Get-ShortPath $cargoHome
+$rustupHomeShort = Get-ShortPath $rustupHome
+$rootShort = Get-ShortPath $root
+$profileShort = Get-ShortPath $env:USERPROFILE
 $remapFlags = @(
     "--remap-path-prefix=$cargoHome=/cargo",
+    "--remap-path-prefix=$cargoHomeShort=/cargo",
     "--remap-path-prefix=$rustupHome=/rustup",
-    "--remap-path-prefix=$root=."
-)
-$trimFlags = @(
-    "/d1trimfile:$cargoHome",
-    "/d1trimfile:$rustupHome",
-    "/d1trimfile:$root",
-    "/d1trimfile:$env:USERPROFILE"
-) -join " "
+    "--remap-path-prefix=$rustupHomeShort=/rustup",
+    "--remap-path-prefix=$root=.",
+    "--remap-path-prefix=$rootShort=."
+) | Select-Object -Unique
+$trimPaths = @(
+    $cargoHome, $cargoHomeShort,
+    $rustupHome, $rustupHomeShort,
+    $root, $rootShort,
+    $env:USERPROFILE, $profileShort
+) | Select-Object -Unique
+$trimFlags = ($trimPaths | ForEach-Object { "/d1trimfile:$_" }) -join " "
 $env:RUSTFLAGS = (@($previousRustFlags) + $remapFlags | Where-Object { $_ }) -join " "
 $env:CFLAGS = (@($previousCFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
 $env:CXXFLAGS = (@($previousCxxFlags) + @($trimFlags) | Where-Object { $_ }) -join " "

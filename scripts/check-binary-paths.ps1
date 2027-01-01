@@ -24,8 +24,14 @@ foreach ($filePath in $Path) {
     $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $filePath).Path)
     $text = [System.Text.Encoding]::ASCII.GetString($bytes)
     foreach ($pattern in $patterns) {
-        if ($text.IndexOf($pattern.Needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            throw "Embedded build path detected in $(Split-Path -Leaf $filePath): $($pattern.Label). Build with --remap-path-prefix."
+        $index = $text.IndexOf($pattern.Needle, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($index -ge 0) {
+            $start = [Math]::Max(0, $index - 40)
+            $length = [Math]::Min(140, $text.Length - $start)
+            $snippet = $text.Substring($start, $length)
+            $snippet = [regex]::Replace($snippet, '(?i)([A-Za-z]:[\\/]Users[\\/])[^\\/\s]+', '$1<user>')
+            $snippet = [regex]::Replace($snippet, '[^\x20-\x7E]', '?')
+            throw "Embedded build path detected in $(Split-Path -Leaf $filePath): $($pattern.Label) [$snippet]. Build with --remap-path-prefix."
         }
     }
     Write-Host "Path scan passed: $filePath"
