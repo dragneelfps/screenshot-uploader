@@ -14,22 +14,43 @@ foreach ($command in @("git", "gh", "node")) {
     }
 }
 
-$root = (& git rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not ($root -join "").Trim()) {
+function Invoke-Capture([string]$FilePath, [string[]]$Arguments) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $FilePath @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    return [pscustomobject]@{
+        ExitCode = $code
+        Output   = @($output | ForEach-Object { "$_" })
+    }
+}
+
+function Write-CapturedOutput($Result) {
+    foreach ($line in @($Result.Output)) {
+        if ($line) { Write-Host $line }
+    }
+}
+
+$rootResult = Invoke-Capture git @("rev-parse", "--show-toplevel")
+if ($rootResult.ExitCode -ne 0 -or -not ($rootResult.Output -join "").Trim()) {
     Write-Host "This script must run inside the Screenshot Uploader Git repository." -ForegroundColor Red
     exit 1
 }
-$root = ($root -join "").Trim()
+$root = ($rootResult.Output -join "").Trim()
 Push-Location $root
 
 try {
-    $packageVersion = (& node -p "require('./package.json').version" 2>$null)
-    if ($LASTEXITCODE -ne 0) {
+    $packageResult = Invoke-Capture node @("-p", "require('./package.json').version")
+    if ($packageResult.ExitCode -ne 0) {
         Write-Host "Could not read package.json version." -ForegroundColor Red
         exit 1
     }
 
-    $targetVersion = if ($Version) { $Version.Trim() } else { ($packageVersion -join "").Trim() }
+    $targetVersion = if ($Version) { $Version.Trim() } else { ($packageResult.Output -join "").Trim() }
     if ($targetVersion.StartsWith("v") -or $targetVersion.StartsWith("V")) {
         $targetVersion = $targetVersion.Substring(1)
     }
@@ -39,16 +60,18 @@ try {
     }
     $tag = "v$targetVersion"
 
-    # Always re-run the full preflight immediately before any tag is created.
-    $validator = Join-Path $PSScriptRoot "validate-release.ps1"
     $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
     $shell = if ($pwsh) { $pwsh.Source } else { (Get-Command powershell -ErrorAction Stop).Source }
+
+    # Always re-run the full preflight immediately before any tag is created.
+    $validator = Join-Path $PSScriptRoot "validate-release.ps1"
     $validatorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $validator, "-Version", $targetVersion)
     if ($Repo) {
         $validatorArgs += @("-Repo", $Repo)
     }
-    & $shell @validatorArgs
-    if ($LASTEXITCODE -ne 0) {
+    $validationResult = Invoke-Capture $shell $validatorArgs
+    Write-CapturedOutput $validationResult
+    if ($validationResult.ExitCode -ne 0) {
         Write-Host ""
         Write-Host "Release was not started because preflight validation failed." -ForegroundColor Red
         exit 1
@@ -63,8 +86,9 @@ try {
         $generatorArgs += @("-Repo", $Repo)
     }
     try {
-        & $shell @generatorArgs
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $summaryPath)) {
+        $summaryResult = Invoke-Capture $shell $generatorArgs
+        if ($summaryResult.ExitCode -ne 0 -or -not (Test-Path $summaryPath)) {
+            Write-CapturedOutput $summaryResult
             Write-Host "Could not generate the release summary." -ForegroundColor Red
             exit 1
         }
@@ -74,12 +98,12 @@ try {
     }
 
     if (-not $Repo) {
-        $repoResult = (& gh repo view --json nameWithOwner --jq ".nameWithOwner" 2>$null)
-        if ($LASTEXITCODE -ne 0 -or -not ($repoResult -join "").Trim()) {
+        $repoResult = Invoke-Capture gh @("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+        if ($repoResult.ExitCode -ne 0 -or -not ($repoResult.Output -join "").Trim()) {
             Write-Host "Could not resolve the GitHub repository name." -ForegroundColor Red
             exit 1
         }
-        $Repo = ($repoResult -join "").Trim()
+        $Repo = ($repoResult.Output -join "").Trim()
     }
 
     Write-Host ""
@@ -92,36 +116,56 @@ try {
         exit 0
     }
 
-    $head = (& git rev-parse HEAD).Trim()
+    $headResult = Invoke-Capture git @("rev-parse", "HEAD")
+    if ($headResult.ExitCode -ne 0) {
+        Write-Host "Could not resolve HEAD." -ForegroundColor Red
+        exit 1
+    }
+    $head = ($headResult.Output -join "").Trim()
     $beforePush = [DateTime]::UtcNow.AddSeconds(-10)
-    $commitSubject = (& git log -1 --pretty=%s).Trim()
+    $subjectResult = Invoke-Capture git @("log", "-1", "--pretty=%s")
+    $commitSubject = ($subjectResult.Output -join "").Trim()
 
     Write-Host ""
     Write-Host "Creating annotated tag $tag at $($head.Substring(0, [Math]::Min(7, $head.Length))) ($commitSubject)..."
-    & git tag -a $tag -m "Release $tag"
-    if ($LASTEXITCODE -ne 0) {
+    $tagResult = Invoke-Capture git @("tag", "-a", $tag, "-m", "Release $tag")
+    if ($tagResult.ExitCode -ne 0) {
+        Write-CapturedOutput $tagResult
         Write-Host "Failed to create tag $tag." -ForegroundColor Red
         exit 1
     }
 
-    & git push origin "refs/tags/$tag"
-    if ($LASTEXITCODE -ne 0) {
+    $pushResult = Invoke-Capture git @("push", "origin", "refs/tags/$tag")
+    if ($pushResult.ExitCode -ne 0) {
+        Write-CapturedOutput $pushResult
         Write-Host "Failed to push tag $tag. Removing the newly created local tag." -ForegroundColor Red
-        & git tag -d $tag | Out-Null
+        $deleteResult = Invoke-Capture git @("tag", "-d", $tag)
+        if ($deleteResult.ExitCode -ne 0) {
+            Write-CapturedOutput $deleteResult
+            Write-Host "Could not remove local tag $tag; remove it manually after investigating." -ForegroundColor Red
+        }
         exit 1
     }
 
     Write-Host "Tag $tag pushed to origin." -ForegroundColor Green
-    Write-Host "Release workflow should now build with the production OAuth secrets and publish the GitHub Release."
+    Write-Host "Release workflow should now build with the release OAuth secrets and publish the GitHub Release."
 
     $run = $null
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         Start-Sleep -Seconds 3
-        $runsRaw = (& gh run list --repo $Repo --workflow "release.yml" --event push --commit $head --limit 10 --json "databaseId,status,conclusion,url,headSha,createdAt,event" 2>$null)
-        if ($LASTEXITCODE -ne 0 -or -not ($runsRaw -join "").Trim()) {
+        $runsResult = Invoke-Capture gh @(
+            "run", "list",
+            "--repo", $Repo,
+            "--workflow", "release.yml",
+            "--event", "push",
+            "--commit", $head,
+            "--limit", "10",
+            "--json", "databaseId,status,conclusion,url,headSha,createdAt,event"
+        )
+        if ($runsResult.ExitCode -ne 0 -or -not ($runsResult.Output -join "").Trim()) {
             continue
         }
-        $runs = @(($runsRaw -join "`n") | ConvertFrom-Json)
+        $runs = @((($runsResult.Output -join "`n") | ConvertFrom-Json))
         $candidate = $runs |
             Where-Object {
                 $_.headSha -eq $head -and
@@ -149,7 +193,7 @@ try {
 
     Write-Host ""
     Write-Host "After the workflow succeeds, verify the release:"
-    Write-Host "  gh release view $tag --repo $Repo --json url,isDraft,isPrerelease,assets"
+    Write-Host "  gh release view $tag --repo $Repo --json url,isDraft,isPrerelease,assets,body"
     Write-Host "Expected assets: Screenshot-Uploader-Setup-$targetVersion.exe, screenshot-uploader-$targetVersion.exe, SHA256SUMS.txt"
 } finally {
     Pop-Location

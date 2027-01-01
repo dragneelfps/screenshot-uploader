@@ -17,8 +17,14 @@ function Write-Fail([string]$Message) {
 }
 
 function Invoke-Capture([string]$FilePath, [string[]]$Arguments) {
-    $output = & $FilePath @Arguments 2>$null
-    $code = $LASTEXITCODE
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $FilePath @Arguments 2>$null
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
     return [pscustomobject]@{
         ExitCode = $code
         Output   = @($output)
