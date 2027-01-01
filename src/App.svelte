@@ -44,9 +44,36 @@
   let pollTimer: number | undefined;
   let updateStartupTimer: number | undefined;
   let updatePollTimer: number | undefined;
-  let updateNotifiedVersion: string | null = null;
+  let fallbackUpdateNotificationDay: string | null = null;
 
-  const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+  const UPDATE_NOTIFICATION_STORAGE_KEY = "screenshot-uploader.last-update-notification-day";
+
+  function todayKey(): string {
+    const now = new Date();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    return `${now.getFullYear()}-${month}-${day}`;
+  }
+
+  function shouldNotifyUpdateToday(): boolean {
+    const today = todayKey();
+    try {
+      return window.localStorage.getItem(UPDATE_NOTIFICATION_STORAGE_KEY) !== today;
+    } catch {
+      return fallbackUpdateNotificationDay !== today;
+    }
+  }
+
+  function markUpdateNotifiedToday(): void {
+    const today = todayKey();
+    fallbackUpdateNotificationDay = today;
+    try {
+      window.localStorage.setItem(UPDATE_NOTIFICATION_STORAGE_KEY, today);
+    } catch {
+      // Fall back to the in-memory day marker when storage is unavailable.
+    }
+  }
 
   const steamActive = $derived(status?.steam.enabled ?? false);
   const nvidiaActive = $derived(status?.nvidia.enabled ?? false);
@@ -137,13 +164,10 @@
       if (!mounted) return;
       updateStatus = result;
       if (result.updateAvailable) {
-        const newlySeen = updateNotifiedVersion !== result.latestVersion;
-        if (newlySeen) {
-          updateNotifiedVersion = result.latestVersion;
-        }
         if (!automatic) {
           updateDismissed = false;
-        } else if (newlySeen) {
+        } else if (shouldNotifyUpdateToday()) {
+          markUpdateNotifiedToday();
           updateDismissed = false;
           notify("info", `Screenshot Uploader ${result.latestVersion} is available.`, 9000);
         }

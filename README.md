@@ -62,7 +62,7 @@ Embedded desktop OAuth credentials are extractable and must not be treated as se
 2. Click **Connect Google Drive** and finish sign-in in the browser.
 3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder.
 4. Closing the window keeps the app in the tray; use **Quit** to stop it. **Launch at login** and **Check for updates** are in the footer.
-5. Update checks run at startup and every six hours. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually.
+5. Update checks run at startup and every 10 minutes. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually, and an update notification is shown at most once per day.
 
 **Steam Screenshots:** enable the card to auto-detect the Steam account and screenshots, then upload to `Steam Screenshots/<Game Name> [AppID]/<file>`.
 
