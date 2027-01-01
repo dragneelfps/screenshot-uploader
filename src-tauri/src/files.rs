@@ -10,14 +10,14 @@ use glob::Pattern;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::config::Config;
+use crate::config::{Config, IntegrationKind};
 
 const SKIPPED_DIRS: &[&str] = &[".git", ".hg", ".svn", "node_modules"];
 
 pub struct FileFilter {
     extensions: HashSet<String>,
     excludes: Vec<Pattern>,
-    steam: bool,
+    integration: Option<IntegrationKind>,
 }
 
 impl FileFilter {
@@ -33,7 +33,7 @@ impl FileFilter {
                 .iter()
                 .filter_map(|pattern| Pattern::new(pattern).ok())
                 .collect(),
-            steam: cfg.steam,
+            integration: cfg.integration,
         }
     }
 
@@ -47,19 +47,29 @@ impl FileFilter {
         }
         let base = relative.rsplit('/').next().unwrap_or(relative);
         if is_dir {
-            if self.steam {
-                return crate::steam::is_layout_directory(relative);
-            }
-            if SKIPPED_DIRS.contains(&base) {
+            return match self.integration {
+                Some(IntegrationKind::Steam) => crate::steam::is_layout_directory(relative),
+                Some(IntegrationKind::Nvidia) => crate::nvidia::is_gallery_directory(relative),
+                None => {
+                    if SKIPPED_DIRS.contains(&base) {
+                        false
+                    } else {
+                        !self
+                            .excludes
+                            .iter()
+                            .any(|pattern| pattern.matches(relative))
+                    }
+                }
+            };
+        }
+        match self.integration {
+            Some(IntegrationKind::Steam) if !crate::steam::is_screenshot_file(relative) => {
                 return false;
             }
-            return !self
-                .excludes
-                .iter()
-                .any(|pattern| pattern.matches(relative));
-        }
-        if self.steam && !crate::steam::is_screenshot_file(relative) {
-            return false;
+            Some(IntegrationKind::Nvidia) if !crate::nvidia::is_gallery_image(relative) => {
+                return false;
+            }
+            _ => {}
         }
         let ext = Path::new(relative)
             .extension()
@@ -231,7 +241,7 @@ mod tests {
             exclude_patterns: vec!["private/*".into(), "*.draft.png".into()],
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
-            steam: false,
+            integration: None,
         }
     }
 
@@ -251,7 +261,7 @@ mod tests {
     #[test]
     fn steam_filter_accepts_only_screenshot_layouts() {
         let mut cfg = config();
-        cfg.steam = true;
+        cfg.integration = Some(IntegrationKind::Steam);
         cfg.include_extensions = vec![".jpg".into(), ".png".into()];
         cfg.exclude_patterns.clear();
         let filter = FileFilter::new(&cfg);
@@ -266,6 +276,25 @@ mod tests {
         assert!(!filter.matches("730/screenshots/notes.txt", false));
         assert!(!filter.matches("730/other/20260101_1.jpg", false));
         assert!(!filter.matches("steamapps/appmanifest_730.acf", false));
+    }
+
+    #[test]
+    fn nvidia_filter_accepts_profile_images_only() {
+        let mut cfg = config();
+        cfg.integration = Some(IntegrationKind::Nvidia);
+        cfg.include_extensions = vec![".png".into(), ".jpg".into(), ".jpeg".into()];
+        cfg.exclude_patterns.clear();
+        let filter = FileFilter::new(&cfg);
+
+        assert!(filter.matches("The Witcher 3", true));
+        assert!(filter.matches("The Witcher 3/Sub Dir", true));
+        assert!(filter.matches("The Witcher 3/screenshot.png", false));
+        assert!(filter.matches("The Witcher 3/Sub Dir/capture.JPG", false));
+        assert!(!filter.matches("stray.png", false));
+        assert!(!filter.matches("Desktop/clip.mp4", false));
+        assert!(!filter.matches("Desktop/notes.txt", false));
+        assert!(!filter.matches(".hidden", true));
+        assert!(!filter.matches("Desktop/.hidden.png", false));
     }
 
     #[test]

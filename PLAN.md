@@ -83,6 +83,18 @@ The SQLite schema is unchanged from the Go baseline: unique `(config_id, relativ
 - Upload mapping: `<AppID>/screenshots/<tail>` becomes `<Game Name> [AppID]/<tail>` under the `Steam Screenshots` Drive root. Folder names are sanitized for Drive and capped at 80 characters.
 - A dedicated Svelte Steam card provides the **Enable Upload for Steam Screenshots** one-click toggle, detected account/path, account chooser, connection controls, queue counts, and errors.
 
+### NVIDIA Screenshots integration
+
+- Top-level `nvidia` settings in schema v3: `enabled`, optional manual `galleryRoot`, and `remoteRoot` defaulting to `NVIDIA Screenshots`.
+- Discovers the active gallery from `UGCTracker.json` under `%LOCALAPPDATA%\NVIDIA Corporation\NVIDIA Overlay` (with minor layout fallbacks), retrying briefly if the tracker is temporarily locked or mid-write.
+- Infers each candidate root by walking up from image entries to the profile folder, ignores missing roots, and prefers the root with the newest image entry with image count as a tiebreaker. Videos are never considered.
+- A manual gallery folder can be selected in the NVIDIA card; clearing the override re-runs tracker detection. Changing the folder reloads the synthetic integration.
+- Enabling creates an in-memory synthetic configuration (`nvidia-screenshots`) with filesystem integration marker `Nvidia`; it is never written to `config.json`.
+- The NVIDIA filter accepts only `<profile>/<image>` and nested paths below a profile folder for `.png`, `.jpg`, and `.jpeg`. Root-level images, `.mp4` recordings, hidden paths, symlinks, and non-images are ignored.
+- Upload mapping: `<profile>/<tail>` becomes `<sanitized profile>/<tail>` under the `NVIDIA Screenshots` Drive root.
+- Existing Google tokens are copied to the NVIDIA credential key when enabling so sign-in is normally reused. Connecting, disconnecting, retrying, and disabling are independent from Steam and ordinary folders.
+- A dedicated Svelte NVIDIA card shows the detected or manual gallery path, detection source, destination, status, queue counts, folder controls, and connection actions. Activity rows use a distinct NVIDIA icon.
+
 ### OAuth and Google Drive
 
 - One application-owned Desktop OAuth client.
@@ -120,7 +132,8 @@ Completed:
 - Rust backend modules, Svelte UI, Tauri tray/single-instance/autostart.
 - Rust-native watcher, scanner, queue, workers, OAuth, Drive client.
 - Steam Screenshots integration: discovery, account selection, VDF parsing, game-name resolution/cache, synthetic watcher, Drive game folders, one-click Svelte card.
-- Existing config/token compatibility; schema v2 migration adds Steam settings.
+- NVIDIA Screenshots integration: tracker discovery with custom roots, manual folder fallback/re-detect, image-only filter and profile path mapping, synthetic watcher, credential reuse, one-click Svelte card.
+- Existing config/token compatibility; schema v3 migration adds Steam and NVIDIA settings.
 - Unit/integration tests, Clippy clean, Svelte check clean.
 - Windows debug and release builds verified.
 - Windows NSIS installer support: per-user install, Start Menu shortcut, WebView2 bootstrapper, uninstall registration, GUI-subsystem release executable, build script copies `Screenshot-Uploader-Setup.exe` and portable exe to `build/`.
@@ -171,3 +184,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 7. End users never enter API keys or OAuth client credentials.
 8. Existing Go user configuration and queue data remain readable.
 9. Enabling Steam Screenshots automatically finds the Steam account and routes each screenshot to `Steam Screenshots/<Game Name> [AppID]/`.
+10. Enabling NVIDIA Screenshots discovers the configured gallery (or accepts a manual folder), ignores videos and root-level files, and routes profile images to `NVIDIA Screenshots/<Game or Profile Name>/`.

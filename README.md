@@ -15,6 +15,7 @@ The previous Go/Fyne implementation is preserved in Git history (commit `820d84b
 - Retries network failures, rate limits, and server errors with exponential backoff.
 - Supports multiple folder configurations, each with its own Google account token.
 - One-click **Enable Upload for Steam Screenshots** integration that finds the Steam installation, account, and game names automatically.
+- One-click **Enable Upload for NVIDIA Screenshots** integration that discovers the NVIDIA gallery, including custom gallery locations, and uploads images by game or capture profile.
 - Ships one application-owned OAuth client, so users only sign in and never enter credentials.
 - Stores per-user OAuth tokens in the OS keychain, with an owner-protected file fallback.
 - Runs in the system tray; closing the window keeps uploads running.
@@ -183,6 +184,25 @@ The integration reuses a working Google Drive token from an existing folder conf
 
 The repository includes `C:\Program Files (x86)\Steam\userdata\181608701\760`-style layouts in its unit tests and defaults the integration parent to `Steam Screenshots`.
 
+## NVIDIA Screenshots
+
+NVIDIA App and GeForce Experience store their gallery in a user-configurable folder. Turn on **Enable Upload for NVIDIA Screenshots** and the backend:
+
+1. Reads `%LOCALAPPDATA%\NVIDIA Corporation\NVIDIA Overlay\UGCTracker.json` and infers the active gallery root from its image entries. Custom locations such as `D:\Nvidia Recordings` are supported, and the newest image entry determines the active root when old and new locations both appear in the tracker.
+2. Ignores videos (`.mp4`) and all non-image files. Only `.png`, `.jpg`, and `.jpeg` captures inside a profile folder are uploaded; images directly in the gallery root are ignored.
+3. Uses the top-level gallery folder as the game or profile name and preserves any nested folders underneath it. The profile name is sanitized for Google Drive.
+4. Uploads to:
+
+   ```text
+   NVIDIA Screenshots/<Game or Profile Name>/<remaining path>
+   ```
+
+   For example: `NVIDIA Screenshots/The Witcher 3/The Witcher 3 Screenshot 2026.07.25 - 01.28.52.07.png`.
+
+5. Watches the gallery for new captures and scans existing images when enabled. If NVIDIA's tracker is unavailable or the folder moved, the card shows the error and offers **Choose NVIDIA folder** plus **Re-detect** once a manual folder is selected.
+
+Like Steam, NVIDIA reuses a working Google Drive token from another configuration or integration when possible. Connecting and disconnecting NVIDIA independently remains supported, and disabling it pauses its watcher while keeping queued jobs and Drive files. Changing the gallery folder refreshes the synthetic configuration without requiring another sign-in.
+
 ## Data locations
 
 | Platform | Configuration | Database and logs |
@@ -191,7 +211,7 @@ The repository includes `C:\Program Files (x86)\Steam\userdata\181608701\760`-st
 | macOS | `~/Library/Application Support/screenshot-uploader/config.json` | `~/Library/Caches/screenshot-uploader/` |
 | Linux | `${XDG_CONFIG_HOME:-~/.config}/screenshot-uploader/config.json` | `${XDG_CACHE_HOME:-~/.cache}/screenshot-uploader/` |
 
-The Rust version reads the same queue schema as the Go baseline. Configuration schema version 2 adds a `steam` section; version 1 files migrate in memory without losing existing folders. Existing OAuth tokens using the Go `expiry` field are also accepted; the legacy `google` configuration fields are used only when no environment or build-time credentials exist.
+The Rust version reads the same queue schema as the Go baseline. Configuration schema version 3 adds `steam` and `nvidia` sections; older files migrate without losing existing folders. Existing OAuth tokens using the Go `expiry` field are also accepted; the legacy `google` configuration fields are used only when no environment or build-time credentials exist.
 
 Per-user tokens are stored under the service name `screenshot-uploader` in Windows Credential Manager, macOS Keychain, or Linux Secret Service. If unavailable, they fall back to `tokens/` in the config directory and the UI shows a warning. Logs rotate in `logs/app.log`.
 
@@ -219,6 +239,7 @@ Key modules in `src-tauri/src`:
 | `engine.rs` | Watchers, reconciliation, workers, retries |
 | `drive.rs` | Google Drive REST calls and folder/upload handling |
 | `steam.rs` | Steam discovery, VDF parsing, account selection, game-name resolution and Steam path mapping |
+| `nvidia.rs` | NVIDIA gallery discovery from `UGCTracker.json`, image filtering and NVIDIA path mapping |
 | `oauth.rs` | Loopback + PKCE OAuth flow and token refresh |
 | `oauth_config.rs` | Environment / build-time / legacy credential resolution |
 | `credentials.rs` | Keychain storage and file fallback |
@@ -242,7 +263,7 @@ Local deletions and renames are not propagated to Drive. Changed content updates
 ## Tests
 
 - Svelte/TypeScript: `npm run check`.
-- Rust: 31 unit/integration tests covering configuration migration and validation, credential fallback, OAuth credential precedence, token format compatibility, Drive error classification, streaming upload progress accounting, file filters and hashing, queue lifecycle/recovery/activity ordering, recursive runtime watching of a new nested image, and Steam account/VDF/library/game-name/path handling.
+- Rust: 41 unit/integration tests covering configuration migration and validation, credential fallback/reuse/independent disconnect, OAuth credential precedence, token format compatibility, Drive error classification, streaming upload progress accounting, file filters and hashing, queue lifecycle/recovery/activity ordering, recursive runtime watching of a new nested image, Steam account/VDF/library/game-name/path handling, and NVIDIA tracker discovery, custom gallery roots, image filtering, path mapping, synthetic configuration, and watcher/scanner queueing.
 - Clippy is clean with warnings denied.
 - Release build script and Windows NSIS installer verified with test OAuth credentials embedded in the binary. The test installer was removed afterward.
 
@@ -336,9 +357,10 @@ Implemented in this migration:
 - Bundled OAuth client, per-user keychain tokens, Drive upload and retries.
 - Recursive watching, reconciliation, persistent queue, launch at login, single instance.
 - One-click Steam Screenshots integration with account/auto-discovery and per-game Drive folders.
+- One-click NVIDIA Screenshots integration with tracker-based gallery discovery, manual folder fallback, image-only filtering, and per-game/profile Drive folders.
 - Live per-file upload activity with progress bars, state badges, partial-progress reporting, and errors.
 - Windows NSIS installer with per-user installation, Start Menu shortcut, uninstall entry, and WebView2 bootstrap.
-- Compatibility with the existing config and queue formats; schema v2 adds Steam settings.
+- Compatibility with the existing config and queue formats; schema v3 adds Steam and NVIDIA settings.
 
 Not yet implemented:
 

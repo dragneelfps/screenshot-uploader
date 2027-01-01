@@ -13,10 +13,11 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, GoogleOAuth};
+use crate::config::{Config, GoogleOAuth, IntegrationKind};
 use crate::credentials::CredentialStore;
 use crate::drive::{DriveClient, DriveError, UploadProgress as DriveUploadProgress, UploadRequest};
 use crate::files::{self, FileFilter};
+use crate::nvidia;
 use crate::oauth_config;
 use crate::steam::{self, GameNameResolver};
 use crate::store::{Job, UploadStore};
@@ -643,27 +644,41 @@ async fn process_job(
         return false;
     };
 
-    let remote_relative_path = if config.steam {
-        let Some((app_id, _)) = steam::parse_screenshot_path(&job.relative_path) else {
-            let message = format!("invalid Steam screenshot path: {}", job.relative_path);
-            let _ = store.mark_failed(job, &message);
-            shared.set_error(&job.config_id, message.clone());
-            tracing::error!(path = %job.local_path, error = %message, "upload failed permanently");
-            return false;
-        };
-        // Name resolution is cached and never blocks the watcher or other workers.
-        let game_name = steam_games.resolve(app_id).await;
-        match steam::remote_relative_path(game_name.as_deref(), app_id, &job.relative_path) {
+    let remote_relative_path = match config.integration {
+        Some(IntegrationKind::Steam) => {
+            let Some((app_id, _)) = steam::parse_screenshot_path(&job.relative_path) else {
+                let message = format!("invalid Steam screenshot path: {}", job.relative_path);
+                let _ = store.mark_failed(job, &message);
+                shared.set_error(&job.config_id, message.clone());
+                tracing::error!(path = %job.local_path, error = %message, "upload failed permanently");
+                return false;
+            };
+            // Name resolution is cached and never blocks the watcher or other workers.
+            let game_name = steam_games.resolve(app_id).await;
+            match steam::remote_relative_path(game_name.as_deref(), app_id, &job.relative_path) {
+                Some(path) => path,
+                None => {
+                    let message =
+                        format!("could not map Steam screenshot path: {}", job.relative_path);
+                    let _ = store.mark_failed(job, &message);
+                    shared.set_error(&job.config_id, message);
+                    return false;
+                }
+            }
+        }
+        Some(IntegrationKind::Nvidia) => match nvidia::remote_relative_path(&job.relative_path) {
             Some(path) => path,
             None => {
-                let message = format!("could not map Steam screenshot path: {}", job.relative_path);
+                let message = format!(
+                    "could not map NVIDIA screenshot path: {}",
+                    job.relative_path
+                );
                 let _ = store.mark_failed(job, &message);
                 shared.set_error(&job.config_id, message);
                 return false;
             }
-        }
-    } else {
-        job.relative_path.clone()
+        },
+        None => job.relative_path.clone(),
     };
     tracing::info!(
         path = %job.relative_path,
@@ -776,7 +791,7 @@ mod tests {
             exclude_patterns: vec![],
             created_at: now,
             updated_at: now,
-            steam: false,
+            integration: None,
         };
         engine
             .reload(&[config], &GoogleOAuth::default())
@@ -808,5 +823,100 @@ mod tests {
         }
         engine.shutdown().await;
         assert!(queued, "new nested image was not queued by the watcher");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nvidia_config_queues_existing_and_new_profile_screenshots() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let profile = root.path().join("The Witcher 3");
+        let nested = profile.join("Nested");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        let existing = profile.join("existing.png");
+        tokio::fs::write(&existing, b"existing image")
+            .await
+            .unwrap();
+        // Make the existing capture old enough for the scanner's stability check.
+        std::fs::File::options()
+            .write(true)
+            .open(&existing)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(10)),
+            )
+            .unwrap();
+        tokio::fs::write(profile.join("recording.mp4"), b"video")
+            .await
+            .unwrap();
+        tokio::fs::write(root.path().join("root-level.png"), b"stray")
+            .await
+            .unwrap();
+
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let engine = Engine::new(
+            store.clone(),
+            credentials,
+            Client::new(),
+            state.path().join("steam_games.json"),
+        );
+        let now = Utc::now();
+        let config = Config {
+            id: crate::nvidia::CONFIG_ID.into(),
+            name: crate::nvidia::CONFIG_NAME.into(),
+            local_root: root.path().to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: crate::config::DEFAULT_NVIDIA_REMOTE_ROOT.into(),
+            enabled: true,
+            include_extensions: vec![".png".into(), ".jpg".into(), ".jpeg".into()],
+            exclude_patterns: vec![],
+            created_at: now,
+            updated_at: now,
+            integration: Some(crate::config::IntegrationKind::Nvidia),
+        };
+        engine
+            .reload(&[config], &GoogleOAuth::default())
+            .await
+            .unwrap();
+
+        let mut scanned = false;
+        for _ in 0..100 {
+            if store.stats(crate::nvidia::CONFIG_ID).unwrap().queued == 1 {
+                scanned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(scanned, "existing NVIDIA screenshot was not queued");
+
+        let mut watching = false;
+        for _ in 0..50 {
+            if engine
+                .snapshot()
+                .watchers
+                .contains(crate::nvidia::CONFIG_ID)
+            {
+                watching = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(watching, "NVIDIA watcher did not start");
+
+        let new_capture = nested.join("new capture.png");
+        tokio::fs::write(&new_capture, b"new image").await.unwrap();
+        let mut queued_new = false;
+        for _ in 0..100 {
+            if store.stats(crate::nvidia::CONFIG_ID).unwrap().queued == 2 {
+                queued_new = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        engine.shutdown().await;
+        assert!(
+            queued_new,
+            "new NVIDIA screenshot was not queued by the watcher"
+        );
     }
 }

@@ -6,9 +6,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const PROVIDER_GOOGLE_DRIVE: &str = "google-drive";
 pub const DEFAULT_STEAM_REMOTE_ROOT: &str = "Steam Screenshots";
+pub const DEFAULT_NVIDIA_REMOTE_ROOT: &str = "NVIDIA Screenshots";
 
 pub fn default_extensions() -> Vec<String> {
     [
@@ -52,6 +53,39 @@ impl Default for SteamSettings {
     }
 }
 
+fn default_nvidia_remote_root() -> String {
+    DEFAULT_NVIDIA_REMOTE_ROOT.to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NvidiaSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional manual override for the NVIDIA gallery root. Null means auto-detect.
+    #[serde(default)]
+    pub gallery_root: Option<String>,
+    #[serde(default = "default_nvidia_remote_root")]
+    pub remote_root: String,
+}
+
+impl Default for NvidiaSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gallery_root: None,
+            remote_root: default_nvidia_remote_root(),
+        }
+    }
+}
+
+/// Synthetic in-memory configurations used by built-in integrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrationKind {
+    Steam,
+    Nvidia,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleOAuth {
@@ -79,9 +113,9 @@ pub struct Config {
     pub created_at: DateTime<Utc>,
     #[serde(default = "now")]
     pub updated_at: DateTime<Utc>,
-    /// True only on the in-memory synthetic configuration used for Steam.
+    /// Set only on in-memory synthetic configurations used by built-in integrations.
     #[serde(skip)]
-    pub steam: bool,
+    pub integration: Option<IntegrationKind>,
 }
 
 fn default_provider() -> String {
@@ -114,6 +148,8 @@ pub struct Settings {
     pub configurations: Vec<Config>,
     #[serde(default)]
     pub steam: SteamSettings,
+    #[serde(default)]
+    pub nvidia: NvidiaSettings,
     #[serde(default = "now")]
     pub updated_at: DateTime<Utc>,
 }
@@ -125,6 +161,7 @@ impl Default for Settings {
             google: GoogleOAuth::default(),
             configurations: Vec::new(),
             steam: SteamSettings::default(),
+            nvidia: NvidiaSettings::default(),
             updated_at: now(),
         }
     }
@@ -168,6 +205,17 @@ impl ConfigStore {
             settings.steam.remote_root = normalize_remote_root(&settings.steam.remote_root)
                 .context("invalid Steam remote folder")?;
         }
+        if settings.nvidia.remote_root.trim().is_empty() {
+            settings.nvidia.remote_root = default_nvidia_remote_root();
+        } else {
+            settings.nvidia.remote_root = normalize_remote_root(&settings.nvidia.remote_root)
+                .context("invalid NVIDIA remote folder")?;
+        }
+        settings.nvidia.gallery_root = settings
+            .nvidia
+            .gallery_root
+            .map(|root| root.trim().to_owned())
+            .filter(|root| !root.is_empty());
         Ok(Self { path, settings })
     }
 
@@ -202,6 +250,34 @@ impl ConfigStore {
         Ok(())
     }
 
+    pub fn nvidia_settings(&self) -> NvidiaSettings {
+        self.settings.nvidia.clone()
+    }
+
+    pub fn set_nvidia(&mut self, mut nvidia: NvidiaSettings) -> Result<()> {
+        nvidia.gallery_root = nvidia
+            .gallery_root
+            .map(|root| root.trim().to_owned())
+            .filter(|root| !root.is_empty());
+        if let Some(root) = &nvidia.gallery_root
+            && !Path::new(root).is_absolute()
+        {
+            bail!("NVIDIA gallery folder must be an absolute path");
+        }
+        nvidia.remote_root = if nvidia.remote_root.trim().is_empty() {
+            default_nvidia_remote_root()
+        } else {
+            normalize_remote_root(&nvidia.remote_root)?
+        };
+        let old = self.settings.nvidia.clone();
+        self.settings.nvidia = nvidia;
+        if let Err(err) = self.persist() {
+            self.settings.nvidia = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> Option<Config> {
         self.settings
             .configurations
@@ -223,7 +299,7 @@ impl ConfigStore {
             exclude_patterns: input.exclude_patterns.unwrap_or_default(),
             created_at: created,
             updated_at: created,
-            steam: false,
+            integration: None,
         };
         normalize_config(&mut cfg)?;
         validate_config(&cfg, true)?;
@@ -258,7 +334,7 @@ impl ConfigStore {
                 .unwrap_or_else(|| existing.exclude_patterns.clone()),
             created_at: existing.created_at,
             updated_at: now(),
-            steam: false,
+            integration: None,
         };
         normalize_config(&mut cfg)?;
         validate_config(&cfg, true)?;
@@ -496,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_version_one_settings_to_steam_defaults() {
+    fn migrates_version_one_settings_to_integration_defaults() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.json");
         fs::write(
@@ -509,6 +585,9 @@ mod tests {
         assert!(!store.steam_settings().enabled);
         assert_eq!(store.steam_settings().user_id, None);
         assert_eq!(store.steam_settings().remote_root, "Steam Screenshots");
+        assert!(!store.nvidia_settings().enabled);
+        assert_eq!(store.nvidia_settings().gallery_root, None);
+        assert_eq!(store.nvidia_settings().remote_root, "NVIDIA Screenshots");
 
         store
             .set_steam(SteamSettings {
@@ -517,11 +596,70 @@ mod tests {
                 remote_root: "Steam Screenshots".into(),
             })
             .unwrap();
+        let gallery = dir.path().join("Nvidia Recordings");
+        store
+            .set_nvidia(NvidiaSettings {
+                enabled: true,
+                gallery_root: Some(gallery.to_string_lossy().into_owned()),
+                remote_root: "NVIDIA Screenshots".into(),
+            })
+            .unwrap();
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(persisted["version"], 2);
+        assert_eq!(persisted["version"], 3);
         assert_eq!(persisted["steam"]["enabled"], true);
         assert_eq!(persisted["steam"]["userId"], "181608701");
+        assert_eq!(persisted["nvidia"]["enabled"], true);
+        assert_eq!(
+            persisted["nvidia"]["galleryRoot"],
+            gallery.to_string_lossy().as_ref()
+        );
+
+        let reloaded = ConfigStore::open(&path).unwrap();
+        assert_eq!(
+            reloaded.nvidia_settings().gallery_root.as_deref(),
+            Some(gallery.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn migrates_version_two_settings_without_losing_folders_or_steam() {
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let body = serde_json::json!({
+            "version": 2,
+            "google": {"clientId": "", "clientSecret": ""},
+            "configurations": [{
+                "id": "folder-1",
+                "name": "Screenshots",
+                "localRoot": root.path().to_string_lossy(),
+                "provider": "google-drive",
+                "remoteRoot": "Screenshots",
+                "enabled": true,
+                "includeExtensions": [".png"],
+                "excludePatterns": [],
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }],
+            "steam": {
+                "enabled": true,
+                "userId": "181608701",
+                "remoteRoot": "My Steam Shots"
+            },
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+        let store = ConfigStore::open(&path).unwrap();
+        assert_eq!(store.settings.version, 3);
+        assert_eq!(store.configs().len(), 1);
+        assert_eq!(store.configs()[0].id, "folder-1");
+        assert!(store.steam_settings().enabled);
+        assert_eq!(store.steam_settings().user_id.as_deref(), Some("181608701"));
+        assert_eq!(store.steam_settings().remote_root, "My Steam Shots");
+        assert!(!store.nvidia_settings().enabled);
+        assert_eq!(store.nvidia_settings().gallery_root, None);
+        assert_eq!(store.nvidia_settings().remote_root, "NVIDIA Screenshots");
     }
 
     #[test]

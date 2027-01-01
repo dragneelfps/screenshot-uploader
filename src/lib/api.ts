@@ -12,6 +12,9 @@ export const api = {
   disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),
   setSteamEnabled: (enabled: boolean) => invoke<void>("set_steam_enabled", { enabled }),
   setSteamUser: (userId: string) => invoke<void>("set_steam_user", { userId }),
+  setNvidiaEnabled: (enabled: boolean) => invoke<void>("set_nvidia_enabled", { enabled }),
+  setNvidiaGalleryRoot: (galleryRoot: string | null) =>
+    invoke<void>("set_nvidia_gallery_root", { galleryRoot }),
   pickFolder: () => invoke<string | null>("pick_folder"),
   openLog: () => invoke<void>("open_log"),
   getAutostart: () => invoke<boolean>("get_autostart"),

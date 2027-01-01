@@ -96,6 +96,28 @@ pub async fn set_steam_user(
 }
 
 #[tauri::command]
+pub async fn set_nvidia_enabled(
+    service: State<'_, Arc<Service>>,
+    enabled: bool,
+) -> Result<(), String> {
+    service
+        .set_nvidia_enabled(enabled)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn set_nvidia_gallery_root(
+    service: State<'_, Arc<Service>>,
+    gallery_root: Option<String>,
+) -> Result<(), String> {
+    service
+        .set_nvidia_gallery_root(gallery_root)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
 pub async fn pick_folder() -> Option<String> {
     rfd::AsyncFileDialog::new()
         .set_title("Choose a folder to watch")

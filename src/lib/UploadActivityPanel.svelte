@@ -93,8 +93,8 @@
   <div class="activity-list">
     {#each activity as item (item.jobId)}
       <div class="activity-row">
-        <span class="activity-file-icon {item.isSteam ? 'steam' : ''}">
-          <Icon name={item.isSteam ? "gamepad" : "file"} size={17} />
+        <span class="activity-file-icon {item.isSteam ? 'steam' : item.isNvidia ? 'nvidia' : ''}">
+          <Icon name={item.isSteam ? "gamepad" : item.isNvidia ? "camera" : "file"} size={17} />
         </span>
         <div class="activity-main">
           <div class="activity-top">

@@ -6,6 +6,7 @@
   import ConfigModal from "./lib/ConfigModal.svelte";
   import ConfigCard from "./lib/ConfigCard.svelte";
   import SteamCard from "./lib/SteamCard.svelte";
+  import NvidiaCard from "./lib/NvidiaCard.svelte";
   import UploadActivityPanel from "./lib/UploadActivityPanel.svelte";
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
   import ConnectOverlay from "./lib/ConnectOverlay.svelte";
@@ -27,6 +28,7 @@
   let autostart = $state(false);
   let autostartBusy = $state(false);
   let steamBusy = $state(false);
+  let nvidiaBusy = $state(false);
   let pending = $state<Record<string, boolean>>({});
   let toasts = $state<Toast[]>([]);
 
@@ -36,27 +38,39 @@
   let pollTimer: number | undefined;
 
   const steamActive = $derived(status?.steam.enabled ?? false);
+  const nvidiaActive = $derived(status?.nvidia.enabled ?? false);
+  const hasAutomaticIntegrations = $derived(steamActive || nvidiaActive);
   const totalEnabled = $derived(
-    (status?.configs.filter((view) => view.config.enabled).length ?? 0) + (steamActive ? 1 : 0),
+    (status?.configs.filter((view) => view.config.enabled).length ?? 0) +
+      (steamActive ? 1 : 0) +
+      (nvidiaActive ? 1 : 0),
   );
   const totalConnected = $derived(
     (status?.configs.filter((view) => view.authReady).length ?? 0) +
-      (steamActive && status?.steam.authReady ? 1 : 0),
+      (steamActive && status?.steam.authReady ? 1 : 0) +
+      (nvidiaActive && status?.nvidia.authReady ? 1 : 0),
   );
   const uploading = $derived(
     (status?.configs.reduce((sum, view) => sum + view.queue.uploading, 0) ?? 0) +
-      (steamActive ? (status?.steam.queue.uploading ?? 0) : 0),
+      (steamActive ? (status?.steam.queue.uploading ?? 0) : 0) +
+      (nvidiaActive ? (status?.nvidia.queue.uploading ?? 0) : 0),
   );
   const waiting = $derived(
     (status?.configs.reduce((sum, view) => sum + view.queue.queued + view.queue.retryWait, 0) ?? 0) +
-      (steamActive ? (status?.steam.queue.queued ?? 0) + (status?.steam.queue.retryWait ?? 0) : 0),
+      (steamActive ? (status?.steam.queue.queued ?? 0) + (status?.steam.queue.retryWait ?? 0) : 0) +
+      (nvidiaActive ? (status?.nvidia.queue.queued ?? 0) + (status?.nvidia.queue.retryWait ?? 0) : 0),
   );
   const failed = $derived(
     (status?.configs.reduce((sum, view) => sum + view.queue.failed, 0) ?? 0) +
-      (steamActive ? (status?.steam.queue.failed ?? 0) : 0),
+      (steamActive ? (status?.steam.queue.failed ?? 0) : 0) +
+      (nvidiaActive ? (status?.nvidia.queue.failed ?? 0) : 0),
   );
   const steamConfigId = $derived(status?.steam.configId ?? null);
   const steamPending = $derived(steamBusy || (steamConfigId ? (pending[steamConfigId] ?? false) : false));
+  const nvidiaConfigId = $derived(status?.nvidia.configId ?? null);
+  const nvidiaPending = $derived(
+    nvidiaBusy || (nvidiaConfigId ? (pending[nvidiaConfigId] ?? false) : false),
+  );
 
   async function refresh(silent = true) {
     const seq = ++fetchSeq;
@@ -283,6 +297,78 @@
     if (id) askDisconnectTarget(id, "Steam Screenshots");
   }
 
+  async function toggleNvidia(enabled: boolean) {
+    if (nvidiaBusy) return;
+    nvidiaBusy = true;
+    try {
+      await api.setNvidiaEnabled(enabled);
+      await refresh(true);
+      if (!enabled) {
+        notify("info", "NVIDIA Screenshots uploads paused. Queued screenshots are kept.");
+      } else if (!status?.nvidia.available) {
+        notify("warning", "NVIDIA Screenshots enabled, but the gallery folder still needs to be found.", 9000);
+      } else {
+        notify("success", "NVIDIA Screenshots enabled. New captures will upload automatically.");
+      }
+    } catch (err) {
+      notify("error", `Could not update NVIDIA integration: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      nvidiaBusy = false;
+    }
+  }
+
+  async function chooseNvidiaFolder() {
+    if (nvidiaBusy) return;
+    nvidiaBusy = true;
+    try {
+      const path = await api.pickFolder();
+      if (!path) return;
+      await api.setNvidiaGalleryRoot(path);
+      await refresh(true);
+      notify("success", `Using NVIDIA gallery folder ${path}.`, 8000);
+    } catch (err) {
+      notify("error", `Could not set NVIDIA gallery folder: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      nvidiaBusy = false;
+    }
+  }
+
+  async function redetectNvidia() {
+    if (nvidiaBusy) return;
+    nvidiaBusy = true;
+    try {
+      await api.setNvidiaGalleryRoot(null);
+      await refresh(true);
+      if (status?.nvidia.available) {
+        notify("success", "NVIDIA gallery folder re-detected.");
+      } else {
+        notify("warning", "NVIDIA gallery was not detected. Choose the folder manually.", 9000);
+      }
+    } catch (err) {
+      notify("error", `Could not re-detect NVIDIA gallery: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      nvidiaBusy = false;
+    }
+  }
+
+  function connectNvidia() {
+    const id = status?.nvidia.configId;
+    if (id) void connectTarget(id, "NVIDIA Screenshots");
+  }
+
+  function retryNvidia() {
+    const id = status?.nvidia.configId;
+    if (id) void retryTarget(id, "NVIDIA Screenshots");
+  }
+
+  function disconnectNvidia() {
+    const id = status?.nvidia.configId;
+    if (id) askDisconnectTarget(id, "NVIDIA Screenshots");
+  }
+
   async function toggleAutostart(enabled: boolean) {
     if (autostartBusy) return;
     const previous = autostart;
@@ -410,6 +496,19 @@
         onRetry={retrySteam}
       />
 
+      <NvidiaCard
+        nvidia={status.nvidia}
+        oauthConfigured={status.oauthConfigured}
+        pending={nvidiaPending}
+        disabled={connecting !== null}
+        onToggle={(enabled) => void toggleNvidia(enabled)}
+        onChooseFolder={() => void chooseNvidiaFolder()}
+        onRedetect={() => void redetectNvidia()}
+        onConnect={connectNvidia}
+        onDisconnect={disconnectNvidia}
+        onRetry={retryNvidia}
+      />
+
       {#if status.configs.length === 0}
         <section class="empty-state">
           <div class="empty-art" aria-hidden="true">
@@ -417,14 +516,14 @@
             <div class="empty-arrow"><span></span><Icon name="upload" size={19} /></div>
             <div class="empty-cloud"><Icon name="drive" size={32} strokeWidth={1.5} /></div>
           </div>
-          <h2>{status.steam.enabled ? "Steam screenshots are handled separately" : "No custom folders are being watched yet"}</h2>
+          <h2>{hasAutomaticIntegrations ? "Automatic integrations are handled separately" : "No custom folders are being watched yet"}</h2>
           <p>
-            {status.steam.enabled
-              ? "Steam screenshots upload automatically to their own Drive folder. Add a folder here if you also want to upload other images."
+            {hasAutomaticIntegrations
+              ? "Steam and NVIDIA screenshots upload automatically to their own Drive folders. Add a folder here if you also want to upload other images."
               : "Add a folder of screenshots or images. Anything new, including images in nested folders, is uploaded to Google Drive automatically."}
           </p>
           <button class="button primary large-button" type="button" onclick={() => openConfig(null)}>
-            <Icon name="plus" size={18} strokeWidth={2.1} /> {status.steam.enabled ? "Add another folder" : "Add your first folder"}
+            <Icon name="plus" size={18} strokeWidth={2.1} /> {hasAutomaticIntegrations ? "Add another folder" : "Add your first folder"}
           </button>
           <div class="empty-steps">
             <span><b>1</b> Choose a folder</span>

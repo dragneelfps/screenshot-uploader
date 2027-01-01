@@ -66,6 +66,22 @@ export interface SteamView {
   queue: QueueStats;
 }
 
+export interface NvidiaView {
+  enabled: boolean;
+  available: boolean;
+  galleryRoot: string | null;
+  gallerySource: string | null;
+  manualRoot: string | null;
+  remoteRoot: string;
+  configId: string | null;
+  connected: boolean;
+  authReady: boolean;
+  watcherActive: boolean;
+  runtimeError: string | null;
+  discoveryError: string | null;
+  queue: QueueStats;
+}
+
 export interface UploadActivity {
   jobId: number;
   configId: string;
@@ -73,6 +89,7 @@ export interface UploadActivity {
   fileName: string;
   relativePath: string;
   isSteam: boolean;
+  isNvidia: boolean;
   state: "queued" | "uploading" | "uploaded" | "retry_wait" | "failed" | "canceled" | string;
   bytesUploaded: number;
   bytesTotal: number;
@@ -86,6 +103,7 @@ export interface AppStatus {
   oauthConfigured: boolean;
   configs: ConfigView[];
   steam: SteamView;
+  nvidia: NvidiaView;
   activity: UploadActivity[];
 }
 
