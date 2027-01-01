@@ -6,22 +6,26 @@
     nvidia,
     oauthConfigured,
     pending,
+    openingDrive,
     disabled,
     onToggle,
     onChooseFolder,
     onRedetect,
     onConnect,
+    onOpenDrive,
     onDisconnect,
     onRetry,
   }: {
     nvidia: NvidiaView;
     oauthConfigured: boolean;
     pending: boolean;
+    openingDrive: boolean;
     disabled: boolean;
     onToggle: (enabled: boolean) => void;
     onChooseFolder: () => void;
     onRedetect: () => void;
     onConnect: () => void;
+    onOpenDrive: () => void;
     onDisconnect: () => void;
     onRetry: () => void;
   } = $props();
@@ -205,6 +209,16 @@
           {nvidia.connected || nvidia.authReady ? "Reconnect" : "Connect Google Drive"}
         </button>
         {#if nvidia.connected || nvidia.authReady}
+          <button
+            class="button ghost"
+            type="button"
+            onclick={onOpenDrive}
+            disabled={blocked || openingDrive || !oauthConfigured}
+            title={!oauthConfigured ? "This build has no Google OAuth client" : "Open NVIDIA Screenshots in Google Drive"}
+          >
+            {#if openingDrive}<span class="spinner small dark"></span>{:else}<Icon name="external" size={15} />{/if}
+            Open in Google Drive
+          </button>
           <button class="button ghost" type="button" onclick={onDisconnect} disabled={blocked}>Disconnect</button>
         {/if}
         {#if nvidia.queue.failed > 0 || nvidia.queue.retryWait > 0 || nvidia.queue.canceled > 0}

@@ -6,20 +6,24 @@
     steam,
     oauthConfigured,
     pending,
+    openingDrive,
     disabled,
     onToggle,
     onSelectAccount,
     onConnect,
+    onOpenDrive,
     onDisconnect,
     onRetry,
   }: {
     steam: SteamView;
     oauthConfigured: boolean;
     pending: boolean;
+    openingDrive: boolean;
     disabled: boolean;
     onToggle: (enabled: boolean) => void;
     onSelectAccount: (userId: string) => void;
     onConnect: () => void;
+    onOpenDrive: () => void;
     onDisconnect: () => void;
     onRetry: () => void;
   } = $props();
@@ -236,6 +240,16 @@
           {steam.connected || steam.authReady ? "Reconnect" : "Connect Google Drive"}
         </button>
         {#if steam.connected || steam.authReady}
+          <button
+            class="button ghost"
+            type="button"
+            onclick={onOpenDrive}
+            disabled={blocked || openingDrive || !oauthConfigured}
+            title={!oauthConfigured ? "This build has no Google OAuth client" : "Open Steam Screenshots in Google Drive"}
+          >
+            {#if openingDrive}<span class="spinner small dark"></span>{:else}<Icon name="external" size={15} />{/if}
+            Open in Google Drive
+          </button>
           <button class="button ghost" type="button" onclick={onDisconnect} disabled={blocked}>Disconnect</button>
         {/if}
         {#if steam.queue.failed > 0 || steam.queue.retryWait > 0 || steam.queue.canceled > 0}

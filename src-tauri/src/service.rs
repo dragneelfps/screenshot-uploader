@@ -791,6 +791,39 @@ impl Service {
         self.reload().await
     }
 
+    /// Opens the configuration's Google Drive destination folder in the
+    /// default web browser. The folder hierarchy is created if it does not
+    /// exist yet.
+    pub async fn open_drive_folder(&self, id: &str) -> Result<()> {
+        let config = self.target_config(id)?;
+        let token = self.credentials.load(&config.id)?.ok_or_else(|| {
+            anyhow!(
+                "Google Drive is not connected for “{}”. Connect it first.",
+                config.name
+            )
+        })?;
+        let legacy: GoogleOAuth = self
+            .configs
+            .lock()
+            .map_err(|_| anyhow!("configuration lock poisoned"))?
+            .google_oauth();
+        let oauth_client = oauth_config::resolve(&legacy.client_id, &legacy.client_secret)
+            .map_err(|err| anyhow!("{err}"))?;
+        let drive = DriveClient::new(
+            self.http.clone(),
+            oauth_client,
+            token,
+            config.id.clone(),
+            self.credentials.clone(),
+        );
+        let link = drive
+            .folder_link(&config.remote_root)
+            .await
+            .map_err(|err| anyhow!("{err}"))?;
+        open::that(&link).with_context(|| format!("open {link} in default browser"))?;
+        Ok(())
+    }
+
     pub async fn disconnect(&self, id: &str) -> Result<()> {
         self.target_config(id)?;
         self.credentials.delete(id)?;
@@ -965,6 +998,30 @@ mod tests {
 
         let _ = service.credentials.delete(&first.id);
         let _ = service.credentials.delete(&integration_id);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn opening_drive_folder_requires_a_connection() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Unconnected".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots/Test".into(),
+                enabled: Some(false),
+                include_extensions: None,
+                exclude_patterns: None,
+            })
+            .unwrap();
+        let err = service.open_drive_folder(&config.id).await.unwrap_err();
+        assert!(err.to_string().contains("not connected"));
         service.engine.shutdown().await;
     }
 }

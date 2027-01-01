@@ -30,6 +30,7 @@
   let steamBusy = $state(false);
   let nvidiaBusy = $state(false);
   let pending = $state<Record<string, boolean>>({});
+  let openingDrive = $state<Record<string, boolean>>({});
   let toasts = $state<Toast[]>([]);
 
   let mounted = false;
@@ -138,6 +139,16 @@
     }
   }
 
+  function setOpeningDrive(id: string, value: boolean) {
+    if (value) {
+      openingDrive = { ...openingDrive, [id]: true };
+    } else {
+      const next = { ...openingDrive };
+      delete next[id];
+      openingDrive = next;
+    }
+  }
+
   function openConfig(config: Config | null) {
     configModal = { config };
   }
@@ -184,6 +195,19 @@
 
   function connectConfig(view: ConfigView) {
     void connectTarget(view.config.id, view.config.name);
+  }
+
+  async function openDriveTarget(id: string, name: string) {
+    if (openingDrive[id]) return;
+    setOpeningDrive(id, true);
+    try {
+      await api.openDriveFolder(id);
+    } catch (err) {
+      notify("error", `Could not open “${name}” in Google Drive: ${errorMessage(err)}`, 12000);
+      await refresh(true);
+    } finally {
+      setOpeningDrive(id, false);
+    }
   }
 
   async function connectTarget(id: string, name: string) {
@@ -292,6 +316,11 @@
     if (id) void retryTarget(id, "Steam Screenshots");
   }
 
+  function openSteamDrive() {
+    const id = status?.steam.configId;
+    if (id) void openDriveTarget(id, "Steam Screenshots");
+  }
+
   function disconnectSteam() {
     const id = status?.steam.configId;
     if (id) askDisconnectTarget(id, "Steam Screenshots");
@@ -364,6 +393,11 @@
     if (id) void retryTarget(id, "NVIDIA Screenshots");
   }
 
+  function openNvidiaDrive() {
+    const id = status?.nvidia.configId;
+    if (id) void openDriveTarget(id, "NVIDIA Screenshots");
+  }
+
   function disconnectNvidia() {
     const id = status?.nvidia.configId;
     if (id) askDisconnectTarget(id, "NVIDIA Screenshots");
@@ -406,10 +440,12 @@
   <ConfigCard
     {view}
     pending={pending[view.config.id] ?? false}
+    openingDrive={openingDrive[view.config.id] ?? false}
     disabled={(pending[view.config.id] ?? false) || connecting !== null}
     oauthConfigured={status?.oauthConfigured ?? false}
     onToggle={(enabled) => void toggleConfig(view, enabled)}
     onConnect={() => void connectConfig(view)}
+    onOpenDrive={() => void openDriveTarget(view.config.id, view.config.name)}
     onRetry={() => void retryConfig(view)}
     onEdit={() => openConfig(view.config)}
     onRemove={() => askRemove(view)}
@@ -488,10 +524,12 @@
         steam={status.steam}
         oauthConfigured={status.oauthConfigured}
         pending={steamPending}
+        openingDrive={steamConfigId ? (openingDrive[steamConfigId] ?? false) : false}
         disabled={connecting !== null}
         onToggle={(enabled) => void toggleSteam(enabled)}
         onSelectAccount={(userId) => void selectSteamAccount(userId)}
         onConnect={connectSteam}
+        onOpenDrive={openSteamDrive}
         onDisconnect={disconnectSteam}
         onRetry={retrySteam}
       />
@@ -500,11 +538,13 @@
         nvidia={status.nvidia}
         oauthConfigured={status.oauthConfigured}
         pending={nvidiaPending}
+        openingDrive={nvidiaConfigId ? (openingDrive[nvidiaConfigId] ?? false) : false}
         disabled={connecting !== null}
         onToggle={(enabled) => void toggleNvidia(enabled)}
         onChooseFolder={() => void chooseNvidiaFolder()}
         onRedetect={() => void redetectNvidia()}
         onConnect={connectNvidia}
+        onOpenDrive={openNvidiaDrive}
         onDisconnect={disconnectNvidia}
         onRetry={retryNvidia}
       />

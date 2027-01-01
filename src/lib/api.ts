@@ -10,6 +10,7 @@ export const api = {
   retryConfig: (id: string) => invoke<void>("retry_config", { id }),
   connectConfig: (id: string) => invoke<ConnectOutcome>("connect_config", { id }),
   disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),
+  openDriveFolder: (id: string) => invoke<void>("open_drive_folder", { id }),
   setSteamEnabled: (enabled: boolean) => invoke<void>("set_steam_enabled", { enabled }),
   setSteamUser: (userId: string) => invoke<void>("set_steam_user", { userId }),
   setNvidiaEnabled: (enabled: boolean) => invoke<void>("set_nvidia_enabled", { enabled }),

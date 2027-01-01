@@ -22,8 +22,8 @@ use tauri::{Manager, WindowEvent};
 
 use crate::commands::{
     WindowState, add_config, connect_config, delete_config, disconnect_config, get_autostart,
-    get_status, open_log, pick_folder, quit_app, retry_config, set_autostart, set_enabled,
-    set_nvidia_enabled, set_nvidia_gallery_root, set_steam_enabled, set_steam_user,
+    get_status, open_drive_folder, open_log, pick_folder, quit_app, retry_config, set_autostart,
+    set_enabled, set_nvidia_enabled, set_nvidia_gallery_root, set_steam_enabled, set_steam_user,
     show_main_window, update_config,
 };
 use crate::paths::AppPaths;
@@ -95,6 +95,7 @@ pub fn run() {
             set_nvidia_enabled,
             set_nvidia_gallery_root,
             pick_folder,
+            open_drive_folder,
             open_log,
             get_autostart,
             set_autostart,

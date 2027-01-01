@@ -12,6 +12,7 @@ The previous Go/Fyne implementation is preserved in Git history (commit `820d84b
 - Uses a persistent SQLite upload queue with content fingerprints and restart recovery.
 - Shows per-file upload activity with live progress bars, queued/uploading/retrying/uploaded/failed states, and per-file errors.
 - Creates nested Google Drive folders and uploads with Drive resumable sessions.
+- Opens any connected folder's Google Drive destination in the default web browser, creating the remote folder when needed.
 - Retries network failures, rate limits, and server errors with exponential backoff.
 - Supports multiple folder configurations, each with its own Google account token.
 - One-click **Enable Upload for Steam Screenshots** integration that finds the Steam installation, account, and game names automatically.
@@ -159,7 +160,7 @@ Start hidden in the tray with `--background`. Release builds use the Windows GUI
 4. Leave the folder enabled. New images, including images in nested folders, upload automatically.
 5. Close the window to keep the app in the tray. Use **Quit** to stop it, or enable **Launch at login** in the footer.
 
-The status card shows queued, uploading, waiting-to-retry, failed, and uploaded counts plus the latest error. **Retry queue** requeues failed or waiting jobs.
+The status card shows queued, uploading, waiting-to-retry, failed, and uploaded counts plus the latest error. **Retry queue** requeues failed or waiting jobs. Connected folders, Steam, and NVIDIA cards also provide **Open in Google Drive**, which opens the remote destination folder in the default browser; if the folder hierarchy does not exist yet, it is created first.
 
 The **Upload activity** panel lists up to 100 recent files, with active work first. Each row shows the file name, folder/configuration, state badge, a progress bar with uploaded/total bytes and percentage while uploading, completed progress, partial progress for interrupted/failed transfers, and any error. Progress is measured as the request body streams to Google Drive and updates through the status poll.
 
@@ -263,7 +264,7 @@ Local deletions and renames are not propagated to Drive. Changed content updates
 ## Tests
 
 - Svelte/TypeScript: `npm run check`.
-- Rust: 41 unit/integration tests covering configuration migration and validation, credential fallback/reuse/independent disconnect, OAuth credential precedence, token format compatibility, Drive error classification, streaming upload progress accounting, file filters and hashing, queue lifecycle/recovery/activity ordering, recursive runtime watching of a new nested image, Steam account/VDF/library/game-name/path handling, and NVIDIA tracker discovery, custom gallery roots, image filtering, path mapping, synthetic configuration, and watcher/scanner queueing.
+- Rust: 43 unit/integration tests covering configuration migration and validation, credential fallback/reuse/independent disconnect, OAuth credential precedence, token format compatibility, Drive error classification, Drive folder browser links, streaming upload progress accounting, file filters and hashing, queue lifecycle/recovery/activity ordering, recursive runtime watching of a new nested image, Steam account/VDF/library/game-name/path handling, and NVIDIA tracker discovery, custom gallery roots, image filtering, path mapping, synthetic configuration, and watcher/scanner queueing.
 - Clippy is clean with warnings denied.
 - Release build script and Windows NSIS installer verified with test OAuth credentials embedded in the binary. The test installer was removed afterward.
 

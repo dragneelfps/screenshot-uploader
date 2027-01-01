@@ -5,10 +5,12 @@
   let {
     view,
     pending,
+    openingDrive,
     disabled,
     oauthConfigured,
     onToggle,
     onConnect,
+    onOpenDrive,
     onRetry,
     onEdit,
     onRemove,
@@ -16,10 +18,12 @@
   }: {
     view: ConfigView;
     pending: boolean;
+    openingDrive: boolean;
     disabled: boolean;
     oauthConfigured: boolean;
     onToggle: (enabled: boolean) => void;
     onConnect: () => void;
+    onOpenDrive: () => void;
     onRetry: () => void;
     onEdit: () => void;
     onRemove: () => void;
@@ -158,6 +162,16 @@
         {isConnected ? "Reconnect" : "Connect Google Drive"}
       </button>
       {#if isConnected}
+        <button
+          class="button ghost"
+          type="button"
+          onclick={onOpenDrive}
+          disabled={disabled || openingDrive || !oauthConfigured}
+          title={!oauthConfigured ? "This build has no Google OAuth client" : "Open the destination folder in Google Drive"}
+        >
+          {#if openingDrive}<span class="spinner small dark"></span>{:else}<Icon name="external" size={15} />{/if}
+          Open in Google Drive
+        </button>
         <button class="button ghost" type="button" onclick={onDisconnect} disabled={disabled}>Disconnect</button>
       {/if}
       {#if view.queue.failed > 0 || view.queue.retryWait > 0 || view.queue.canceled > 0}

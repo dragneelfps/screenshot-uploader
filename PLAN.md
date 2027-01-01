@@ -104,6 +104,7 @@ The SQLite schema is unchanged from the Go baseline: unique `(config_id, relativ
 - The token is tested against Drive before being saved; tokens live in the OS keychain with file fallback.
 - Access tokens refresh automatically. Refreshed tokens are written back to the credential store.
 - Remote folders use an app-owned hierarchy. Existing app-created files with the same name are updated.
+- Connected folder, Steam, and NVIDIA cards can open the destination Drive folder in the default browser; the folder hierarchy is resolved or created through the Drive API first.
 - Upload uses a resumable upload session and streams the file body once. Reported size is verified.
 - HTTP 401 triggers one forced refresh. HTTP 403 rate limits retry; storage quota is permanent; permission failures require reconnection. 408/429/5xx retry.
 
@@ -145,6 +146,7 @@ Completed:
 - Project-level `publish-release` OpenCode skill with preflight, summary generation, and guarded publish scripts; preflight checks branch, clean/synced `main`, six version fields, newer version and new commits since previous release, summary generation, required files, secret references/names, production environment, missing tags/releases, and green CI for the exact HEAD.
 - `production` GitHub environment for release OAuth secrets; CI uses no secrets and only read permissions.
 - Per-file upload activity: Drive body streaming reports bytes uploaded to shared engine state; status merges live progress with the 100 most recent SQLite queue rows; Svelte activity panel shows state badges, progress bars, uploaded/total bytes, partial progress after interruption/failure, and per-file errors.
+- Open in Google Drive action for connected folder, Steam, and NVIDIA destinations using the default browser.
 
 Follow-up:
 

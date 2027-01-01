@@ -183,6 +183,13 @@ impl DriveClient {
             .await
     }
 
+    /// Resolves the configured remote root folder in Google Drive, creating it
+    /// when it does not exist yet, and returns its browser URL.
+    pub async fn folder_link(&self, remote_root: &str) -> Result<String, DriveError> {
+        let folder_id = self.destination_folder(remote_root, "").await?;
+        Ok(drive_folder_url(&folder_id))
+    }
+
     async fn access_token(&self, force_refresh: bool) -> Result<String, DriveError> {
         if !force_refresh {
             let token = self.token.lock().await;
@@ -513,6 +520,10 @@ fn files_url(file_id: Option<&str>, query: &[(&str, &str)]) -> String {
     url.to_string()
 }
 
+fn drive_folder_url(folder_id: &str) -> String {
+    format!("https://drive.google.com/drive/folders/{folder_id}")
+}
+
 fn upload_url(file_id: Option<&str>) -> String {
     let mut url =
         Url::parse(&format!("{GOOGLE_API}/upload/drive/v3/files")).expect("valid Drive upload URL");
@@ -684,5 +695,13 @@ mod tests {
     #[test]
     fn escape_query_handles_quotes_and_backslashes() {
         assert_eq!(escape_query("Bob's \\ file"), "Bob\\'s \\\\ file");
+    }
+
+    #[test]
+    fn builds_drive_folder_browser_url() {
+        assert_eq!(
+            drive_folder_url("folder-id_123"),
+            "https://drive.google.com/drive/folders/folder-id_123"
+        );
     }
 }

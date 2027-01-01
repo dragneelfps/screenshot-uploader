@@ -118,6 +118,11 @@ pub async fn set_nvidia_gallery_root(
 }
 
 #[tauri::command]
+pub async fn open_drive_folder(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
+    service.open_drive_folder(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
 pub async fn pick_folder() -> Option<String> {
     rfd::AsyncFileDialog::new()
         .set_title("Choose a folder to watch")
