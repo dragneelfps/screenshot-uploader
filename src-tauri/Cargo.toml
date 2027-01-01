@@ -1,6 +1,6 @@
 [package]
 name = "screenshot-uploader"
-version = "0.5.5"
+version = "0.5.6"
 description = "Automatically upload new images from local folders to Google Drive"
 authors = ["Screenshot Uploader contributors"]
 edition = "2024"
