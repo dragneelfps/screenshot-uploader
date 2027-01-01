@@ -890,10 +890,18 @@ impl Service {
             config.id.clone(),
             self.credentials.clone(),
         );
-        drive
+        let about = drive
             .test()
             .await
             .map_err(|err| anyhow!("verify Google Drive access: {err}"))?;
+        tracing::info!(
+            name = about.display_name.as_deref().unwrap_or("unknown"),
+            email = about.email_address.as_deref().unwrap_or("unknown"),
+            permission_id = about.permission_id.as_deref().unwrap_or("unknown"),
+            storage_limit = ?about.storage_limit,
+            storage_usage = ?about.storage_usage,
+            "verified Google Drive access"
+        );
         let used_fallback = self.credentials.save(&config.id, &token)?;
         self.uploads.retry_config(&config.id)?;
         self.reload().await?;

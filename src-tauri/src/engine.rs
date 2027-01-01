@@ -239,13 +239,16 @@ impl Engine {
                     Ok(Some(token)) => {
                         providers.insert(
                             cfg.id.clone(),
-                            Arc::new(DriveClient::new(
-                                self.http.clone(),
-                                client.clone(),
-                                token,
-                                cfg.id.clone(),
-                                self.credentials.clone(),
-                            )),
+                            Arc::new(
+                                DriveClient::new(
+                                    self.http.clone(),
+                                    client.clone(),
+                                    token,
+                                    cfg.id.clone(),
+                                    self.credentials.clone(),
+                                )
+                                .with_store(self.store.clone()),
+                            ),
                         );
                     }
                     Ok(None) => self
@@ -372,10 +375,14 @@ fn scan_once(
                 return;
             }
             match files::fingerprint_if_stable(&path, Duration::from_secs(2)) {
-                Ok(Some(fingerprint)) => {
-                    if let Err(err) =
-                        store.enqueue(&config.id, &path.to_string_lossy(), &rel, &fingerprint)
-                    {
+                Ok(Some(hashes)) => {
+                    if let Err(err) = store.enqueue(
+                        &config.id,
+                        &path.to_string_lossy(),
+                        &rel,
+                        &hashes.sha256,
+                        &hashes.md5,
+                    ) {
                         tracing::warn!(path = %path.display(), error = %err, "queue discovered file");
                         shared.set_error(
                             &config.id,
@@ -564,8 +571,7 @@ async fn verify_and_enqueue(
         return;
     }
     let hash_path = path.clone();
-    let Ok(Ok(fingerprint)) =
-        tokio::task::spawn_blocking(move || files::hash_file(&hash_path)).await
+    let Ok(Ok(hashes)) = tokio::task::spawn_blocking(move || files::hash_file(&hash_path)).await
     else {
         return;
     };
@@ -581,7 +587,13 @@ async fn verify_and_enqueue(
     if !FileFilter::new(&config).matches(&relative, false) || cancel.is_cancelled() {
         return;
     }
-    if let Err(err) = store.enqueue(&config.id, &path.to_string_lossy(), &relative, &fingerprint) {
+    if let Err(err) = store.enqueue(
+        &config.id,
+        &path.to_string_lossy(),
+        &relative,
+        &hashes.sha256,
+        &hashes.md5,
+    ) {
         tracing::warn!(path = %path.display(), error = %err, "queue changed file");
         shared.set_error(
             &config.id,
@@ -735,6 +747,13 @@ async fn process_job(
         remote_relative_path,
         remote_root: config.remote_root.clone(),
         remote_file_id: job.remote_file_id.clone(),
+        job_id: job.id,
+        config_id: job.config_id.clone(),
+        local_md5: job.md5.clone(),
+        pregenerated_id: job.pregenerated_id.clone(),
+        session_uri: job.session_uri.clone(),
+        session_size: job.session_size,
+        session_remote_id: job.session_remote_id.clone(),
     };
     shared.set_upload_progress(job.id, 0, total_size);
     if let Err(err) = store.set_bytes_total(job.id, total_size) {

@@ -281,6 +281,17 @@ pub async fn exchange_code(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<OAuthToken, OAuthError> {
+    exchange_code_at(http, client, code, verifier, redirect_uri, TOKEN_ENDPOINT).await
+}
+
+pub async fn exchange_code_at(
+    http: &reqwest::Client,
+    client: &ResolvedClient,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    token_endpoint: &str,
+) -> Result<OAuthToken, OAuthError> {
     let form = [
         ("client_id", client.client_id.as_str()),
         ("client_secret", client.client_secret.as_str()),
@@ -290,7 +301,7 @@ pub async fn exchange_code(
         ("redirect_uri", redirect_uri),
     ];
     let response = http
-        .post(TOKEN_ENDPOINT)
+        .post(token_endpoint)
         .form(&form)
         .send()
         .await
@@ -300,10 +311,11 @@ pub async fn exchange_code(
     parse_token_response(response, None).await
 }
 
-pub async fn refresh_access_token(
+pub async fn refresh_access_token_at(
     http: &reqwest::Client,
     client: &ResolvedClient,
     refresh_token: &str,
+    token_endpoint: &str,
 ) -> Result<OAuthToken, OAuthError> {
     if refresh_token.is_empty() {
         return Err(OAuthError::AuthRequired(
@@ -317,7 +329,7 @@ pub async fn refresh_access_token(
         ("grant_type", "refresh_token"),
     ];
     let response = http
-        .post(TOKEN_ENDPOINT)
+        .post(token_endpoint)
         .form(&form)
         .send()
         .await

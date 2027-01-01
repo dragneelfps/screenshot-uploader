@@ -1,11 +1,10 @@
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use futures_util::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
@@ -13,21 +12,27 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
-use tokio_util::io::ReaderStream;
 use url::Url;
 
 use crate::config;
 use crate::credentials::{CredentialStore, OAuthToken};
 use crate::oauth::{self, OAuthError};
 use crate::oauth_config::ResolvedClient;
+use crate::store::UploadStore;
 
-const GOOGLE_API: &str = "https://www.googleapis.com";
+const DEFAULT_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+const DEFAULT_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
+const DEFAULT_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
-const STREAM_CHUNK_SIZE: usize = 256 * 1024;
-const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+const MULTIPART_LIMIT: u64 = 5 * 1024 * 1024;
+const RESUMABLE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const MAX_SESSION_RESTARTS: usize = 3;
 const INLINE_RETRIES: u32 = 3;
 const MAX_INLINE_BACKOFF: Duration = Duration::from_secs(8);
+const UPLOAD_FIELDS: &str = "id,size,md5Checksum,mimeType";
+const ABOUT_FIELDS: &str = "user(displayName,emailAddress,permissionId),storageQuota(limit,usage)";
+const APP_MANAGED_KEY: &str = "su_managed";
+const APP_CONFIG_KEY: &str = "su_config";
 
 #[derive(Debug, Error, Clone)]
 pub enum DriveError {
@@ -69,7 +74,17 @@ impl DriveError {
         matches!(
             self,
             Self::Permanent {
-                status: Some(400 | 404),
+                status: Some(400 | 404 | 410),
+                ..
+            }
+        )
+    }
+
+    fn is_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Permanent {
+                status: Some(409),
                 ..
             }
         )
@@ -98,11 +113,33 @@ pub struct UploadRequest {
     pub remote_relative_path: String,
     pub remote_root: String,
     pub remote_file_id: String,
+    pub job_id: i64,
+    pub config_id: String,
+    pub local_md5: String,
+    pub pregenerated_id: String,
+    pub session_uri: String,
+    pub session_size: u64,
+    pub session_remote_id: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct UploadResult {
     pub remote_file_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AboutInfo {
+    pub display_name: Option<String>,
+    pub email_address: Option<String>,
+    pub permission_id: Option<String>,
+    pub storage_limit: Option<u64>,
+    pub storage_usage: Option<u64>,
+}
+
+enum SessionStatus {
+    Complete(Value),
+    Incomplete(u64),
+    Expired,
 }
 
 pub struct DriveClient {
@@ -112,7 +149,11 @@ pub struct DriveClient {
     credential_key: String,
     token: Mutex<OAuthToken>,
     refresh_lock: Mutex<()>,
-    folders: Mutex<HashMap<String, String>>,
+    api_base: String,
+    upload_base: String,
+    token_endpoint: String,
+    store: Option<Arc<UploadStore>>,
+    folder_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl DriveClient {
@@ -130,13 +171,57 @@ impl DriveClient {
             credential_key,
             token: Mutex::new(token),
             refresh_lock: Mutex::new(()),
-            folders: Mutex::new(HashMap::new()),
+            api_base: DEFAULT_API_BASE.to_owned(),
+            upload_base: DEFAULT_UPLOAD_BASE.to_owned(),
+            token_endpoint: DEFAULT_TOKEN_ENDPOINT.to_owned(),
+            store: None,
+            folder_locks: Mutex::new(HashMap::new()),
         }
     }
 
-    pub async fn test(&self) -> Result<(), DriveError> {
-        let url = files_url(None, &[("pageSize", "1"), ("fields", "files(id)")]);
-        self.request_json(Method::GET, &url, None).await.map(|_| ())
+    pub fn with_store(mut self, store: Arc<UploadStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_endpoints(
+        mut self,
+        api_base: impl Into<String>,
+        upload_base: impl Into<String>,
+        token_endpoint: impl Into<String>,
+    ) -> Self {
+        self.api_base = api_base.into();
+        self.upload_base = upload_base.into();
+        self.token_endpoint = token_endpoint.into();
+        self
+    }
+
+    pub async fn test(&self) -> Result<AboutInfo, DriveError> {
+        self.about().await
+    }
+
+    pub async fn about(&self) -> Result<AboutInfo, DriveError> {
+        let url = api_url(&self.api_base, "about", &[("fields", ABOUT_FIELDS)]);
+        let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
+        let user = value.get("user");
+        let quota = value.get("storageQuota");
+        Ok(AboutInfo {
+            display_name: user
+                .and_then(|item| item.get("displayName"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            email_address: user
+                .and_then(|item| item.get("emailAddress"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            permission_id: user
+                .and_then(|item| item.get("permissionId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            storage_limit: quota.and_then(|item| item.get("limit")).and_then(json_u64),
+            storage_usage: quota.and_then(|item| item.get("usage")).and_then(json_u64),
+        })
     }
 
     pub async fn upload(
@@ -169,7 +254,15 @@ impl DriveClient {
             });
         }
         let size = metadata.len();
+        let modified = metadata.modified().ok();
         let mime_type = mime_type_for_path(&request.local_path);
+        let local_md5 = if request.local_md5.is_empty() {
+            crate::files::hash_file(&request.local_path)
+                .map_err(|err| DriveError::Transient(format!("hash source file: {err}")))?
+                .md5
+        } else {
+            request.local_md5.clone()
+        };
         let normalized = request.remote_relative_path.replace('\\', "/");
         let (dir, name) = match normalized.rsplit_once('/') {
             Some((dir, name)) => (dir, name),
@@ -183,59 +276,110 @@ impl DriveClient {
         }
 
         let folder_id = self.destination_folder(&request.remote_root, dir).await?;
+        let mut use_update = !request.remote_file_id.is_empty();
         let mut remote_id = request.remote_file_id.clone();
-        if remote_id.is_empty() {
-            remote_id = self.find_file(&folder_id, name).await?;
-        }
-
-        let mut use_update = !remote_id.is_empty();
-        let mut restarts = 0usize;
-        loop {
-            let start = if use_update {
-                self.start_session(&remote_id, name, mime_type, size).await
-            } else {
-                self.start_session_for_create(&folder_id, name, mime_type, size)
-                    .await
-            };
-            let session = match start {
-                Ok(session) => session,
-                Err(err) if use_update && err.is_not_found() => {
-                    // The previously recorded file was deleted in Drive. Recreate it below.
-                    use_update = false;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            match self
-                .put_upload(
-                    &session,
-                    &request.local_path,
-                    size,
-                    mime_type,
-                    Arc::clone(&on_progress),
-                )
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(err) if err.is_session_expired() => {
-                    if restarts >= MAX_SESSION_RESTARTS {
-                        return Err(DriveError::Transient(format!(
-                            "Google Drive upload session expired repeatedly: {err}"
-                        )));
+        if use_update {
+            match self.get_file_metadata(&remote_id).await {
+                Ok(existing) => {
+                    if metadata_matches(&existing, size, &local_md5) {
+                        on_progress(size, size);
+                        verify_local_unchanged(&request.local_path, size, modified).await?;
+                        return Ok(UploadResult {
+                            remote_file_id: remote_id,
+                        });
                     }
-                    // A resumable session can expire or be invalidated; start a new one.
-                    restarts += 1;
-                    tracing::debug!(
-                        path = %request.local_path.display(),
-                        restart = restarts,
-                        error = %err,
-                        "restarting Google Drive upload session"
-                    );
-                    continue;
+                }
+                Err(err) if err.is_not_found() => {
+                    use_update = false;
+                    remote_id.clear();
                 }
                 Err(err) => return Err(err),
             }
         }
+
+        let pregenerated = if use_update {
+            String::new()
+        } else if request.pregenerated_id.is_empty() {
+            let id = self.generate_id().await?;
+            self.persist_pregenerated(request.job_id, &id)?;
+            id
+        } else {
+            request.pregenerated_id.clone()
+        };
+
+        let session_matches_mode = if use_update {
+            request.session_remote_id == remote_id
+        } else {
+            request.session_remote_id.is_empty()
+        };
+        if !request.session_uri.is_empty() && request.session_size == size && session_matches_mode {
+            match self
+                .resume_existing_session(
+                    request.job_id,
+                    &request.session_uri,
+                    &request.local_path,
+                    mime_type,
+                    size,
+                    &local_md5,
+                    Arc::clone(&on_progress),
+                )
+                .await
+            {
+                Ok(Some(result)) => {
+                    verify_local_unchanged(&request.local_path, size, modified).await?;
+                    return Ok(result);
+                }
+                Ok(None) => {
+                    tracing::debug!(
+                        job = request.job_id,
+                        "persisted Google Drive upload session expired"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        } else if !request.session_uri.is_empty() {
+            self.clear_persisted_session(request.job_id)?;
+        }
+
+        let upload_result = if size <= MULTIPART_LIMIT {
+            self.multipart_upload(
+                request,
+                use_update,
+                &remote_id,
+                &folder_id,
+                name,
+                mime_type,
+                size,
+                &local_md5,
+                &pregenerated,
+            )
+            .await
+        } else {
+            self.resumable_upload(
+                request,
+                use_update,
+                &remote_id,
+                &folder_id,
+                name,
+                mime_type,
+                size,
+                &local_md5,
+                &pregenerated,
+                Arc::clone(&on_progress),
+            )
+            .await
+        };
+        let result = match upload_result {
+            Ok(result) => result,
+            Err(err) if !use_update && err.is_conflict() => {
+                self.recover_conflict(&pregenerated, size, &local_md5)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+        verify_local_unchanged(&request.local_path, size, modified).await?;
+        on_progress(size, size);
+        Ok(result)
     }
 
     /// Resolves the configured remote root folder in Google Drive, creating it
@@ -262,9 +406,14 @@ impl DriveClient {
             }
         }
         let refresh_token = self.token.lock().await.refresh_token.clone();
-        let mut updated = oauth::refresh_access_token(&self.http, &self.oauth, &refresh_token)
-            .await
-            .map_err(DriveError::from)?;
+        let mut updated = oauth::refresh_access_token_at(
+            &self.http,
+            &self.oauth,
+            &refresh_token,
+            &self.token_endpoint,
+        )
+        .await
+        .map_err(DriveError::from)?;
         {
             let mut token = self.token.lock().await;
             if updated.refresh_token.is_empty() {
@@ -347,30 +496,272 @@ impl DriveClient {
         }
     }
 
-    async fn start_session(
-        &self,
-        remote_id: &str,
-        name: &str,
-        mime_type: &str,
-        size: u64,
-    ) -> Result<String, DriveError> {
-        let url = upload_url(Some(remote_id));
-        let metadata = json!({ "name": name, "mimeType": mime_type });
-        self.start_session_request(session_http_method(true), &url, &metadata, mime_type, size)
-            .await
+    async fn generate_id(&self) -> Result<String, DriveError> {
+        let url = api_url(
+            &self.api_base,
+            "files/generateIds",
+            &[("count", "1"), ("space", "drive")],
+        );
+        let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
+        value
+            .get("ids")
+            .and_then(Value::as_array)
+            .and_then(|ids| ids.first())
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| DriveError::Transient("Google Drive did not return a file ID".into()))
     }
 
-    async fn start_session_for_create(
+    async fn get_file_metadata(&self, file_id: &str) -> Result<Value, DriveError> {
+        let url = files_get_url(&self.api_base, file_id, UPLOAD_FIELDS);
+        let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
+        Ok(value)
+    }
+
+    async fn recover_conflict(
         &self,
+        pregenerated_id: &str,
+        expected_size: u64,
+        expected_md5: &str,
+    ) -> Result<UploadResult, DriveError> {
+        let existing = self.get_file_metadata(pregenerated_id).await?;
+        if metadata_matches(&existing, expected_size, expected_md5) {
+            return Ok(UploadResult {
+                remote_file_id: pregenerated_id.to_owned(),
+            });
+        }
+        Err(DriveError::Permanent {
+            message: format!(
+                "Google Drive file ID {pregenerated_id} already exists with different content"
+            ),
+            status: Some(409),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn multipart_upload(
+        &self,
+        request: &UploadRequest,
+        use_update: bool,
+        remote_id: &str,
         folder_id: &str,
         name: &str,
         mime_type: &str,
         size: u64,
+        local_md5: &str,
+        pregenerated_id: &str,
+    ) -> Result<UploadResult, DriveError> {
+        let file_bytes = tokio::fs::read(&request.local_path).await.map_err(|err| {
+            DriveError::Transient(format!(
+                "read {} for upload: {err}",
+                request.local_path.display()
+            ))
+        })?;
+        if file_bytes.len() as u64 != size {
+            return Err(DriveError::Transient(
+                "source file changed while preparing upload".into(),
+            ));
+        }
+        let metadata = file_metadata(
+            name,
+            mime_type,
+            &request.config_id,
+            if use_update { None } else { Some(folder_id) },
+            if use_update {
+                None
+            } else {
+                Some(pregenerated_id)
+            },
+        );
+        let boundary = format!("su_{}", uuid::Uuid::new_v4().simple());
+        let metadata_bytes = serde_json::to_vec(&metadata)
+            .map_err(|err| DriveError::Transient(format!("encode file metadata: {err}")))?;
+        let mut body = Vec::with_capacity(file_bytes.len() + metadata_bytes.len() + 512);
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(&metadata_bytes);
+        body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(&file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let body = bytes::Bytes::from(body);
+        let url = upload_url(
+            &self.upload_base,
+            if use_update { Some(remote_id) } else { None },
+            "multipart",
+        );
+        let content_type = format!("multipart/related; boundary={boundary}");
+        let mut rejected: Option<String> = None;
+        let mut unauthorized_retried = false;
+        let mut retries: u32 = 0;
+        loop {
+            let token = self.access_token(rejected.as_deref()).await?;
+            let method = session_http_method(use_update);
+            let response = match self
+                .http
+                .request(method, &url)
+                .bearer_auth(&token)
+                .header(CONTENT_TYPE, &content_type)
+                .header(CONTENT_LENGTH, body.len())
+                .body(body.clone())
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    let error = DriveError::Transient(format!("Google Drive upload failed: {err}"));
+                    if let Some(delay) = inline_retry_delay(&error, retries) {
+                        retries += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let error =
+                        DriveError::Transient(format!("read Google Drive upload result: {err}"));
+                    if let Some(delay) = inline_retry_delay(&error, retries) {
+                        retries += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if status == StatusCode::UNAUTHORIZED && !unauthorized_retried {
+                unauthorized_retried = true;
+                rejected = Some(token);
+                continue;
+            }
+            if !status.is_success() {
+                let error = classify_response(status, &headers, &bytes);
+                if let Some(delay) = inline_retry_delay(&error, retries) {
+                    retries += 1;
+                    sleep(delay).await;
+                    continue;
+                }
+                return Err(error);
+            }
+            let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                DriveError::Transient(format!("decode Google Drive upload result: {err}"))
+            })?;
+            return verify_uploaded_file(&value, size, local_md5);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resumable_upload(
+        &self,
+        request: &UploadRequest,
+        use_update: bool,
+        remote_id: &str,
+        folder_id: &str,
+        name: &str,
+        mime_type: &str,
+        size: u64,
+        local_md5: &str,
+        pregenerated_id: &str,
+        on_progress: UploadProgress,
+    ) -> Result<UploadResult, DriveError> {
+        let mut restarts = 0usize;
+        loop {
+            let session_uri = self
+                .start_resumable_session(
+                    request,
+                    use_update,
+                    remote_id,
+                    folder_id,
+                    name,
+                    mime_type,
+                    size,
+                    pregenerated_id,
+                )
+                .await?;
+            self.persist_session(
+                request.job_id,
+                &session_uri,
+                size,
+                if use_update { remote_id } else { "" },
+            )?;
+            match self
+                .upload_chunks(
+                    &session_uri,
+                    &request.local_path,
+                    mime_type,
+                    size,
+                    local_md5,
+                    0,
+                    Arc::clone(&on_progress),
+                )
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(err) if err.is_session_expired() => {
+                    let _ = self.clear_persisted_session(request.job_id);
+                    if restarts >= MAX_SESSION_RESTARTS {
+                        return Err(DriveError::Transient(format!(
+                            "Google Drive upload session expired repeatedly: {err}"
+                        )));
+                    }
+                    restarts += 1;
+                    tracing::debug!(
+                        path = %request.local_path.display(),
+                        restart = restarts,
+                        error = %err,
+                        "restarting Google Drive upload session"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_resumable_session(
+        &self,
+        request: &UploadRequest,
+        use_update: bool,
+        remote_id: &str,
+        folder_id: &str,
+        name: &str,
+        mime_type: &str,
+        size: u64,
+        pregenerated_id: &str,
     ) -> Result<String, DriveError> {
-        let url = upload_url(None);
-        let metadata = json!({ "name": name, "mimeType": mime_type, "parents": [folder_id] });
-        self.start_session_request(session_http_method(false), &url, &metadata, mime_type, size)
-            .await
+        let metadata = file_metadata(
+            name,
+            mime_type,
+            &request.config_id,
+            if use_update { None } else { Some(folder_id) },
+            if use_update {
+                None
+            } else {
+                Some(pregenerated_id)
+            },
+        );
+        let url = upload_url(
+            &self.upload_base,
+            if use_update { Some(remote_id) } else { None },
+            "resumable",
+        );
+        self.start_session_request(
+            session_http_method(use_update),
+            &url,
+            &metadata,
+            mime_type,
+            size,
+        )
+        .await
     }
 
     async fn start_session_request(
@@ -446,65 +837,214 @@ impl DriveClient {
                         "Google Drive did not return an upload session URL".into(),
                     )
                 })?;
-            return validate_upload_session_url(location);
+            return validate_upload_session_url(location, &self.upload_base);
         }
     }
 
-    async fn put_upload(
+    #[allow(clippy::too_many_arguments)]
+    async fn resume_existing_session(
+        &self,
+        job_id: i64,
+        session_url: &str,
+        local_path: &Path,
+        mime_type: &str,
+        size: u64,
+        expected_md5: &str,
+        on_progress: UploadProgress,
+    ) -> Result<Option<UploadResult>, DriveError> {
+        match self.query_session(session_url, size).await? {
+            SessionStatus::Complete(value) => {
+                verify_uploaded_file(&value, size, expected_md5).map(Some)
+            }
+            SessionStatus::Expired => {
+                let _ = self.clear_persisted_session(job_id);
+                Ok(None)
+            }
+            SessionStatus::Incomplete(offset) => {
+                on_progress(offset.min(size), size);
+                match self
+                    .upload_chunks(
+                        session_url,
+                        local_path,
+                        mime_type,
+                        size,
+                        expected_md5,
+                        offset,
+                        on_progress,
+                    )
+                    .await
+                {
+                    Ok(result) => Ok(Some(result)),
+                    Err(err) if err.is_session_expired() => {
+                        let _ = self.clear_persisted_session(job_id);
+                        Ok(None)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_chunks(
         &self,
         session_url: &str,
         local_path: &Path,
-        size: u64,
         mime_type: &str,
+        size: u64,
+        expected_md5: &str,
+        mut offset: u64,
         on_progress: UploadProgress,
     ) -> Result<UploadResult, DriveError> {
-        let file = tokio::fs::File::open(local_path).await.map_err(|err| {
-            DriveError::Transient(format!("open {}: {err}", local_path.display()))
-        })?;
-        let stream = stream_with_progress(file, size, on_progress);
-        let body = reqwest::Body::wrap_stream(stream);
+        let mut recoveries: u32 = 0;
+        loop {
+            if offset >= size {
+                match self.query_session(session_url, size).await? {
+                    SessionStatus::Complete(value) => {
+                        return verify_uploaded_file(&value, size, expected_md5);
+                    }
+                    SessionStatus::Incomplete(next) if next < size => {
+                        offset = next;
+                        continue;
+                    }
+                    SessionStatus::Incomplete(_) | SessionStatus::Expired => {
+                        return Err(session_expired_error());
+                    }
+                }
+            }
+            let end = (offset + RESUMABLE_CHUNK_SIZE as u64).min(size);
+            let chunk_len = (end - offset) as usize;
+            let chunk = read_file_range(local_path, offset, chunk_len).await?;
+            if chunk.len() != chunk_len {
+                return Err(DriveError::Transient(
+                    "source file changed during upload".into(),
+                ));
+            }
+            let response = match self
+                .http
+                .put(session_url)
+                .header(CONTENT_LENGTH, chunk_len)
+                .header(CONTENT_TYPE, mime_type)
+                .header(
+                    "Content-Range",
+                    format!("bytes {}-{}/{}", offset, end - 1, size),
+                )
+                .body(chunk)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    let error =
+                        DriveError::Transient(format!("upload file data to Google Drive: {err}"));
+                    if recoveries >= INLINE_RETRIES {
+                        return Err(error);
+                    }
+                    recoveries += 1;
+                    if let Some(delay) = inline_retry_delay(&error, recoveries - 1) {
+                        sleep(delay).await;
+                    }
+                    match self.query_session(session_url, size).await? {
+                        SessionStatus::Complete(value) => {
+                            return verify_uploaded_file(&value, size, expected_md5);
+                        }
+                        SessionStatus::Incomplete(next) => {
+                            offset = next;
+                            on_progress(offset.min(size), size);
+                            continue;
+                        }
+                        SessionStatus::Expired => return Err(session_expired_error()),
+                    }
+                }
+            };
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await.map_err(|err| {
+                DriveError::Transient(format!("read Google Drive upload result: {err}"))
+            })?;
+            if status.is_success() {
+                let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                    DriveError::Transient(format!("decode Google Drive upload result: {err}"))
+                })?;
+                return verify_uploaded_file(&value, size, expected_md5);
+            }
+            if status.as_u16() == 308 {
+                if let Some(next) = range_next_offset(&headers) {
+                    offset = next;
+                    on_progress(offset.min(size), size);
+                    continue;
+                }
+                match self.query_session(session_url, size).await? {
+                    SessionStatus::Complete(value) => {
+                        return verify_uploaded_file(&value, size, expected_md5);
+                    }
+                    SessionStatus::Incomplete(next) => {
+                        offset = next;
+                        on_progress(offset.min(size), size);
+                        continue;
+                    }
+                    SessionStatus::Expired => return Err(session_expired_error()),
+                }
+            }
+            let error = classify_response(status, &headers, &bytes);
+            if matches!(
+                error,
+                DriveError::Transient(_) | DriveError::RateLimited { .. }
+            ) && recoveries < INLINE_RETRIES
+            {
+                recoveries += 1;
+                if let Some(delay) = inline_retry_delay(&error, recoveries - 1) {
+                    sleep(delay).await;
+                }
+                match self.query_session(session_url, size).await? {
+                    SessionStatus::Complete(value) => {
+                        return verify_uploaded_file(&value, size, expected_md5);
+                    }
+                    SessionStatus::Incomplete(next) => {
+                        offset = next;
+                        on_progress(offset.min(size), size);
+                        continue;
+                    }
+                    SessionStatus::Expired => return Err(session_expired_error()),
+                }
+            }
+            return Err(error);
+        }
+    }
+
+    async fn query_session(
+        &self,
+        session_url: &str,
+        size: u64,
+    ) -> Result<SessionStatus, DriveError> {
         let response = self
             .http
             .put(session_url)
-            .header(CONTENT_LENGTH, size)
-            .header(CONTENT_TYPE, mime_type)
-            .body(body)
+            .header(CONTENT_LENGTH, 0)
+            .header("Content-Range", format!("bytes */{size}"))
             .send()
             .await
             .map_err(|err| {
-                DriveError::Transient(format!("upload file data to Google Drive: {err}"))
+                DriveError::Transient(format!("query Google Drive upload status: {err}"))
             })?;
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.bytes().await.map_err(|err| {
-            DriveError::Transient(format!("read Google Drive upload result: {err}"))
+            DriveError::Transient(format!("read Google Drive upload status: {err}"))
         })?;
-        if !status.is_success() {
-            return Err(classify_response(status, &headers, &bytes));
+        match status.as_u16() {
+            200 | 201 => {
+                let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                    DriveError::Transient(format!("decode Google Drive upload status: {err}"))
+                })?;
+                Ok(SessionStatus::Complete(value))
+            }
+            308 => Ok(SessionStatus::Incomplete(
+                range_next_offset(&headers).unwrap_or(0),
+            )),
+            400 | 404 | 410 => Ok(SessionStatus::Expired),
+            _ => Err(classify_response(status, &headers, &bytes)),
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
-            DriveError::Transient(format!("decode Google Drive upload result: {err}"))
-        })?;
-        let remote_id = value
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                DriveError::Transient("Google Drive upload result had no file ID".into())
-            })?
-            .to_owned();
-        let reported_size = value.get("size").and_then(json_i64);
-        if let Some(reported_size) = reported_size
-            && reported_size >= 0
-            && reported_size as u64 != size
-        {
-            return Err(DriveError::Transient(format!(
-                "Google Drive reported an incomplete upload: sent {size} bytes, received {reported_size}"
-            )));
-        }
-        Ok(UploadResult {
-            remote_file_id: remote_id,
-        })
     }
 
     async fn destination_folder(
@@ -526,109 +1066,328 @@ impl DriveClient {
             }
         }
 
-        // Holding this lock across folder lookups serializes directory creation,
-        // preventing two upload workers from creating duplicate Drive folders.
-        let mut folders = self.folders.lock().await;
         let mut parent_id = "root".to_owned();
-        let mut cache_key = String::new();
         for segment in segments {
-            cache_key.push('/');
-            cache_key.push_str(&segment);
-            if let Some(id) = folders.get(&cache_key) {
-                parent_id = id.clone();
-                continue;
+            parent_id = self.ensure_folder(&parent_id, &segment).await?;
+        }
+        Ok(parent_id)
+    }
+
+    async fn cached_folder_verified(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<Option<String>, DriveError> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let Some(id) = store
+            .folder_cache_get(&self.credential_key, parent_id, name)
+            .map_err(|err| DriveError::Transient(format!("load folder cache: {err}")))?
+        else {
+            return Ok(None);
+        };
+        match self.verify_folder(&id).await {
+            Ok(true) => Ok(Some(id)),
+            Ok(false) => {
+                let _ = store.folder_cache_delete(&self.credential_key, parent_id, name);
+                Ok(None)
             }
-            let query = format!(
+            Err(err) if err.is_not_found() => {
+                let _ = store.folder_cache_delete(&self.credential_key, parent_id, name);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn ensure_folder(&self, parent_id: &str, name: &str) -> Result<String, DriveError> {
+        if let Some(id) = self.cached_folder_verified(parent_id, name).await? {
+            return Ok(id);
+        }
+        let lock_key = format!("{}:{parent_id}", self.credential_key);
+        let lock = if let Some(store) = &self.store {
+            store.folder_lock(&lock_key)
+        } else {
+            let mut locks = self.folder_locks.lock().await;
+            locks
+                .entry(lock_key)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        if let Some(id) = self.cached_folder_verified(parent_id, name).await? {
+            return Ok(id);
+        }
+        let managed_query = format!(
+            "name = '{}' and '{}' in parents and mimeType = '{}' and trashed = false and \
+             appProperties has {{ key='{}' and value='1' }}",
+            escape_query(name),
+            escape_query(parent_id),
+            FOLDER_MIME,
+            APP_MANAGED_KEY
+        );
+        let url = files_list_url(
+            &self.api_base,
+            &[
+                ("q", managed_query.as_str()),
+                ("pageSize", "1"),
+                ("fields", "files(id)"),
+            ],
+        );
+        let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
+        let mut existing = value
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|files| files.first())
+            .and_then(|file| file.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if existing.is_none() {
+            // Legacy folders created before appProperties tagging are still app-visible
+            // under drive.file; adopt them instead of creating duplicates on upgrade.
+            let legacy_query = format!(
                 "name = '{}' and '{}' in parents and mimeType = '{}' and trashed = false",
-                escape_query(&segment),
-                escape_query(&parent_id),
+                escape_query(name),
+                escape_query(parent_id),
                 FOLDER_MIME
             );
-            let url = files_url(
-                None,
+            let legacy_url = files_list_url(
+                &self.api_base,
                 &[
-                    ("q", query.as_str()),
+                    ("q", legacy_query.as_str()),
                     ("pageSize", "1"),
                     ("fields", "files(id)"),
                 ],
             );
-            let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
-            let existing = value
+            let (_, _, legacy) = self.request_json(Method::GET, &legacy_url, None).await?;
+            existing = legacy
                 .get("files")
                 .and_then(Value::as_array)
                 .and_then(|files| files.first())
                 .and_then(|file| file.get("id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let folder_id = if let Some(id) = existing {
-                id
-            } else {
-                let url = files_url(None, &[("fields", "id")]);
-                let body =
-                    json!({ "name": segment, "mimeType": FOLDER_MIME, "parents": [parent_id] });
-                let (_, _, value) = self.request_json(Method::POST, &url, Some(&body)).await?;
-                value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        DriveError::Transient("Google Drive folder creation returned no ID".into())
-                    })?
-            };
-            folders.insert(cache_key.clone(), folder_id.clone());
-            parent_id = folder_id;
+            if let Some(id) = &existing {
+                let metadata_url =
+                    api_url(&self.api_base, &format!("files/{id}"), &[("fields", "id")]);
+                let metadata = json!({
+                    "appProperties": { APP_MANAGED_KEY: "1", APP_CONFIG_KEY: self.credential_key }
+                });
+                self.request_json(Method::PATCH, &metadata_url, Some(&metadata))
+                    .await?;
+            }
         }
-        Ok(parent_id)
+        if let Some(id) = existing {
+            self.persist_folder_cache(parent_id, name, &id)?;
+            return Ok(id);
+        }
+        let pregenerated = self.generate_id().await?;
+        let url = api_url(&self.api_base, "files", &[("fields", "id")]);
+        let body = json!({
+            "id": pregenerated,
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+            "appProperties": { APP_MANAGED_KEY: "1", APP_CONFIG_KEY: self.credential_key }
+        });
+        let folder_id = match self.request_json(Method::POST, &url, Some(&body)).await {
+            Ok((_, _, value)) => value
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    DriveError::Transient("Google Drive folder creation returned no ID".into())
+                })?,
+            Err(err) if err.is_conflict() => {
+                self.get_file_metadata(&pregenerated).await?;
+                pregenerated
+            }
+            Err(err) => return Err(err),
+        };
+        self.persist_folder_cache(parent_id, name, &folder_id)?;
+        Ok(folder_id)
     }
 
-    async fn find_file(&self, folder_id: &str, name: &str) -> Result<String, DriveError> {
-        let query = format!(
-            "name = '{}' and '{}' in parents and mimeType != '{}' and trashed = false",
-            escape_query(name),
-            escape_query(folder_id),
-            FOLDER_MIME
-        );
-        let url = files_url(
-            None,
-            &[
-                ("q", query.as_str()),
-                ("pageSize", "1"),
-                ("fields", "files(id)"),
-            ],
-        );
+    fn persist_folder_cache(
+        &self,
+        parent_id: &str,
+        name: &str,
+        folder_id: &str,
+    ) -> Result<(), DriveError> {
+        if let Some(store) = &self.store {
+            store
+                .folder_cache_put(&self.credential_key, parent_id, name, folder_id)
+                .map_err(|err| DriveError::Transient(format!("save folder cache: {err}")))?;
+        }
+        Ok(())
+    }
+
+    async fn verify_folder(&self, folder_id: &str) -> Result<bool, DriveError> {
+        let url = files_get_url(&self.api_base, folder_id, "id,mimeType,trashed");
         let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
-        Ok(value
-            .get("files")
-            .and_then(Value::as_array)
-            .and_then(|files| files.first())
-            .and_then(|file| file.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned())
+        Ok(!value
+            .get("trashed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    fn persist_pregenerated(&self, job_id: i64, id: &str) -> Result<(), DriveError> {
+        if let Some(store) = &self.store {
+            store
+                .set_pregenerated_id(job_id, id)
+                .map_err(|err| DriveError::Transient(format!("save upload ID: {err}")))?;
+        }
+        Ok(())
+    }
+
+    fn persist_session(
+        &self,
+        job_id: i64,
+        session_uri: &str,
+        size: u64,
+        remote_id: &str,
+    ) -> Result<(), DriveError> {
+        if let Some(store) = &self.store {
+            store
+                .set_session(job_id, session_uri, size, remote_id)
+                .map_err(|err| DriveError::Transient(format!("save upload session: {err}")))?;
+        }
+        Ok(())
+    }
+
+    fn clear_persisted_session(&self, job_id: i64) -> Result<(), DriveError> {
+        if let Some(store) = &self.store {
+            store
+                .clear_session(job_id)
+                .map_err(|err| DriveError::Transient(format!("clear upload session: {err}")))?;
+        }
+        Ok(())
     }
 }
 
-fn stream_with_progress(
-    file: tokio::fs::File,
-    size: u64,
-    on_progress: UploadProgress,
-) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let last_reported = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&uploaded);
-    let last = Arc::clone(&last_reported);
-    ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE).map(move |result| {
-        if let Ok(chunk) = &result {
-            let sent =
-                counter.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-            let previous = last.load(Ordering::Relaxed);
-            if sent == size || sent.saturating_sub(previous) >= PROGRESS_STEP_BYTES {
-                last.store(sent, Ordering::Relaxed);
-                on_progress(sent, size);
+fn session_expired_error() -> DriveError {
+    DriveError::Permanent {
+        message: "Google Drive upload session expired".into(),
+        status: Some(404),
+    }
+}
+
+async fn read_file_range(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>, DriveError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buffer = vec![0u8; length];
+        let mut filled = 0usize;
+        while filled < length {
+            let read = file.read(&mut buffer[filled..])?;
+            if read == 0 {
+                break;
             }
+            filled += read;
         }
-        result
+        buffer.truncate(filled);
+        Ok(buffer)
     })
+    .await
+    .map_err(|err| DriveError::Transient(format!("read upload chunk task failed: {err}")))?
+    .map_err(|err| DriveError::Transient(format!("read upload chunk: {err}")))
+}
+
+async fn verify_local_unchanged(
+    path: &Path,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+) -> Result<(), DriveError> {
+    let current = tokio::fs::metadata(path).await.map_err(|err| {
+        DriveError::Transient(format!("re-stat {} after upload: {err}", path.display()))
+    })?;
+    if !current.is_file() || current.len() != size || current.modified().ok() != modified {
+        return Err(DriveError::Transient(
+            "source file changed while uploading; upload will be retried".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn metadata_matches(value: &Value, expected_size: u64, expected_md5: &str) -> bool {
+    let size_matches = value
+        .get("size")
+        .and_then(json_u64)
+        .is_some_and(|size| size == expected_size);
+    let md5_matches = value
+        .get("md5Checksum")
+        .and_then(Value::as_str)
+        .is_some_and(|md5| !expected_md5.is_empty() && md5.eq_ignore_ascii_case(expected_md5));
+    size_matches && md5_matches
+}
+
+fn verify_uploaded_file(
+    value: &Value,
+    expected_size: u64,
+    expected_md5: &str,
+) -> Result<UploadResult, DriveError> {
+    let remote_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| DriveError::Transient("Google Drive upload result had no file ID".into()))?
+        .to_owned();
+    let reported_size = value.get("size").and_then(json_u64);
+    if reported_size != Some(expected_size) {
+        return Err(DriveError::Transient(format!(
+            "Google Drive reported an incomplete upload: sent {expected_size} bytes, received {reported_size:?}"
+        )));
+    }
+    if !expected_md5.is_empty() {
+        let reported_md5 = value
+            .get("md5Checksum")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if reported_md5.is_empty() {
+            return Err(DriveError::Transient(
+                "Google Drive upload result had no md5Checksum".into(),
+            ));
+        }
+        if !reported_md5.eq_ignore_ascii_case(expected_md5) {
+            return Err(DriveError::Transient(format!(
+                "Google Drive checksum mismatch: expected {expected_md5}, received {reported_md5}"
+            )));
+        }
+    }
+    Ok(UploadResult {
+        remote_file_id: remote_id,
+    })
+}
+
+fn range_next_offset(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get("range")?.to_str().ok()?.trim();
+    let rest = value.strip_prefix("bytes=")?;
+    let end = rest.split('-').nth(1)?.trim();
+    let end: u64 = end.parse().ok()?;
+    Some(end + 1)
+}
+
+fn file_metadata(
+    name: &str,
+    mime_type: &str,
+    config_id: &str,
+    folder_id: Option<&str>,
+    pregenerated_id: Option<&str>,
+) -> Value {
+    let mut metadata = json!({
+        "name": name,
+        "mimeType": mime_type,
+        "appProperties": { APP_MANAGED_KEY: "1", APP_CONFIG_KEY: config_id }
+    });
+    if let Some(folder_id) = folder_id {
+        metadata["parents"] = json!([folder_id]);
+    }
+    if let Some(pregenerated_id) = pregenerated_id {
+        metadata["id"] = json!(pregenerated_id);
+    }
+    metadata
 }
 
 fn mime_type_for_path(path: &Path) -> &'static str {
@@ -658,14 +1417,21 @@ fn session_http_method(is_update: bool) -> Method {
     }
 }
 
-fn validate_upload_session_url(location: &str) -> Result<String, DriveError> {
+fn validate_upload_session_url(location: &str, upload_base: &str) -> Result<String, DriveError> {
     let url = Url::parse(location).map_err(|err| {
         DriveError::Transient(format!(
             "Google Drive returned an invalid upload session URL: {err}"
         ))
     })?;
     let host = url.host_str().unwrap_or_default();
-    if url.scheme() != "https" || !(host == "googleapis.com" || host.ends_with(".googleapis.com")) {
+    let google_host =
+        url.scheme() == "https" && (host == "googleapis.com" || host.ends_with(".googleapis.com"));
+    let same_origin = Url::parse(upload_base).ok().is_some_and(|base| {
+        base.scheme() == url.scheme()
+            && base.host_str() == url.host_str()
+            && base.port_or_known_default() == url.port_or_known_default()
+    });
+    if !google_host && !same_origin {
         return Err(DriveError::Transient(format!(
             "Google Drive returned an unexpected upload session host: {host}"
         )));
@@ -673,13 +1439,40 @@ fn validate_upload_session_url(location: &str) -> Result<String, DriveError> {
     Ok(url.to_string())
 }
 
-fn files_url(file_id: Option<&str>, query: &[(&str, &str)]) -> String {
-    let mut url = Url::parse(&format!("{GOOGLE_API}/drive/v3/files")).expect("valid Drive API URL");
-    if let Some(id) = file_id {
-        url.path_segments_mut()
-            .expect("Drive URL supports path segments")
-            .push(id);
+fn api_url(base: &str, path: &str, query: &[(&str, &str)]) -> String {
+    let mut url = Url::parse(&format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ))
+    .expect("valid Drive API URL");
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in query {
+            pairs.append_pair(key, value);
+        }
     }
+    url.to_string()
+}
+
+fn files_get_url(api_base: &str, file_id: &str, fields: &str) -> String {
+    let mut url = Url::parse(&format!(
+        "{}/files/{}",
+        api_base.trim_end_matches('/'),
+        file_id
+    ))
+    .expect("valid Drive API URL");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("supportsAllDrives", "true");
+        pairs.append_pair("fields", fields);
+    }
+    url.to_string()
+}
+
+fn files_list_url(api_base: &str, query: &[(&str, &str)]) -> String {
+    let mut url = Url::parse(&format!("{}/files", api_base.trim_end_matches('/')))
+        .expect("valid Drive API URL");
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("supportsAllDrives", "true");
@@ -695,9 +1488,9 @@ fn drive_folder_url(folder_id: &str) -> String {
     format!("https://drive.google.com/drive/folders/{folder_id}")
 }
 
-fn upload_url(file_id: Option<&str>) -> String {
-    let mut url =
-        Url::parse(&format!("{GOOGLE_API}/upload/drive/v3/files")).expect("valid Drive upload URL");
+fn upload_url(upload_base: &str, file_id: Option<&str>, upload_type: &str) -> String {
+    let mut url = Url::parse(&format!("{}/files", upload_base.trim_end_matches('/')))
+        .expect("valid Drive upload URL");
     if let Some(id) = file_id {
         url.path_segments_mut()
             .expect("Drive URL supports path segments")
@@ -705,9 +1498,9 @@ fn upload_url(file_id: Option<&str>) -> String {
     }
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("uploadType", "resumable");
+        pairs.append_pair("uploadType", upload_type);
         pairs.append_pair("supportsAllDrives", "true");
-        pairs.append_pair("fields", "id,size");
+        pairs.append_pair("fields", UPLOAD_FIELDS);
     }
     url.to_string()
 }
@@ -716,9 +1509,9 @@ fn escape_query(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-fn json_i64(value: &Value) -> Option<i64> {
+fn json_u64(value: &Value) -> Option<u64> {
     value
-        .as_i64()
+        .as_u64()
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
@@ -834,6 +1627,10 @@ fn classify_response(status: StatusCode, headers: &HeaderMap, bytes: &[u8]) -> D
                 }
             }
         }
+        409 => DriveError::Permanent {
+            message: format!("Google Drive conflict ({code}): {message}"),
+            status: Some(code),
+        },
         429 => DriveError::RateLimited {
             message: format!("Google Drive rate limit ({code}): {message}"),
             retry_after,
@@ -845,7 +1642,7 @@ fn classify_response(status: StatusCode, headers: &HeaderMap, bytes: &[u8]) -> D
         500..=599 => DriveError::Transient(format!(
             "Google Drive is temporarily unavailable ({code}): {message}"
         )),
-        400 | 404 => DriveError::Permanent {
+        400 | 404 | 410 => DriveError::Permanent {
             message: format!("Google Drive rejected the upload ({code}): {message}"),
             status: Some(code),
         },
@@ -952,52 +1749,26 @@ mod tests {
     fn validates_upload_session_hosts() {
         assert!(
             validate_upload_session_url(
-                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x"
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x",
+                DEFAULT_UPLOAD_BASE,
             )
             .is_ok()
         );
-        assert!(validate_upload_session_url("http://www.googleapis.com/upload").is_err());
-        assert!(validate_upload_session_url("https://evil.example/upload").is_err());
-    }
-
-    #[test]
-    fn json_sizes_support_strings_and_numbers() {
-        assert_eq!(json_i64(&json!("1234")), Some(1234));
-        assert_eq!(json_i64(&json!(1234)), Some(1234));
-    }
-
-    #[tokio::test]
-    async fn progress_reports_each_chunk_up_to_the_total_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("screenshot.bin");
-        let data = vec![7u8; 70_000];
-        std::fs::write(&path, &data).unwrap();
-        let updates = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
-        let update_sink = Arc::clone(&updates);
-        let on_progress: UploadProgress = Arc::new(move |sent, total| {
-            update_sink.lock().unwrap().push((sent, total));
-        });
-        let file = tokio::fs::File::open(&path).await.unwrap();
-        let mut stream = Box::pin(stream_with_progress(file, data.len() as u64, on_progress));
-        let mut bytes_read = 0usize;
-        while let Some(chunk) = stream.next().await {
-            bytes_read += chunk.unwrap().len();
-        }
-        assert_eq!(bytes_read, data.len());
-
-        let updates = updates.lock().unwrap();
-        assert!(!updates.is_empty());
-        assert!(updates.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert!(updates.iter().all(|(_, total)| *total == data.len() as u64));
-        assert_eq!(
-            updates.last().copied(),
-            Some((data.len() as u64, data.len() as u64))
+        assert!(
+            validate_upload_session_url(
+                "http://127.0.0.1:9999/upload/drive/v3/files?upload_id=x",
+                "http://127.0.0.1:9999/upload/drive/v3",
+            )
+            .is_ok()
         );
-    }
-
-    #[test]
-    fn escape_query_handles_quotes_and_backslashes() {
-        assert_eq!(escape_query("Bob's \\ file"), "Bob\\'s \\\\ file");
+        assert!(
+            validate_upload_session_url("http://www.googleapis.com/upload", DEFAULT_UPLOAD_BASE)
+                .is_err()
+        );
+        assert!(
+            validate_upload_session_url("https://evil.example/upload", DEFAULT_UPLOAD_BASE)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1007,10 +1778,735 @@ mod tests {
     }
 
     #[test]
+    fn json_sizes_support_strings_and_numbers() {
+        assert_eq!(json_u64(&json!("1234")), Some(1234));
+        assert_eq!(json_u64(&json!(1234)), Some(1234));
+    }
+
+    #[test]
+    fn escape_query_handles_quotes_and_backslashes() {
+        assert_eq!(escape_query("Bob's \\ file"), "Bob\\'s \\\\ file");
+    }
+
+    #[test]
     fn builds_drive_folder_browser_url() {
         assert_eq!(
             drive_folder_url("folder-id_123"),
             "https://drive.google.com/drive/folders/folder-id_123"
         );
+    }
+
+    #[test]
+    fn verifies_upload_size_and_checksum() {
+        let value = json!({"id":"f1","size":"5","md5Checksum":"abc"});
+        assert_eq!(
+            verify_uploaded_file(&value, 5, "abc")
+                .unwrap()
+                .remote_file_id,
+            "f1"
+        );
+        assert!(verify_uploaded_file(&value, 4, "abc").is_err());
+        assert!(verify_uploaded_file(&value, 5, "def").is_err());
+        assert!(metadata_matches(&value, 5, "ABC"));
+    }
+
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug, Clone)]
+    struct MockRequest {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl MockRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .get(&name.to_ascii_lowercase())
+                .map(String::as_str)
+        }
+    }
+
+    struct MockResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockResponse {
+        fn json(status: u16, value: Value) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: serde_json::to_vec(&value).unwrap(),
+            }
+        }
+
+        fn empty(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+
+        fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+            self.headers.push((name.to_owned(), value.into()));
+            self
+        }
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    async fn read_mock_request(stream: &mut tokio::net::TcpStream) -> Option<MockRequest> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end;
+        loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = find_header_end(&buffer) {
+                header_end = position;
+                break;
+            }
+            if buffer.len() > 64 * 1024 {
+                return None;
+            }
+        }
+        let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let mut request_line = lines.next()?.split_whitespace();
+        let method = request_line.next()?.to_owned();
+        let target = request_line.next()?.to_owned();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((key, value)) = line.split_once(':') {
+                headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + content_length {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let body = buffer[body_start..(body_start + content_length).min(buffer.len())].to_vec();
+        Some(MockRequest {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    fn spawn_mock<F>(handler: F) -> (String, Arc<StdMutex<Vec<MockRequest>>>)
+    where
+        F: Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Some(request) = read_mock_request(&mut stream).await else {
+                        return;
+                    };
+                    recorded.lock().unwrap().push(request.clone());
+                    let response = handler(&request);
+                    let mut head = format!(
+                        "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        response.status,
+                        response.body.len()
+                    );
+                    for (key, value) in response.headers {
+                        head.push_str(&format!("{key}: {value}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&response.body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    fn test_client(base: &str, store: Arc<UploadStore>, credentials_dir: &Path) -> DriveClient {
+        let credentials = Arc::new(CredentialStore::new(credentials_dir).unwrap());
+        let oauth = ResolvedClient {
+            client_id: "client-id".into(),
+            client_secret: "client-secret".into(),
+            source: "test",
+        };
+        let token = OAuthToken {
+            access_token: "access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        };
+        DriveClient::new(Client::new(), oauth, token, "cfg".into(), credentials)
+            .with_store(store)
+            .with_endpoints(
+                format!("{base}/drive/v3"),
+                format!("{base}/upload/drive/v3"),
+                format!("{base}/token"),
+            )
+    }
+
+    fn folder_metadata(id: &str) -> MockResponse {
+        MockResponse::json(
+            200,
+            json!({"id": id, "mimeType": FOLDER_MIME, "trashed": false}),
+        )
+    }
+
+    fn upload_metadata(id: &str, size: u64, md5: &str) -> MockResponse {
+        MockResponse::json(
+            200,
+            json!({"id": id, "size": size.to_string(), "md5Checksum": md5, "mimeType": "image/png"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn about_uses_about_endpoint_and_returns_account_and_storage() {
+        let (base, requests) = spawn_mock(|request| {
+            assert_eq!(request.method, "GET");
+            assert!(request.target.starts_with("/drive/v3/about?"));
+            assert!(request.target.contains("storageQuota"));
+            MockResponse::json(
+                200,
+                json!({
+                    "user": {
+                        "displayName": "Ada Lovelace",
+                        "emailAddress": "ada@example.com",
+                        "permissionId": "perm-1"
+                    },
+                    "storageQuota": {"limit": "1000", "usage": "250"}
+                }),
+            )
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        let client = test_client(&base, store, &dir.path().join("tokens"));
+        let about = client.test().await.unwrap();
+        assert_eq!(about.email_address.as_deref(), Some("ada@example.com"));
+        assert_eq!(about.permission_id.as_deref(), Some("perm-1"));
+        assert_eq!(about.storage_limit, Some(1000));
+        assert_eq!(about.storage_usage, Some(250));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.target.contains("pageSize"))
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_creates_tagged_small_file() {
+        let generate_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&generate_calls);
+        let (base, requests) = spawn_mock(move |request| {
+            if request.method == "GET" && request.target.contains("files/generateIds") {
+                let index = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                return MockResponse::json(
+                    200,
+                    json!({"ids": [if index == 0 { "folder-1" } else { "file-1" }]}),
+                );
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/files?") {
+                return MockResponse::json(200, json!({"files": []}));
+            }
+            if request.method == "POST" && request.target.starts_with("/drive/v3/files?") {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["name"], "Screenshots");
+                assert_eq!(body["id"], "folder-1");
+                assert_eq!(body["appProperties"]["su_managed"], "1");
+                return MockResponse::json(200, json!({"id": "folder-1"}));
+            }
+            if request.method == "POST"
+                && request
+                    .target
+                    .starts_with("/upload/drive/v3/files?uploadType=multipart")
+            {
+                assert!(
+                    request
+                        .header("content-type")
+                        .unwrap()
+                        .starts_with("multipart/related; boundary=")
+                );
+                let body = String::from_utf8_lossy(&request.body);
+                assert!(body.contains("\"id\":\"file-1\""));
+                assert!(body.contains("\"parents\":[\"folder-1\"]"));
+                assert!(body.contains("\"su_managed\":\"1\""));
+                assert!(body.contains("\"su_config\":\"cfg\""));
+                assert!(body.contains("hello"));
+                return upload_metadata("file-1", 5, "5d41402abc4b2a76b9719d911017c592");
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        let client = test_client(&base, store.clone(), &dir.path().join("tokens"));
+        let file = dir.path().join("shot.png");
+        std::fs::write(&file, b"hello").unwrap();
+        let progress = Arc::new(StdMutex::new(Vec::<(u64, u64)>::new()));
+        let sink = Arc::clone(&progress);
+        let on_progress: UploadProgress = Arc::new(move |sent, total| {
+            sink.lock().unwrap().push((sent, total));
+        });
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "shot.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: String::new(),
+            job_id: 0,
+            config_id: "cfg".into(),
+            local_md5: "5d41402abc4b2a76b9719d911017c592".into(),
+            pregenerated_id: String::new(),
+            session_uri: String::new(),
+            session_size: 0,
+            session_remote_id: String::new(),
+        };
+        let result = client.upload(&request, on_progress).await.unwrap();
+        assert_eq!(result.remote_file_id, "file-1");
+        assert_eq!(
+            store
+                .folder_cache_get("cfg", "root", "Screenshots")
+                .unwrap()
+                .as_deref(),
+            Some("folder-1")
+        );
+        let progress = progress.lock().unwrap();
+        assert_eq!(progress.last().copied(), Some((5, 5)));
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().any(|request| {
+            request.method == "POST" && request.target.contains("uploadType=multipart")
+        }));
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_rejects_checksum_mismatch() {
+        let (base, _) = spawn_mock(|request| {
+            if request.method == "GET" && request.target.contains("/files/folder-1") {
+                return folder_metadata("folder-1");
+            }
+            if request.method == "POST" && request.target.starts_with("/upload/drive/v3/files") {
+                return upload_metadata("file-1", 5, "00000000000000000000000000000000");
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-1")
+            .unwrap();
+        let client = test_client(&base, store, &dir.path().join("tokens"));
+        let file = dir.path().join("shot.png");
+        std::fs::write(&file, b"hello").unwrap();
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "shot.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: String::new(),
+            job_id: 0,
+            config_id: "cfg".into(),
+            local_md5: "5d41402abc4b2a76b9719d911017c592".into(),
+            pregenerated_id: "file-1".into(),
+            session_uri: String::new(),
+            session_size: 0,
+            session_remote_id: String::new(),
+        };
+        let error = client
+            .upload(&request, Arc::new(|_, _| {}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DriveError::Transient(message) if message.contains("checksum mismatch"))
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_upload_follows_server_range_offsets() {
+        let content = vec![7u8; 6 * 1024 * 1024];
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("large.png");
+        std::fs::write(&file, &content).unwrap();
+        let md5 = crate::files::hash_file(&file).unwrap().md5;
+        let expected_md5 = md5.clone();
+        let (base, requests) = spawn_mock(move |request| {
+            if request.method == "GET" && request.target.contains("/files/folder-1") {
+                return folder_metadata("folder-1");
+            }
+            if request.method == "POST"
+                && request
+                    .target
+                    .starts_with("/upload/drive/v3/files?uploadType=resumable")
+            {
+                let host = request.header("host").unwrap();
+                return MockResponse::empty(200).header(
+                    "Location",
+                    format!(
+                        "http://{host}/upload/drive/v3/files?uploadType=resumable&upload_id=sess"
+                    ),
+                );
+            }
+            if request.method == "PUT" {
+                match request.header("content-range") {
+                    Some("bytes 0-4194303/6291456") => {
+                        assert_eq!(request.body.len(), 4 * 1024 * 1024);
+                        return MockResponse::empty(308).header("Range", "bytes=0-2097151");
+                    }
+                    Some("bytes 2097152-6291455/6291456") => {
+                        assert_eq!(request.body.len(), 4 * 1024 * 1024);
+                        return upload_metadata("file-large", 6291456, &expected_md5);
+                    }
+                    other => panic!("unexpected content-range: {other:?}"),
+                }
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-1")
+            .unwrap();
+        let client = test_client(&base, store, &dir.path().join("tokens"));
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "large.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: String::new(),
+            job_id: 0,
+            config_id: "cfg".into(),
+            local_md5: md5,
+            pregenerated_id: "file-large".into(),
+            session_uri: String::new(),
+            session_size: 0,
+            session_remote_id: String::new(),
+        };
+        let progress = Arc::new(StdMutex::new(Vec::<(u64, u64)>::new()));
+        let sink = Arc::clone(&progress);
+        let result = client
+            .upload(
+                &request,
+                Arc::new(move |sent, total| sink.lock().unwrap().push((sent, total))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.remote_file_id, "file-large");
+        let requests = requests.lock().unwrap();
+        let ranges: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method == "PUT")
+            .filter_map(|request| request.header("content-range").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec!["bytes 0-4194303/6291456", "bytes 2097152-6291455/6291456"]
+        );
+        let progress = progress.lock().unwrap();
+        assert_eq!(progress.last().copied(), Some((6291456, 6291456)));
+    }
+
+    #[tokio::test]
+    async fn resumes_persisted_session_after_restart() {
+        let content = vec![9u8; 6 * 1024 * 1024];
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("large.png");
+        std::fs::write(&file, &content).unwrap();
+        let hashes = crate::files::hash_file(&file).unwrap();
+        let expected_md5 = hashes.md5.clone();
+        let (base, requests) = spawn_mock(move |request| {
+            if request.method == "GET" && request.target.contains("/files/folder-1") {
+                return folder_metadata("folder-1");
+            }
+            if request.method == "PUT" {
+                match request.header("content-range") {
+                    Some("bytes */6291456") => {
+                        assert!(request.body.is_empty());
+                        return MockResponse::empty(308).header("Range", "bytes=0-2097151");
+                    }
+                    Some("bytes 2097152-6291455/6291456") => {
+                        return upload_metadata("file-large", 6291456, &expected_md5);
+                    }
+                    other => panic!("unexpected content-range: {other:?}"),
+                }
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-1")
+            .unwrap();
+        store
+            .enqueue(
+                "cfg",
+                &file.to_string_lossy(),
+                "large.png",
+                &hashes.sha256,
+                &hashes.md5,
+            )
+            .unwrap();
+        let job = store
+            .claim_next(&["cfg".into()], chrono::Utc::now())
+            .unwrap()
+            .unwrap();
+        let session_uri =
+            format!("{base}/upload/drive/v3/files?uploadType=resumable&upload_id=sess");
+        store.set_pregenerated_id(job.id, "file-large").unwrap();
+        store
+            .set_session(job.id, &session_uri, 6 * 1024 * 1024, "")
+            .unwrap();
+        let client = test_client(&base, store.clone(), &dir.path().join("tokens"));
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "large.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: String::new(),
+            job_id: job.id,
+            config_id: "cfg".into(),
+            local_md5: hashes.md5.clone(),
+            pregenerated_id: "file-large".into(),
+            session_uri,
+            session_size: 6 * 1024 * 1024,
+            session_remote_id: String::new(),
+        };
+        let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(result.remote_file_id, "file-large");
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.method != "POST" && request.method != "PATCH")
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "PUT")
+                .count(),
+            2
+        );
+        store.mark_success(&job, "file-large").unwrap();
+        let reloaded = store
+            .claim_next(&["cfg".into()], chrono::Utc::now())
+            .unwrap();
+        assert!(reloaded.is_none());
+    }
+
+    #[tokio::test]
+    async fn conflict_recovers_with_files_get_and_verification() {
+        let (base, requests) = spawn_mock(|request| {
+            if request.method == "GET" && request.target.contains("/files/folder-1") {
+                return folder_metadata("folder-1");
+            }
+            if request.method == "POST"
+                && request
+                    .target
+                    .starts_with("/upload/drive/v3/files?uploadType=multipart")
+            {
+                return MockResponse::json(
+                    409,
+                    json!({"error": {"message": "already exists", "errors": [{"reason": "conflict"}]}}),
+                );
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/files/file-1?") {
+                return upload_metadata("file-1", 5, "5d41402abc4b2a76b9719d911017c592");
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-1")
+            .unwrap();
+        let client = test_client(&base, store, &dir.path().join("tokens"));
+        let file = dir.path().join("shot.png");
+        std::fs::write(&file, b"hello").unwrap();
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "shot.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: String::new(),
+            job_id: 0,
+            config_id: "cfg".into(),
+            local_md5: "5d41402abc4b2a76b9719d911017c592".into(),
+            pregenerated_id: "file-1".into(),
+            session_uri: String::new(),
+            session_size: 0,
+            session_remote_id: String::new(),
+        };
+        let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(result.remote_file_id, "file-1");
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            1
+        );
+        assert!(requests.iter().any(|request| {
+            request.method == "GET" && request.target.starts_with("/drive/v3/files/file-1?")
+        }));
+    }
+
+    #[tokio::test]
+    async fn skips_update_when_remote_checksum_matches() {
+        let (base, requests) = spawn_mock(|request| {
+            if request.method == "GET" && request.target.contains("/files/folder-1") {
+                return folder_metadata("folder-1");
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/files/file-1?") {
+                return upload_metadata("file-1", 5, "5d41402abc4b2a76b9719d911017c592");
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-1")
+            .unwrap();
+        let client = test_client(&base, store, &dir.path().join("tokens"));
+        let file = dir.path().join("shot.png");
+        std::fs::write(&file, b"hello").unwrap();
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "shot.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: "file-1".into(),
+            job_id: 0,
+            config_id: "cfg".into(),
+            local_md5: "5d41402abc4b2a76b9719d911017c592".into(),
+            pregenerated_id: String::new(),
+            session_uri: String::new(),
+            session_size: 0,
+            session_remote_id: String::new(),
+        };
+        let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(result.remote_file_id, "file-1");
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().all(|request| request.method == "GET"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.target.contains("/upload/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_uses_injected_token_endpoint() {
+        let (base, requests) = spawn_mock(|request| {
+            if request.method == "POST" && request.target == "/token" {
+                let body = String::from_utf8_lossy(&request.body);
+                assert!(body.contains("grant_type=refresh_token"));
+                assert!(body.contains("refresh_token=refresh"));
+                return MockResponse::json(
+                    200,
+                    json!({
+                        "access_token": "new-access",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    }),
+                );
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/about?") {
+                assert_eq!(request.header("authorization"), Some("Bearer new-access"));
+                return MockResponse::json(
+                    200,
+                    json!({
+                        "user": {"emailAddress": "ada@example.com", "permissionId": "perm-1"},
+                        "storageQuota": {"limit": "100", "usage": "10"}
+                    }),
+                );
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(dir.path().join("tokens")).unwrap());
+        let oauth = ResolvedClient {
+            client_id: "client-id".into(),
+            client_secret: "client-secret".into(),
+            source: "test",
+        };
+        let token = OAuthToken {
+            access_token: "old-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let client = DriveClient::new(Client::new(), oauth, token, "cfg".into(), credentials)
+            .with_store(store)
+            .with_endpoints(
+                format!("{base}/drive/v3"),
+                format!("{base}/upload/drive/v3"),
+                format!("{base}/token"),
+            );
+        let about = client.test().await.unwrap();
+        assert_eq!(about.email_address.as_deref(), Some("ada@example.com"));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "POST" && request.target == "/token")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_workers_create_one_folder() {
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&create_count);
+        let (base, _) = spawn_mock(move |request| {
+            if request.method == "GET" && request.target.contains("files/generateIds") {
+                return MockResponse::json(200, json!({"ids": ["folder-new"]}));
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/files?") {
+                return MockResponse::json(200, json!({"files": []}));
+            }
+            if request.method == "GET" && request.target.contains("/files/folder-new") {
+                return folder_metadata("folder-new");
+            }
+            if request.method == "POST" && request.target.starts_with("/drive/v3/files?") {
+                std::thread::sleep(Duration::from_millis(50));
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                return MockResponse::json(200, json!({"id": "folder-new"}));
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        let client_a = test_client(&base, store.clone(), &dir.path().join("tokens-a"));
+        let client_b = test_client(&base, store, &dir.path().join("tokens-b"));
+        let (a, b) = tokio::join!(
+            client_a.destination_folder("Screenshots", ""),
+            client_b.destination_folder("Screenshots", "")
+        );
+        assert_eq!(a.unwrap(), "folder-new");
+        assert_eq!(b.unwrap(), "folder-new");
+        assert_eq!(create_count.load(AtomicOrdering::SeqCst), 1);
     }
 }

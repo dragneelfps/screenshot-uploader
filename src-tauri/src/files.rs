@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use glob::Pattern;
+use md5::Md5;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
@@ -99,9 +100,16 @@ pub fn canonical_root(root: &Path) -> Result<PathBuf> {
     fs::canonicalize(root).with_context(|| format!("resolve folder {}", root.display()))
 }
 
-pub fn hash_file(path: &Path) -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHashes {
+    pub sha256: String,
+    pub md5: String,
+}
+
+pub fn hash_file(path: &Path) -> Result<FileHashes> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha256::new();
+    let mut sha256 = Sha256::new();
+    let mut md5 = Md5::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = file
@@ -110,15 +118,19 @@ pub fn hash_file(path: &Path) -> Result<String> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        sha256.update(&buffer[..read]);
+        md5.update(&buffer[..read]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(FileHashes {
+        sha256: hex::encode(sha256.finalize()),
+        md5: hex::encode(md5.finalize()),
+    })
 }
 
 /// Hashes only files that have had time to settle and whose size and mtime do
 /// not change during the read. Reconciliation scans use this to avoid racing
 /// active writers; the watcher handles recent files with its own stability check.
-pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<String>> {
+pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<FileHashes>> {
     let before = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !before.is_file() {
         return Ok(None);
@@ -335,8 +347,10 @@ mod tests {
         let first = hash_file(&path).unwrap();
         fs::write(&path, b"second").unwrap();
         let second = hash_file(&path).unwrap();
-        assert_ne!(first, second);
-        assert_eq!(first.len(), 64);
+        assert_ne!(first.sha256, second.sha256);
+        assert_ne!(first.md5, second.md5);
+        assert_eq!(first.sha256.len(), 64);
+        assert_eq!(first.md5.len(), 32);
     }
 
     #[test]
