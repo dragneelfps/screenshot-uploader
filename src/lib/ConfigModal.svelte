@@ -1,15 +1,17 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api, errorMessage } from "./api";
-  import type { Config, ConfigInput } from "./types";
+  import type { AccountView, Config, ConfigInput } from "./types";
   import Icon from "./Icon.svelte";
 
   let {
     config = null,
+    accounts = [],
     onClose,
     onSaved,
   }: {
     config?: Config | null;
+    accounts?: AccountView[];
     onClose: () => void;
     onSaved: (config: Config) => void;
   } = $props();
@@ -25,6 +27,7 @@
     ),
   );
   let excludeText = $state(untrack(() => (config?.excludePatterns ?? []).join("\n")));
+  let accountId = $state(untrack(() => config?.accountId ?? ""));
   let enabled = $state(untrack(() => config?.enabled ?? true));
   let saving = $state(false);
   let browsing = $state(false);
@@ -76,6 +79,7 @@
       enabled,
       includeExtensions: splitExtensions(includeText),
       excludePatterns: splitPatterns(excludeText),
+      accountId: accountId || null,
     };
     try {
       const saved = config ? await api.updateConfig(config.id, input) : await api.addConfig(input);
@@ -156,7 +160,18 @@
             <input class="text-input" bind:value={remoteRoot} placeholder="Screenshot Uploader/Work" />
           </label>
         </div>
-        <span class="field-hint tight">Created inside the app-owned Google Drive area. Nested folders mirror your local subfolders.</span>
+        <span class="field-hint tight">Created inside an app-managed folder in your Google Drive. Nested folders mirror your local subfolders.</span>
+
+        <label class="field">
+          <span class="field-label">Google account <span class="optional">optional</span></span>
+          <select class="text-input" bind:value={accountId} aria-label="Google account">
+            <option value="">Choose when connecting</option>
+            {#each accounts as account (account.permissionId)}
+              <option value={account.permissionId}>{account.email || account.displayName || account.permissionId}</option>
+            {/each}
+          </select>
+          <span class="field-hint">Select an already connected account to reuse its Google sign-in without opening the browser.</span>
+        </label>
 
         <label class="field">
           <span class="field-label">Image extensions</span>

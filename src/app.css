@@ -2492,3 +2492,75 @@ textarea.text-input {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* Connected Google accounts */
+.accounts-panel {
+  margin-bottom: 18px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.accounts-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.accounts-panel-head h2 {
+  font-size: 13px;
+  font-weight: 680;
+}
+
+.accounts-panel-head span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.accounts-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.account-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
+  font-size: 12.5px;
+}
+
+.account-chip-email {
+  font-weight: 620;
+}
+
+.account-chip-storage {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.account-chip .button {
+  height: 27px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.account-select {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  max-width: 240px;
+  padding: 0;
+}

@@ -10,9 +10,12 @@ export const api = {
   retryConfig: (id: string) => invoke<void>("retry_config", { id }),
   connectConfig: (id: string) => invoke<ConnectOutcome>("connect_config", { id }),
   disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),
+  revokeAccount: (accountId: string) => invoke<void>("revoke_account", { accountId }),
   openDriveFolder: (id: string) => invoke<void>("open_drive_folder", { id }),
+  setSteamAccount: (accountId: string | null) => invoke<void>("set_steam_account", { accountId }),
   setSteamEnabled: (enabled: boolean) => invoke<void>("set_steam_enabled", { enabled }),
   setSteamUser: (userId: string) => invoke<void>("set_steam_user", { userId }),
+  setNvidiaAccount: (accountId: string | null) => invoke<void>("set_nvidia_account", { accountId }),
   setNvidiaEnabled: (enabled: boolean) => invoke<void>("set_nvidia_enabled", { enabled }),
   setNvidiaGalleryRoot: (galleryRoot: string | null) =>
     invoke<void>("set_nvidia_gallery_root", { galleryRoot }),

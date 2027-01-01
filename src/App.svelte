@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, errorMessage } from "./lib/api";
-  import type { AppStatus, Config, ConfigView, Toast, UpdateStatus } from "./lib/types";
+  import type { AccountView, AppStatus, Config, ConfigView, Toast, UpdateStatus } from "./lib/types";
+  import { accountName, accountStorage } from "./lib/account";
   import Icon from "./lib/Icon.svelte";
   import ConfigModal from "./lib/ConfigModal.svelte";
   import ConfigCard from "./lib/ConfigCard.svelte";
@@ -281,7 +282,7 @@
       if (outcome.usedFallback) {
         notify(
           "warning",
-          "Connected, but the OS keychain was unavailable. The token was saved to a protected file in the app configuration directory.",
+          "Connected, but the OS keychain was unavailable. The token was saved to a local file in the app configuration directory.",
           11000,
         );
       } else {
@@ -317,18 +318,65 @@
 
   function askDisconnectTarget(id: string, name: string) {
     confirmState = {
-      title: `Disconnect “${name}”?`,
+      title: `Unbind “${name}” from Google Drive?`,
       message:
-        "New images will wait in the queue until this folder is reconnected. Files already in Google Drive are not changed.",
-      confirmLabel: "Disconnect",
+        "This only unbinds this folder; the Google account stays connected for other folders. Files already in Google Drive are not changed. Use Revoke access on the account to remove the app's Google grant entirely.",
+      confirmLabel: "Unbind folder",
       danger: false,
       action: async () => {
         await api.disconnectConfig(id);
         confirmState = null;
         await refresh(true);
-        notify("info", `Disconnected “${name}”.`);
+        notify("info", `Unbound “${name}” from Google Drive.`);
       },
     };
+  }
+
+  function askRevokeAccount(account: AccountView) {
+    const label = accountName(account);
+    confirmState = {
+      title: `Revoke Google access for ${label}?`,
+      message:
+        "This removes the app's Google grant for this account and every folder or integration using it. Files already in Google Drive are not deleted. You will need to sign in again to upload.",
+      confirmLabel: "Revoke access",
+      danger: true,
+      action: async () => {
+        await api.revokeAccount(account.permissionId);
+        confirmState = null;
+        await refresh(true);
+        notify("info", `Revoked Google access for ${label}.`);
+      },
+    };
+  }
+
+  async function selectSteamGoogleAccount(accountId: string | null) {
+    if (steamBusy) return;
+    steamBusy = true;
+    try {
+      await api.setSteamAccount(accountId);
+      await refresh(true);
+      notify("success", "Updated Google account for Steam Screenshots.");
+    } catch (err) {
+      notify("error", `Could not select Google account: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      steamBusy = false;
+    }
+  }
+
+  async function selectNvidiaGoogleAccount(accountId: string | null) {
+    if (nvidiaBusy) return;
+    nvidiaBusy = true;
+    try {
+      await api.setNvidiaAccount(accountId);
+      await refresh(true);
+      notify("success", "Updated Google account for NVIDIA Screenshots.");
+    } catch (err) {
+      notify("error", `Could not select Google account: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      nvidiaBusy = false;
+    }
   }
 
   async function toggleSteam(enabled: boolean) {
@@ -600,14 +648,43 @@
         </div>
       </section>
 
+      {#if status.accounts.length > 0}
+        <section class="accounts-panel" aria-label="Connected Google accounts">
+          <div class="accounts-panel-head">
+            <h2>Google accounts</h2>
+            <span>Shared Google sign-ins used by your folders and integrations</span>
+          </div>
+          <div class="accounts-list">
+            {#each status.accounts as account (account.permissionId)}
+              <div class="account-chip">
+                <span class="account-chip-email">{accountName(account)}</span>
+                {#if accountStorage(account)}
+                  <span class="account-chip-storage">{accountStorage(account)}</span>
+                {/if}
+                <button
+                  class="button ghost subtle"
+                  type="button"
+                  onclick={() => askRevokeAccount(account)}
+                  disabled={connecting !== null}
+                >
+                  Revoke access
+                </button>
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
       <SteamCard
         steam={status.steam}
+        accounts={status.accounts}
         oauthConfigured={status.oauthConfigured}
         pending={steamPending}
         openingDrive={steamConfigId ? (openingDrive[steamConfigId] ?? false) : false}
         disabled={connecting !== null}
         onToggle={(enabled) => void toggleSteam(enabled)}
         onSelectAccount={(userId) => void selectSteamAccount(userId)}
+        onSelectGoogleAccount={(accountId) => void selectSteamGoogleAccount(accountId)}
         onConnect={connectSteam}
         onOpenDrive={openSteamDrive}
         onDisconnect={disconnectSteam}
@@ -616,6 +693,7 @@
 
       <NvidiaCard
         nvidia={status.nvidia}
+        accounts={status.accounts}
         oauthConfigured={status.oauthConfigured}
         pending={nvidiaPending}
         openingDrive={nvidiaConfigId ? (openingDrive[nvidiaConfigId] ?? false) : false}
@@ -623,6 +701,7 @@
         onToggle={(enabled) => void toggleNvidia(enabled)}
         onChooseFolder={() => void chooseNvidiaFolder()}
         onRedetect={() => void redetectNvidia()}
+        onSelectGoogleAccount={(accountId) => void selectNvidiaGoogleAccount(accountId)}
         onConnect={connectNvidia}
         onOpenDrive={openNvidiaDrive}
         onDisconnect={disconnectNvidia}
@@ -705,7 +784,12 @@
 </div>
 
 {#if configModal}
-  <ConfigModal config={configModal.config} onClose={() => (configModal = null)} onSaved={handleSaved} />
+  <ConfigModal
+    config={configModal.config}
+    accounts={status?.accounts ?? []}
+    onClose={() => (configModal = null)}
+    onSaved={handleSaved}
+  />
 {/if}
 
 {#if confirmState}

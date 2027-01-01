@@ -16,8 +16,15 @@ use crate::oauth_config::ResolvedClient;
 pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+const REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_HEADER_LIMIT: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct AuthorizeOptions {
+    pub login_hint: Option<String>,
+    pub force_consent: bool,
+}
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
@@ -47,9 +54,20 @@ struct TokenErrorEnvelope {
 /// Runs Google's installed-application OAuth flow with a loopback listener and
 /// PKCE. The returned token is not persisted here; the caller validates it and
 /// stores it only after a successful Drive request.
+#[allow(dead_code)]
 pub async fn authorize(
     http: &reqwest::Client,
     client: &ResolvedClient,
+) -> Result<OAuthToken, OAuthError> {
+    authorize_with_options(http, client, AuthorizeOptions::default()).await
+}
+
+/// Runs Google's installed-application OAuth flow with a loopback listener and
+/// PKCE. Returns the exchanged token only after the callback has been served.
+pub async fn authorize_with_options(
+    http: &reqwest::Client,
+    client: &ResolvedClient,
+    options: AuthorizeOptions,
 ) -> Result<OAuthToken, OAuthError> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -59,39 +77,56 @@ pub async fn authorize(
         .map_err(|err| OAuthError::Transient(format!("read OAuth callback address: {err}")))?
         .port();
     let redirect_uri = format!("http://127.0.0.1:{port}/oauth2/callback");
+    let mut force_consent = options.force_consent;
+    loop {
+        let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        let url = build_auth_url(
+            client,
+            &redirect_uri,
+            &state,
+            &challenge,
+            options.login_hint.as_deref(),
+            force_consent,
+        );
+        open::that(url.as_str())
+            .map_err(|err| OAuthError::Transient(format!("open the system browser: {err}")))?;
 
-    let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(verifier.as_bytes()));
-
-    let mut url = Url::parse(AUTH_ENDPOINT).expect("valid Google auth URL");
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("client_id", &client.client_id);
-        query.append_pair("redirect_uri", &redirect_uri);
-        query.append_pair("response_type", "code");
-        query.append_pair("scope", DRIVE_FILE_SCOPE);
-        query.append_pair("access_type", "offline");
-        query.append_pair("prompt", "consent");
-        query.append_pair("state", &state);
-        query.append_pair("code_challenge", &challenge);
-        query.append_pair("code_challenge_method", "S256");
-    }
-
-    open::that(url.as_str())
-        .map_err(|err| OAuthError::Transient(format!("open the system browser: {err}")))?;
-
-    let (code, mut callback_stream) =
-        tokio::time::timeout(CALLBACK_TIMEOUT, wait_for_callback(listener, &state))
-            .await
-            .map_err(|_| {
-                OAuthError::Transient("timed out waiting for Google sign-in in the browser".into())
-            })??;
-
-    let token = match exchange_code(http, client, &code, &verifier, &redirect_uri).await {
-        Ok(token) if !token.refresh_token.is_empty() => token,
-        Ok(_) => {
+        let (code, mut callback_stream) =
+            tokio::time::timeout(CALLBACK_TIMEOUT, wait_for_callback(&listener, &state))
+                .await
+                .map_err(|_| {
+                    OAuthError::Transient(
+                        "timed out waiting for Google sign-in in the browser".into(),
+                    )
+                })??;
+        let token = match exchange_code(http, client, &code, &verifier, &redirect_uri).await {
+            Ok(token) => token,
+            Err(err) => {
+                let _ = write_http_response(
+                    &mut callback_stream,
+                    400,
+                    "Screenshot Uploader could not connect",
+                    &format!("{err} You can close this tab and try again."),
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        if token.refresh_token.is_empty() {
+            if !force_consent {
+                force_consent = true;
+                let _ = write_http_response(
+                    &mut callback_stream,
+                    400,
+                    "Screenshot Uploader needs confirmation",
+                    "Google did not grant long-lived access. Returning to the browser for one confirmation step.",
+                )
+                .await;
+                continue;
+            }
             let message = "Google did not return a refresh token; remove the app's access at myaccount.google.com/permissions and try again";
             let _ = write_http_response(
                 &mut callback_stream,
@@ -102,25 +137,44 @@ pub async fn authorize(
             .await;
             return Err(OAuthError::AuthRequired(message.into()));
         }
-        Err(err) => {
-            let _ = write_http_response(
-                &mut callback_stream,
-                400,
-                "Screenshot Uploader could not connect",
-                &format!("{} You can close this tab and try again.", err),
-            )
-            .await;
-            return Err(err);
+        let _ = write_http_response(
+            &mut callback_stream,
+            200,
+            "Screenshot Uploader connected",
+            "You can close this tab and return to the application.",
+        )
+        .await;
+        return Ok(token);
+    }
+}
+
+fn build_auth_url(
+    client: &ResolvedClient,
+    redirect_uri: &str,
+    state: &str,
+    challenge: &str,
+    login_hint: Option<&str>,
+    force_consent: bool,
+) -> String {
+    let mut url = Url::parse(AUTH_ENDPOINT).expect("valid Google auth URL");
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("client_id", &client.client_id);
+        query.append_pair("redirect_uri", redirect_uri);
+        query.append_pair("response_type", "code");
+        query.append_pair("scope", DRIVE_FILE_SCOPE);
+        query.append_pair("access_type", "offline");
+        if force_consent {
+            query.append_pair("prompt", "consent");
         }
-    };
-    let _ = write_http_response(
-        &mut callback_stream,
-        200,
-        "Screenshot Uploader connected",
-        "You can close this tab and return to the application.",
-    )
-    .await;
-    Ok(token)
+        if let Some(hint) = login_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
+            query.append_pair("login_hint", hint);
+        }
+        query.append_pair("state", state);
+        query.append_pair("code_challenge", challenge);
+        query.append_pair("code_challenge_method", "S256");
+    }
+    url.to_string()
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Option<String> {
@@ -158,7 +212,7 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 }
 
 async fn wait_for_callback(
-    listener: TcpListener,
+    listener: &TcpListener,
     expected_state: &str,
 ) -> Result<(String, TcpStream), OAuthError> {
     loop {
@@ -382,6 +436,36 @@ async fn parse_token_response(
     ))
 }
 
+pub async fn revoke_token(http: &reqwest::Client, token: &str) -> Result<(), OAuthError> {
+    revoke_token_at(http, token, REVOKE_ENDPOINT).await
+}
+
+pub async fn revoke_token_at(
+    http: &reqwest::Client,
+    token: &str,
+    endpoint: &str,
+) -> Result<(), OAuthError> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    let response = http
+        .post(endpoint)
+        .form(&[("token", token)])
+        .send()
+        .await
+        .map_err(|err| OAuthError::Transient(format!("revoke Google access: {err}")))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(OAuthError::Transient(format!(
+        "Google token revocation failed ({}): {}",
+        status.as_u16(),
+        body.trim()
+    )))
+}
+
 fn classify_token_error(status: StatusCode, code: &str, text: String) -> OAuthError {
     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         return OAuthError::Transient(text);
@@ -403,6 +487,7 @@ fn classify_token_error(status: StatusCode, code: &str, text: String) -> OAuthEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn classifies_token_endpoint_errors() {
@@ -429,5 +514,70 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[tokio::test]
+    async fn revoke_posts_token_to_revocation_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let read = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            request
+        });
+        let client = reqwest::Client::new();
+        revoke_token_at(
+            &client,
+            "refresh-token",
+            &format!("http://{address}/revoke"),
+        )
+        .await
+        .unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /revoke"));
+        assert!(request.contains("token=refresh-token"));
+    }
+
+    #[test]
+    fn reconnect_omits_consent_and_uses_login_hint() {
+        let client = ResolvedClient {
+            client_id: "client-id".into(),
+            client_secret: "secret".into(),
+            source: "test",
+        };
+        let url = build_auth_url(
+            &client,
+            "http://127.0.0.1:1234/oauth2/callback",
+            "state-1",
+            "challenge-1",
+            Some("ada@example.com"),
+            false,
+        );
+        let parsed = Url::parse(&url).unwrap();
+        let pairs: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs.get("login_hint").map(String::as_str),
+            Some("ada@example.com")
+        );
+        assert!(!pairs.contains_key("prompt"));
+
+        let forced = build_auth_url(
+            &client,
+            "http://127.0.0.1:1234/oauth2/callback",
+            "state-1",
+            "challenge-1",
+            Some("ada@example.com"),
+            true,
+        );
+        let forced = Url::parse(&forced).unwrap();
+        let pairs: HashMap<_, _> = forced.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("prompt").map(String::as_str), Some("consent"));
     }
 }

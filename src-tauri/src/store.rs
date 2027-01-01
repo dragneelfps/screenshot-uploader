@@ -58,6 +58,17 @@ pub struct UploadRecord {
     pub bytes_total: u64,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRecord {
+    pub permission_id: String,
+    pub email: String,
+    pub display_name: String,
+    pub auth_status: String,
+    pub storage_limit: Option<u64>,
+    pub storage_usage: Option<u64>,
+}
+
 pub struct UploadStore {
     conn: Mutex<Connection>,
     folder_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -88,6 +99,8 @@ impl UploadStore {
                 session_uri TEXT NOT NULL DEFAULT '',
                 session_size INTEGER NOT NULL DEFAULT 0,
                 session_remote_id TEXT NOT NULL DEFAULT '',
+                account_id TEXT NOT NULL DEFAULT '',
+                remote_root TEXT NOT NULL DEFAULT '',
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '',
@@ -106,6 +119,15 @@ impl UploadStore {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(account_id, parent_folder_id, name)
             );
+            CREATE TABLE IF NOT EXISTS accounts (
+                permission_id TEXT PRIMARY KEY,
+                email TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                auth_status TEXT NOT NULL DEFAULT 'connected',
+                storage_limit INTEGER,
+                storage_usage INTEGER,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )
         .context("initialize upload database")?;
@@ -117,6 +139,8 @@ impl UploadStore {
             "ALTER TABLE uploads ADD COLUMN session_uri TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE uploads ADD COLUMN session_size INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE uploads ADD COLUMN session_remote_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN remote_root TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = conn.execute(statement, []);
         }
@@ -199,6 +223,75 @@ impl UploadStore {
         Ok(())
     }
 
+    pub fn upsert_account(&self, account: &AccountRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO accounts(permission_id, email, display_name, auth_status, storage_limit, storage_usage, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(permission_id) DO UPDATE SET \
+                email = excluded.email, display_name = excluded.display_name, \
+                auth_status = excluded.auth_status, storage_limit = excluded.storage_limit, \
+                storage_usage = excluded.storage_usage, updated_at = excluded.updated_at",
+            params![
+                account.permission_id,
+                account.email,
+                account.display_name,
+                account.auth_status,
+                account.storage_limit.map(|value| value as i64),
+                account.storage_usage.map(|value| value as i64),
+                Utc::now().timestamp()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_account_auth_status(&self, permission_id: &str, status: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE accounts SET auth_status = ?1, updated_at = ?2 WHERE permission_id = ?3",
+            params![status, Utc::now().timestamp(), permission_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT permission_id, email, display_name, auth_status, storage_limit, storage_usage \
+             FROM accounts ORDER BY email COLLATE NOCASE, permission_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AccountRecord {
+                permission_id: row.get(0)?,
+                email: row.get(1)?,
+                display_name: row.get(2)?,
+                auth_status: row.get(3)?,
+                storage_limit: row
+                    .get::<_, Option<i64>>(4)?
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as u64),
+                storage_usage: row
+                    .get::<_, Option<i64>>(5)?
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as u64),
+            })
+        })?;
+        let mut accounts = Vec::new();
+        for row in rows {
+            accounts.push(row?);
+        }
+        Ok(accounts)
+    }
+
+    pub fn delete_account(&self, permission_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM accounts WHERE permission_id = ?1",
+            params![permission_id],
+        )?;
+        Ok(())
+    }
+
     pub fn recover_interrupted(&self) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -210,6 +303,7 @@ impl UploadStore {
 
     /// Records a discovered file. Unchanged content is a no-op; changed content
     /// replaces completed state while retaining the remote file identity.
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         &self,
         config_id: &str,
@@ -217,6 +311,8 @@ impl UploadStore {
         relative_path: &str,
         fingerprint: &str,
         md5: &str,
+        account_id: &str,
+        remote_root: &str,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
         let conn = self.lock()?;
@@ -224,15 +320,17 @@ impl UploadStore {
             r#"
             INSERT INTO uploads(
                 config_id, local_path, relative_path, fingerprint, md5, state,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                account_id, remote_root, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(config_id, relative_path) DO UPDATE SET
                 local_path = excluded.local_path,
                 fingerprint = excluded.fingerprint,
                 md5 = excluded.md5,
+                account_id = excluded.account_id,
+                remote_root = excluded.remote_root,
                 state = CASE
                     WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.state
-                    ELSE ?9
+                    ELSE ?11
                 END,
                 attempts = CASE
                     WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.attempts
@@ -277,6 +375,8 @@ impl UploadStore {
                 fingerprint,
                 md5,
                 STATE_QUEUED,
+                account_id,
+                remote_root,
                 now,
                 now,
                 STATE_QUEUED
@@ -482,6 +582,56 @@ impl UploadStore {
         Ok(())
     }
 
+    pub fn reset_destination(
+        &self,
+        config_id: &str,
+        account_id: &str,
+        remote_root: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET \
+                remote_file_id = '', pregenerated_id = '', session_uri = '', session_size = 0, \
+                session_remote_id = '', account_id = ?1, remote_root = ?2, \
+                state = CASE WHEN state = 'uploaded' THEN 'queued' ELSE state END, \
+                attempts = CASE WHEN state = 'uploaded' THEN 0 ELSE attempts END, \
+                next_attempt_at = CASE WHEN state = 'uploaded' THEN 0 ELSE next_attempt_at END, \
+                last_error = CASE WHEN state = 'uploaded' THEN '' ELSE last_error END, \
+                updated_at = ?3 \
+             WHERE config_id = ?4",
+            params![account_id, remote_root, now, config_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn bind_config_account(
+        &self,
+        config_id: &str,
+        account_id: &str,
+        remote_root: &str,
+    ) -> Result<()> {
+        let has_different = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM uploads \
+                 WHERE config_id = ?1 AND account_id <> '' AND account_id <> ?2)",
+                params![config_id, account_id],
+                |row| row.get::<_, i64>(0),
+            )? != 0
+        };
+        if has_different {
+            return self.reset_destination(config_id, account_id, remote_root);
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET account_id = ?1, remote_root = ?2 \
+             WHERE config_id = ?3 AND (account_id <> ?1 OR remote_root <> ?2)",
+            params![account_id, remote_root, config_id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_config(&self, config_id: &str) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -592,10 +742,26 @@ mod tests {
     #[test]
     fn enqueue_claim_and_upload_lifecycle() {
         let s = store();
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-1", "md5")
-            .unwrap();
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-1", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-1",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-1",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         assert_eq!(s.stats("cfg").unwrap().queued, 1);
 
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
@@ -608,12 +774,28 @@ mod tests {
         assert_eq!(stats.uploaded, 1);
         assert_eq!(stats.queued, 0);
 
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-1", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-1",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         assert_eq!(s.stats("cfg").unwrap().queued, 0);
 
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp-2", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-2",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         assert_eq!(next.fingerprint, "fp-2");
         assert_eq!(next.remote_file_id, "drive-file-1");
@@ -622,8 +804,16 @@ mod tests {
     #[test]
     fn only_active_configurations_are_claimed() {
         let s = store();
-        s.enqueue("other", "/tmp/b.png", "b.png", "fp", "md5")
-            .unwrap();
+        s.enqueue(
+            "other",
+            "/tmp/b.png",
+            "b.png",
+            "fp",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         assert!(
             s.claim_next(&["active".into()], Utc::now())
                 .unwrap()
@@ -635,11 +825,27 @@ mod tests {
     #[test]
     fn changed_file_during_upload_remains_queued() {
         let s = store();
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "old", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "old",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "new", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "new",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         s.mark_success(&job, "remote-id").unwrap();
         let stats = s.stats("cfg").unwrap();
         assert_eq!(stats.uploaded, 0);
@@ -659,18 +865,36 @@ mod tests {
             "uploaded.jpg",
             "fp-uploaded",
             "md5",
+            "account",
+            "Screenshots",
         )
         .unwrap();
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         s.mark_success(&job, "remote-uploaded").unwrap();
 
-        s.enqueue("cfg", "/tmp/failed.jpg", "failed.jpg", "fp-failed", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/failed.jpg",
+            "failed.jpg",
+            "fp-failed",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         s.mark_failed(&job, "boom").unwrap();
 
-        s.enqueue("cfg", "/tmp/retry.jpg", "retry.jpg", "fp-retry", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/retry.jpg",
+            "retry.jpg",
+            "fp-retry",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         s.mark_retry(&job, "offline", Utc::now() + Duration::hours(1))
             .unwrap();
@@ -681,12 +905,22 @@ mod tests {
             "uploading.jpg",
             "fp-uploading",
             "md5",
+            "account",
+            "Screenshots",
         )
         .unwrap();
         s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
 
-        s.enqueue("cfg", "/tmp/queued.jpg", "queued.jpg", "fp-queued", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/queued.jpg",
+            "queued.jpg",
+            "fp-queued",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
 
         let activity = s.recent_activity(10).unwrap();
         let states: Vec<&str> = activity
@@ -713,8 +947,16 @@ mod tests {
     #[test]
     fn retry_recovery_and_canceled_requeue() {
         let s = store();
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         s.mark_retry(&job, "offline", Utc::now() + Duration::hours(1))
             .unwrap();
@@ -727,10 +969,89 @@ mod tests {
 
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         s.mark_canceled(&job, "missing").unwrap();
-        s.enqueue("cfg", "/tmp/a.png", "a.png", "fp", "md5")
-            .unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
         let stats = s.stats("cfg").unwrap();
         assert_eq!(stats.queued, 1);
         assert_eq!(stats.canceled, 0);
+    }
+
+    #[test]
+    fn destination_and_account_changes_requeue_without_stale_remote_ids() {
+        let s = store();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "acct-old",
+            "Old Folder",
+        )
+        .unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&job, "drive-old").unwrap();
+        assert_eq!(s.stats("cfg").unwrap().uploaded, 1);
+
+        s.reset_destination("cfg", "acct-new", "New Folder")
+            .unwrap();
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert!(job.remote_file_id.is_empty());
+        s.mark_success(&job, "drive-new").unwrap();
+
+        s.bind_config_account("cfg", "acct-new", "New Folder")
+            .unwrap();
+        assert_eq!(s.stats("cfg").unwrap().uploaded, 1);
+
+        s.bind_config_account("cfg", "acct-third", "New Folder")
+            .unwrap();
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert!(job.remote_file_id.is_empty());
+    }
+
+    #[test]
+    fn binding_legacy_rows_preserves_remote_file_identity() {
+        let s = store();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-old",
+            "md5",
+            "",
+            "Screenshots",
+        )
+        .unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&job, "drive-legacy").unwrap();
+        s.bind_config_account("cfg", "acct-1", "Screenshots")
+            .unwrap();
+        assert_eq!(s.stats("cfg").unwrap().uploaded, 1);
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-new",
+            "md5",
+            "acct-1",
+            "Screenshots",
+        )
+        .unwrap();
+        let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(next.remote_file_id, "drive-legacy");
     }
 }

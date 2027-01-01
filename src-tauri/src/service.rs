@@ -11,16 +11,42 @@ use crate::config::{
     Config, ConfigInput, ConfigStore, GoogleOAuth, IntegrationKind, NvidiaSettings,
     PROVIDER_GOOGLE_DRIVE, SteamSettings,
 };
-use crate::credentials::CredentialStore;
-use crate::drive::DriveClient;
+use crate::credentials::{
+    CredentialStore, OAuthToken, account_credential_key, credential_key_for_config,
+};
+use crate::drive::{AboutInfo, DriveClient, DriveError};
 use crate::engine::Engine;
 use crate::nvidia::{self, GalleryInfo};
-use crate::oauth;
+use crate::oauth::{self, AuthorizeOptions};
 use crate::oauth_config;
 use crate::paths::AppPaths;
 use crate::steam::{self, AccountSelection, SteamAccount, SteamInstallation};
-use crate::store::{QueueStats, UploadStore};
+use crate::store::{AccountRecord, QueueStats, UploadStore};
 use crate::updates::{self, UpdateStatus};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    pub permission_id: String,
+    pub email: String,
+    pub display_name: String,
+    pub auth_status: String,
+    pub storage_limit: Option<u64>,
+    pub storage_usage: Option<u64>,
+}
+
+impl From<AccountRecord> for AccountView {
+    fn from(value: AccountRecord) -> Self {
+        Self {
+            permission_id: value.permission_id,
+            email: value.email,
+            display_name: value.display_name,
+            auth_status: value.auth_status,
+            storage_limit: value.storage_limit,
+            storage_usage: value.storage_usage,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +57,7 @@ pub struct ConfigView {
     pub watcher_active: bool,
     pub runtime_error: Option<String>,
     pub queue: QueueStats,
+    pub account: Option<AccountView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +97,7 @@ pub struct SteamView {
     pub runtime_error: Option<String>,
     pub discovery_error: Option<String>,
     pub queue: QueueStats,
+    pub account: Option<AccountView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,6 +116,7 @@ pub struct NvidiaView {
     pub runtime_error: Option<String>,
     pub discovery_error: Option<String>,
     pub queue: QueueStats,
+    pub account: Option<AccountView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +128,7 @@ pub struct AppStatus {
     pub steam: SteamView,
     pub nvidia: NvidiaView,
     pub activity: Vec<UploadActivity>,
+    pub accounts: Vec<AccountView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,7 +229,15 @@ impl Service {
         // repeatedly.
         let mut connected = HashSet::new();
         for config in &engine_configs {
-            if self.credentials.load(&config.id).ok().flatten().is_some() {
+            let key = credential_key_for_config(config);
+            if self
+                .credentials
+                .load_async(&key)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 connected.insert(config.id.clone());
             }
         }
@@ -271,6 +309,7 @@ impl Service {
             enabled: true,
             include_extensions: vec![".jpg".into(), ".jpeg".into(), ".png".into()],
             exclude_patterns: Vec::new(),
+            account_id: settings.account_id.clone(),
             created_at: now,
             updated_at: now,
             integration: Some(IntegrationKind::Steam),
@@ -322,46 +361,108 @@ impl Service {
             enabled: true,
             include_extensions: vec![".png".into(), ".jpg".into(), ".jpeg".into()],
             exclude_patterns: Vec::new(),
+            account_id: settings.account_id.clone(),
             created_at: now,
             updated_at: now,
             integration: Some(IntegrationKind::Nvidia),
         })
     }
 
-    /// Copies a working Google token from another configuration or integration
-    /// so enabling Steam/NVIDIA does not require another login.
-    fn seed_integration_credential(&self, target_config_id: &str) -> Result<()> {
-        if self.credentials.load(target_config_id)?.is_some() {
-            return Ok(());
-        }
-        let mut source_ids: Vec<String> = self
-            .configs
-            .lock()
-            .map_err(|_| anyhow!("configuration lock poisoned"))?
-            .configs()
-            .into_iter()
-            .map(|config| config.id)
-            .collect();
-        if let Ok(info) = self.steam.lock()
-            && let Some(config) = &info.synthetic
-        {
-            source_ids.push(config.id.clone());
-        }
-        if let Ok(info) = self.nvidia.lock()
-            && let Some(config) = &info.synthetic
-        {
-            source_ids.push(config.id.clone());
-        }
-        for config_id in source_ids {
-            if config_id == target_config_id {
-                continue;
+    fn account_for_config(&self, config: &Config) -> Option<String> {
+        config.account_id.clone().or_else(|| {
+            if config.integration == Some(IntegrationKind::Steam) {
+                self.configs
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.steam_settings().account_id)
+            } else if config.integration == Some(IntegrationKind::Nvidia) {
+                self.configs
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.nvidia_settings().account_id)
+            } else {
+                None
             }
-            if let Some(token) = self.credentials.load(&config_id)? {
-                self.credentials.save(target_config_id, &token)?;
-                return Ok(());
+        })
+    }
+
+    async fn save_account_connection(
+        &self,
+        account_id: &str,
+        token: &OAuthToken,
+        about: &AboutInfo,
+    ) -> Result<bool> {
+        let used_fallback = self
+            .credentials
+            .save_async(&account_credential_key(account_id), token)
+            .await?;
+        self.uploads.upsert_account(&AccountRecord {
+            permission_id: account_id.to_owned(),
+            email: about.email_address.clone().unwrap_or_default(),
+            display_name: about.display_name.clone().unwrap_or_default(),
+            auth_status: "connected".into(),
+            storage_limit: about.storage_limit,
+            storage_usage: about.storage_usage,
+        })?;
+        Ok(used_fallback)
+    }
+
+    async fn bind_config_account(&self, config: &Config, account_id: &str) -> Result<()> {
+        {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            match config.integration {
+                Some(IntegrationKind::Steam) => {
+                    store.set_steam_account(Some(account_id.to_owned()))?;
+                }
+                Some(IntegrationKind::Nvidia) => {
+                    store.set_nvidia_account(Some(account_id.to_owned()))?;
+                }
+                None => {
+                    store.set_account(&config.id, Some(account_id.to_owned()))?;
+                }
             }
+        }
+        self.uploads
+            .bind_config_account(&config.id, account_id, &config.remote_root)?;
+        let account_key = account_credential_key(account_id);
+        if account_key != config.id {
+            let _ = self.credentials.delete_async(&config.id).await;
         }
         Ok(())
+    }
+
+    async fn connect_with_existing_token(
+        &self,
+        config: &Config,
+        account_id: &str,
+        token: &OAuthToken,
+        oauth_client: &oauth_config::ResolvedClient,
+    ) -> Result<Option<ConnectOutcome>> {
+        let credential_key = account_credential_key(account_id);
+        let drive = DriveClient::new(
+            self.http.clone(),
+            oauth_client.clone(),
+            token.clone(),
+            credential_key,
+            self.credentials.clone(),
+        )
+        .with_store(self.uploads.clone());
+        let about = match drive.test().await {
+            Ok(about) => about,
+            Err(DriveError::AuthRequired(_)) => return Ok(None),
+            Err(err) => return Err(anyhow!("verify Google Drive access: {err}")),
+        };
+        let used_fallback = self
+            .save_account_connection(account_id, token, &about)
+            .await?;
+        self.bind_config_account(config, account_id).await?;
+        self.uploads.retry_config(&config.id)?;
+        self.reload().await?;
+        self.engine.mark_connected(&config.id);
+        Ok(Some(ConnectOutcome { used_fallback }))
     }
 
     fn target_config(&self, id: &str) -> Result<Config> {
@@ -404,6 +505,16 @@ impl Service {
             .lock()
             .map(|cache| cache.clone())
             .unwrap_or_default();
+        let accounts: Vec<AccountView> = self
+            .uploads
+            .list_accounts()?
+            .into_iter()
+            .map(AccountView::from)
+            .collect();
+        let account_lookup: HashMap<String, AccountView> = accounts
+            .iter()
+            .map(|account| (account.permission_id.clone(), account.clone()))
+            .collect();
         let mut config_lookup: HashMap<String, (String, bool, bool)> = configs
             .iter()
             .map(|config| {
@@ -424,6 +535,10 @@ impl Service {
             let watcher_active = snapshot.watchers.contains(&config.id);
             let runtime_error = snapshot.errors.get(&config.id).cloned();
             let queue = self.uploads.stats(&config.id)?;
+            let account = config
+                .account_id
+                .as_ref()
+                .and_then(|id| account_lookup.get(id).cloned());
             views.push(ConfigView {
                 config: config.clone(),
                 connected,
@@ -431,6 +546,7 @@ impl Service {
                 watcher_active,
                 runtime_error,
                 queue,
+                account,
             });
         }
 
@@ -493,6 +609,11 @@ impl Service {
             runtime_error,
             discovery_error: steam_info.discovery_error.clone(),
             queue,
+            account: steam_info
+                .settings
+                .account_id
+                .as_ref()
+                .and_then(|id| account_lookup.get(id).cloned()),
         };
 
         if let Some(config) = synthetic {
@@ -550,6 +671,11 @@ impl Service {
             runtime_error: nvidia_runtime_error,
             discovery_error: nvidia_info.discovery_error.clone(),
             queue: nvidia_queue,
+            account: nvidia_info
+                .settings
+                .account_id
+                .as_ref()
+                .and_then(|id| account_lookup.get(id).cloned()),
         };
         if let Some(config) = nvidia_synthetic {
             config_lookup.insert(
@@ -624,10 +750,12 @@ impl Service {
             steam: steam_view,
             nvidia: nvidia_view,
             activity,
+            accounts,
         })
     }
 
     pub async fn add_config(&self, input: ConfigInput) -> Result<Config> {
+        self.validate_account_choice(input.account_id.as_deref())?;
         let config = {
             let mut store = self
                 .configs
@@ -635,11 +763,17 @@ impl Service {
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
             store.add(input)?
         };
+        if let Some(account_id) = config.account_id.as_deref() {
+            self.uploads
+                .bind_config_account(&config.id, account_id, &config.remote_root)?;
+        }
         self.reload().await?;
         Ok(config)
     }
 
     pub async fn update_config(&self, id: &str, input: ConfigInput) -> Result<Config> {
+        self.validate_account_choice(input.account_id.as_deref())?;
+        let previous = self.target_config(id)?;
         let config = {
             let mut store = self
                 .configs
@@ -647,6 +781,19 @@ impl Service {
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
             store.update(id, input)?
         };
+        if previous.remote_root != config.remote_root {
+            self.uploads.reset_destination(
+                &config.id,
+                config.account_id.as_deref().unwrap_or(""),
+                &config.remote_root,
+            )?;
+        } else if previous.account_id != config.account_id
+            && let Some(account_id) = config.account_id.as_deref()
+        {
+            self.uploads
+                .bind_config_account(&config.id, account_id, &config.remote_root)?;
+            let _ = self.credentials.delete_async(&config.id).await;
+        }
         self.reload().await?;
         Ok(config)
     }
@@ -671,8 +818,10 @@ impl Service {
             store.delete(id)?;
         }
         self.uploads.delete_config(id)?;
-        if let Err(err) = self.credentials.delete(id) {
-            tracing::warn!(config = %id, error = %err, "remove stored Google credentials");
+        // Only legacy per-folder credentials use the config ID as key. Account
+        // credentials remain available for other folders until explicitly revoked.
+        if let Err(err) = self.credentials.delete_async(id).await {
+            tracing::warn!(config = %id, error = %err, "remove legacy per-folder Google credentials");
         }
         self.reload().await
     }
@@ -683,6 +832,88 @@ impl Service {
         Ok(())
     }
 
+    fn single_connected_account(&self) -> Result<Option<String>> {
+        let accounts = self.uploads.list_accounts()?;
+        if accounts.len() == 1 {
+            Ok(Some(accounts[0].permission_id.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn validate_account_choice(&self, account_id: Option<&str>) -> Result<()> {
+        if let Some(account_id) = account_id
+            && !self
+                .uploads
+                .list_accounts()?
+                .iter()
+                .any(|account| account.permission_id == account_id)
+        {
+            bail!("Google account was not found");
+        }
+        Ok(())
+    }
+
+    async fn bind_integration_queue(
+        &self,
+        config_id: &str,
+        account_id: Option<&str>,
+        remote_root: &str,
+    ) -> Result<()> {
+        if let Some(account_id) = account_id {
+            self.uploads
+                .bind_config_account(config_id, account_id, remote_root)?;
+            let _ = self.credentials.delete_async(config_id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn set_steam_account(&self, account_id: Option<String>) -> Result<()> {
+        let normalized = account_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.validate_account_choice(normalized.as_deref())?;
+        let settings = {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            store.set_steam_account(normalized)?;
+            store.steam_settings()
+        };
+        if let Some(user_id) = &settings.user_id {
+            self.bind_integration_queue(
+                &steam::config_id(user_id),
+                settings.account_id.as_deref(),
+                &settings.remote_root,
+            )
+            .await?;
+        }
+        self.reload().await
+    }
+
+    pub async fn set_nvidia_account(&self, account_id: Option<String>) -> Result<()> {
+        let normalized = account_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.validate_account_choice(normalized.as_deref())?;
+        let settings = {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            store.set_nvidia_account(normalized)?;
+            store.nvidia_settings()
+        };
+        self.bind_integration_queue(
+            nvidia::CONFIG_ID,
+            settings.account_id.as_deref(),
+            &settings.remote_root,
+        )
+        .await?;
+        self.reload().await
+    }
+
     pub async fn set_steam_enabled(&self, enabled: bool) -> Result<()> {
         let mut settings = self
             .configs
@@ -690,25 +921,33 @@ impl Service {
             .map_err(|_| anyhow!("configuration lock poisoned"))?
             .steam_settings();
         settings.enabled = enabled;
-        let mut seed_id: Option<String> = None;
+        let mut config_id: Option<String> = None;
         if enabled {
-            let runtime = Self::build_steam_runtime(&settings);
-            if let Some(account) = &runtime.selected {
-                if settings.user_id.is_none() {
-                    settings.user_id = Some(account.id.clone());
-                }
-                seed_id = runtime.synthetic.as_ref().map(|config| config.id.clone());
+            if settings.account_id.is_none() {
+                settings.account_id = self.single_connected_account()?;
             }
+            let runtime = Self::build_steam_runtime(&settings);
+            if let Some(account) = &runtime.selected
+                && settings.user_id.is_none()
+            {
+                settings.user_id = Some(account.id.clone());
+            }
+            config_id = settings.user_id.as_deref().map(steam::config_id);
         }
         {
             let mut store = self
                 .configs
                 .lock()
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
-            store.set_steam(settings)?;
+            store.set_steam(settings.clone())?;
         }
-        if let Some(config_id) = seed_id {
-            self.seed_integration_credential(&config_id)?;
+        if let Some(config_id) = config_id {
+            self.bind_integration_queue(
+                &config_id,
+                settings.account_id.as_deref(),
+                &settings.remote_root,
+            )
+            .await?;
         }
         self.reload().await
     }
@@ -720,22 +959,24 @@ impl Service {
             .map_err(|_| anyhow!("configuration lock poisoned"))?
             .nvidia_settings();
         settings.enabled = enabled;
-        let seed_id = if enabled {
-            Self::build_nvidia_runtime(&settings)
-                .synthetic
-                .map(|config| config.id)
-        } else {
-            None
-        };
+        if enabled && settings.account_id.is_none() {
+            settings.account_id = self.single_connected_account()?;
+        }
+        let enabled_config = enabled && Self::build_nvidia_runtime(&settings).synthetic.is_some();
         {
             let mut store = self
                 .configs
                 .lock()
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
-            store.set_nvidia(settings)?;
+            store.set_nvidia(settings.clone())?;
         }
-        if let Some(config_id) = seed_id {
-            self.seed_integration_credential(&config_id)?;
+        if enabled_config {
+            self.bind_integration_queue(
+                nvidia::CONFIG_ID,
+                settings.account_id.as_deref(),
+                &settings.remote_root,
+            )
+            .await?;
         }
         self.reload().await
     }
@@ -750,22 +991,22 @@ impl Service {
             .map_err(|_| anyhow!("configuration lock poisoned"))?
             .nvidia_settings();
         settings.gallery_root = gallery_root;
-        let seed_id = if settings.enabled {
-            Self::build_nvidia_runtime(&settings)
-                .synthetic
-                .map(|config| config.id)
-        } else {
-            None
-        };
+        let enabled_config =
+            settings.enabled && Self::build_nvidia_runtime(&settings).synthetic.is_some();
         {
             let mut store = self
                 .configs
                 .lock()
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
-            store.set_nvidia(settings)?;
+            store.set_nvidia(settings.clone())?;
         }
-        if let Some(config_id) = seed_id {
-            self.seed_integration_credential(&config_id)?;
+        if enabled_config {
+            self.bind_integration_queue(
+                nvidia::CONFIG_ID,
+                settings.account_id.as_deref(),
+                &settings.remote_root,
+            )
+            .await?;
         }
         self.reload().await
     }
@@ -782,22 +1023,22 @@ impl Service {
             .map_err(|_| anyhow!("configuration lock poisoned"))?
             .steam_settings();
         settings.user_id = Some(user_id.to_owned());
-        let seed_id = if settings.enabled {
-            Self::build_steam_runtime(&settings)
-                .synthetic
-                .map(|config| config.id)
-        } else {
-            None
-        };
+        let enabled_config =
+            settings.enabled && Self::build_steam_runtime(&settings).synthetic.is_some();
         {
             let mut store = self
                 .configs
                 .lock()
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
-            store.set_steam(settings)?;
+            store.set_steam(settings.clone())?;
         }
-        if let Some(config_id) = seed_id {
-            self.seed_integration_credential(&config_id)?;
+        if enabled_config {
+            self.bind_integration_queue(
+                &steam::config_id(user_id),
+                settings.account_id.as_deref(),
+                &settings.remote_root,
+            )
+            .await?;
         }
         self.reload().await
     }
@@ -807,12 +1048,17 @@ impl Service {
     /// exist yet.
     pub async fn open_drive_folder(&self, id: &str) -> Result<()> {
         let config = self.target_config(id)?;
-        let token = self.credentials.load(&config.id)?.ok_or_else(|| {
-            anyhow!(
-                "Google Drive is not connected for “{}”. Connect it first.",
-                config.name
-            )
-        })?;
+        let credential_key = credential_key_for_config(&config);
+        let token = self
+            .credentials
+            .load_async(&credential_key)
+            .await?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Google Drive is not connected for “{}”. Connect it first.",
+                    config.name
+                )
+            })?;
         let legacy: GoogleOAuth = self
             .configs
             .lock()
@@ -824,9 +1070,10 @@ impl Service {
             self.http.clone(),
             oauth_client,
             token,
-            config.id.clone(),
+            credential_key,
             self.credentials.clone(),
-        );
+        )
+        .with_store(self.uploads.clone());
         let link = drive
             .folder_link(&config.remote_root)
             .await
@@ -852,8 +1099,70 @@ impl Service {
     }
 
     pub async fn disconnect(&self, id: &str) -> Result<()> {
-        self.target_config(id)?;
-        self.credentials.delete(id)?;
+        let config = self.target_config(id)?;
+        {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            match config.integration {
+                Some(IntegrationKind::Steam) => store.set_steam_account(None)?,
+                Some(IntegrationKind::Nvidia) => store.set_nvidia_account(None)?,
+                None => store.set_account(id, None)?,
+            }
+        }
+        // Only legacy per-folder credentials use the config ID as key; account
+        // credentials remain until the user explicitly revokes the account.
+        let _ = self.credentials.delete_async(&config.id).await;
+        self.reload().await
+    }
+
+    pub async fn revoke_account(&self, account_id: &str) -> Result<()> {
+        let accounts = self.uploads.list_accounts()?;
+        if !accounts
+            .iter()
+            .any(|account| account.permission_id == account_id)
+        {
+            bail!("Google account not found");
+        }
+        let key = account_credential_key(account_id);
+        if let Some(token) = self.credentials.load_async(&key).await? {
+            let token_to_revoke = if !token.refresh_token.is_empty() {
+                token.refresh_token.as_str()
+            } else {
+                token.access_token.as_str()
+            };
+            oauth::revoke_token(&self.http, token_to_revoke)
+                .await
+                .map_err(|err| anyhow!("{err}"))?;
+        }
+        self.credentials.delete_async(&key).await?;
+        self.uploads.delete_account(account_id)?;
+        let configs_to_clear: Vec<Config> = {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            let configs: Vec<Config> = store
+                .configs()
+                .into_iter()
+                .filter(|config| config.account_id.as_deref() == Some(account_id))
+                .collect();
+            for config in &configs {
+                store.set_account(&config.id, None)?;
+            }
+            if store.steam_settings().account_id.as_deref() == Some(account_id) {
+                store.set_steam_account(None)?;
+            }
+            if store.nvidia_settings().account_id.as_deref() == Some(account_id) {
+                store.set_nvidia_account(None)?;
+            }
+            configs
+        };
+        for config in configs_to_clear {
+            self.uploads
+                .reset_destination(&config.id, "", &config.remote_root)?;
+        }
         self.reload().await
     }
 
@@ -880,31 +1189,117 @@ impl Service {
             .google_oauth();
         let oauth_client = oauth_config::resolve(&legacy.client_id, &legacy.client_secret)
             .map_err(|err| anyhow!("{err}"))?;
-        let token = oauth::authorize(&self.http, &oauth_client)
-            .await
-            .map_err(|err| anyhow!("{err}"))?;
+        let accounts = self.uploads.list_accounts()?;
+
+        // Migrate legacy per-folder tokens to account-scoped credentials lazily.
+        if config.account_id.is_none()
+            && let Some(token) = self.credentials.load_async(&config.id).await?
+        {
+            let drive = DriveClient::new(
+                self.http.clone(),
+                oauth_client.clone(),
+                token.clone(),
+                config.id.clone(),
+                self.credentials.clone(),
+            )
+            .with_store(self.uploads.clone());
+            match drive.test().await {
+                Ok(about) => {
+                    if let Some(account_id) = about.permission_id.clone() {
+                        tracing::info!(
+                            config = %config.id,
+                            account = %account_id,
+                            "migrated legacy per-folder Google credentials"
+                        );
+                        let used_fallback = self
+                            .save_account_connection(&account_id, &token, &about)
+                            .await?;
+                        self.bind_config_account(&config, &account_id).await?;
+                        self.uploads.retry_config(&config.id)?;
+                        self.reload().await?;
+                        self.engine.mark_connected(&config.id);
+                        return Ok(ConnectOutcome { used_fallback });
+                    }
+                }
+                Err(DriveError::AuthRequired(_)) => {}
+                Err(err) => return Err(anyhow!("verify Google Drive access: {err}")),
+            }
+        }
+
+        let candidate_account = config
+            .account_id
+            .clone()
+            .or(self.account_for_config(&config))
+            .or(if accounts.len() == 1 {
+                Some(accounts[0].permission_id.clone())
+            } else {
+                None
+            });
+        let mut login_hint = candidate_account
+            .as_ref()
+            .and_then(|account_id| {
+                accounts
+                    .iter()
+                    .find(|account| account.permission_id == *account_id)
+            })
+            .map(|account| account.email.clone())
+            .filter(|email| !email.is_empty());
+        if let Some(account_id) = candidate_account.as_deref()
+            && let Some(token) = self
+                .credentials
+                .load_async(&account_credential_key(account_id))
+                .await?
+            && let Some(outcome) = self
+                .connect_with_existing_token(&config, account_id, &token, &oauth_client)
+                .await?
+        {
+            return Ok(outcome);
+        }
+
+        let token = oauth::authorize_with_options(
+            &self.http,
+            &oauth_client,
+            AuthorizeOptions {
+                login_hint: login_hint.take(),
+                force_consent: false,
+            },
+        )
+        .await
+        .map_err(|err| anyhow!("{err}"))?;
+        let pending_key = format!("pending:{}", config.id);
         let drive = DriveClient::new(
             self.http.clone(),
-            oauth_client,
+            oauth_client.clone(),
             token.clone(),
-            config.id.clone(),
+            pending_key.clone(),
             self.credentials.clone(),
-        );
+        )
+        .with_store(self.uploads.clone());
         let about = drive
             .test()
             .await
             .map_err(|err| anyhow!("verify Google Drive access: {err}"))?;
+        let _ = self.credentials.delete_async(&pending_key).await;
+        let account_id = about
+            .permission_id
+            .clone()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("Google did not return an account identifier"))?;
         tracing::info!(
             name = about.display_name.as_deref().unwrap_or("unknown"),
             email = about.email_address.as_deref().unwrap_or("unknown"),
-            permission_id = about.permission_id.as_deref().unwrap_or("unknown"),
+            permission_id = %account_id,
             storage_limit = ?about.storage_limit,
             storage_usage = ?about.storage_usage,
             "verified Google Drive access"
         );
-        let used_fallback = self.credentials.save(&config.id, &token)?;
+        let used_fallback = self
+            .save_account_connection(&account_id, &token, &about)
+            .await?;
+        self.bind_config_account(&config, &account_id).await?;
         self.uploads.retry_config(&config.id)?;
         self.reload().await?;
+        self.engine.mark_connected(&config.id);
         Ok(ConnectOutcome { used_fallback })
     }
 }
@@ -959,6 +1354,7 @@ mod tests {
         let settings = NvidiaSettings {
             enabled: true,
             gallery_root: Some(gallery.to_string_lossy().into_owned()),
+            account_id: None,
             remote_root: "NVIDIA Screenshots".into(),
         };
         let runtime = Service::build_nvidia_runtime(&settings);
@@ -978,13 +1374,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn integration_credentials_are_reused_and_disconnected_independently() {
+    async fn accounts_are_shared_and_disconnect_only_unbinds_folder() {
         let dir = tempdir().unwrap();
         let first_root = dir.path().join("first");
         let second_root = dir.path().join("second");
         std::fs::create_dir_all(&first_root).unwrap();
         std::fs::create_dir_all(&second_root).unwrap();
         let service = test_service(dir.path());
+        let account_id = format!("test-account-{}", Uuid::new_v4().simple());
+        let account_key = account_credential_key(&account_id);
+        let token = OAuthToken {
+            access_token: "access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        service.credentials.save(&account_key, &token).unwrap();
+        service
+            .uploads
+            .upsert_account(&AccountRecord {
+                permission_id: account_id.clone(),
+                email: "ada@example.com".into(),
+                display_name: "Ada".into(),
+                auth_status: "connected".into(),
+                storage_limit: Some(100),
+                storage_usage: Some(25),
+            })
+            .unwrap();
         let (first, second) = {
             let mut store = service.configs.lock().unwrap();
             let first = store
@@ -995,6 +1411,7 @@ mod tests {
                     enabled: Some(false),
                     include_extensions: None,
                     exclude_patterns: None,
+                    account_id: Some(account_id.clone()),
                 })
                 .unwrap();
             let second = store
@@ -1005,34 +1422,216 @@ mod tests {
                     enabled: Some(false),
                     include_extensions: None,
                     exclude_patterns: None,
+                    account_id: Some(account_id.clone()),
                 })
                 .unwrap();
             (first, second)
         };
-        let token = OAuthToken {
-            access_token: "access".into(),
-            token_type: "Bearer".into(),
-            refresh_token: "refresh".into(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        };
-        let _ = service.credentials.save(&first.id, &token).unwrap();
-        let _ = service.credentials.save(&second.id, &token).unwrap();
-
-        let integration_id = format!("test-integration-{}", Uuid::new_v4().simple());
-        service
-            .seed_integration_credential(&integration_id)
-            .unwrap();
+        service.reload().await.unwrap();
+        let status = service.status().unwrap();
+        assert_eq!(status.accounts.len(), 1);
+        assert_eq!(status.accounts[0].email, "ada@example.com");
         assert_eq!(
-            service.credentials.load(&integration_id).unwrap().unwrap(),
-            token
+            status
+                .configs
+                .iter()
+                .find(|view| view.config.id == first.id)
+                .and_then(|view| view.account.as_ref())
+                .map(|account| account.email.as_str()),
+            Some("ada@example.com")
         );
 
         service.disconnect(&second.id).await.unwrap();
-        assert!(service.credentials.load(&second.id).unwrap().is_none());
-        assert_eq!(service.credentials.load(&first.id).unwrap().unwrap(), token);
+        assert!(
+            service
+                .configs
+                .lock()
+                .unwrap()
+                .get(&second.id)
+                .unwrap()
+                .account_id
+                .is_none()
+        );
+        assert_eq!(
+            service.credentials.load_async(&account_key).await.unwrap(),
+            Some(token.clone())
+        );
+        assert_eq!(
+            service
+                .configs
+                .lock()
+                .unwrap()
+                .get(&first.id)
+                .unwrap()
+                .account_id
+                .as_deref(),
+            Some(account_id.as_str())
+        );
 
-        let _ = service.credentials.delete(&first.id);
-        let _ = service.credentials.delete(&integration_id);
+        // Revoke uses an empty token so the test never touches the network.
+        let empty = OAuthToken {
+            access_token: String::new(),
+            token_type: "Bearer".into(),
+            refresh_token: String::new(),
+            expires_at: Utc::now(),
+        };
+        service.credentials.save(&account_key, &empty).unwrap();
+        service.revoke_account(&account_id).await.unwrap();
+        assert!(service.uploads.list_accounts().unwrap().is_empty());
+        assert!(
+            service
+                .credentials
+                .load_async(&account_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            service
+                .configs
+                .lock()
+                .unwrap()
+                .get(&first.id)
+                .unwrap()
+                .account_id
+                .is_none()
+        );
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changing_remote_root_requeues_uploaded_rows_without_remote_id() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Folder".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Old".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: None,
+            })
+            .unwrap();
+        service
+            .uploads
+            .enqueue(&config.id, "/tmp/a.png", "a.png", "fp", "md5", "", "Old")
+            .unwrap();
+        let job = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_success(&job, "drive-id-1").unwrap();
+        assert_eq!(service.uploads.stats(&config.id).unwrap().uploaded, 1);
+
+        service
+            .update_config(
+                &config.id,
+                ConfigInput {
+                    name: "Folder".into(),
+                    local_root: folder.to_string_lossy().into_owned(),
+                    remote_root: "New".into(),
+                    enabled: Some(false),
+                    include_extensions: Some(vec![".png".into()]),
+                    exclude_patterns: None,
+                    account_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let stats = service.uploads.stats(&config.id).unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        let next = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(next.remote_file_id.is_empty());
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn binding_legacy_config_migrates_credential_and_preserves_remote_identity() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Legacy".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: None,
+            })
+            .unwrap();
+        let token = OAuthToken {
+            access_token: "old-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "old-refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        service.credentials.save(&config.id, &token).unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                "/tmp/a.png",
+                "a.png",
+                "fp",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_success(&job, "drive-id").unwrap();
+        service
+            .uploads
+            .bind_config_account(&config.id, "acct-legacy", "Screenshots")
+            .unwrap();
+
+        service
+            .bind_config_account(&config, "acct-legacy")
+            .await
+            .unwrap();
+        assert!(
+            service
+                .credentials
+                .load_async(&config.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            service
+                .configs
+                .lock()
+                .unwrap()
+                .get(&config.id)
+                .unwrap()
+                .account_id
+                .as_deref(),
+            Some("acct-legacy")
+        );
+        assert_eq!(service.uploads.stats(&config.id).unwrap().uploaded, 1);
         service.engine.shutdown().await;
     }
 
@@ -1053,6 +1652,7 @@ mod tests {
                 enabled: Some(false),
                 include_extensions: None,
                 exclude_patterns: None,
+                account_id: None,
             })
             .unwrap();
         let err = service.open_drive_folder(&config.id).await.unwrap_err();

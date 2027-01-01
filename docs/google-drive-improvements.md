@@ -211,7 +211,7 @@ This document turns the Google Drive integration review into an execution plan. 
 
 - [x] **Phase 0:** `PATCH` updates, real MIME types, safe session 4xx handling, timeouts, error taxonomy, account circuit breaker, quota/rate-limit fixes, no-reload retry, cleanup hygiene.
 - [x] **Phase 1:** chunked resumable uploads with persisted sessions, MD5/size verification, pre-generated IDs, `appProperties`, persistent folder cache, `about.get`, injectable endpoints + mock tests.
-- [ ] **Phase 2:** per-account tokens + migration, account email UI, conditional consent, explicit revoke, atomic fallback storage, destination/account change policy, surgical engine updates, production OAuth setup, folder UX decision.
+- [x] **Phase 2:** per-account tokens + migration, account email UI, conditional consent, explicit revoke, atomic fallback storage, destination/account change policy, surgical engine updates, folder UX decision (Option A: app-managed folder tree). Production OAuth consent setup and live client-secret-free verification remain external console checks tracked in Phase 3.
 - [ ] **Phase 3:** production verification, sandbox smoke test, logging/observability, README fixes, CI enforcement.
 
 ## Explicit non-goals

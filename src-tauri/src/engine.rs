@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -103,12 +103,6 @@ impl Shared {
         }
     }
 
-    fn clear_cooldowns(&self) {
-        if let Ok(mut cooldowns) = self.cooldowns.lock() {
-            cooldowns.clear();
-        }
-    }
-
     fn claimable_config_ids(&self) -> Vec<String> {
         let Ok(info) = self.info.lock() else {
             return Vec::new();
@@ -153,7 +147,22 @@ impl Shared {
     }
 }
 
-struct Runtime {
+struct DynamicState {
+    providers: HashMap<String, Arc<DriveClient>>,
+    configs: HashMap<String, Config>,
+}
+
+struct WatcherHandle {
+    config: Config,
+    #[allow(dead_code)]
+    generation: u64,
+    cancel: CancellationToken,
+    handles: Vec<JoinHandle<()>>,
+}
+
+struct WorkerHandle {
+    #[allow(dead_code)]
+    generation: u64,
     cancel: CancellationToken,
     handles: Vec<JoinHandle<()>>,
 }
@@ -164,7 +173,10 @@ pub struct Engine {
     http: Client,
     steam_games: Arc<GameNameResolver>,
     shared: Arc<Shared>,
-    runtime: AsyncMutex<Option<Runtime>>,
+    state: Arc<RwLock<DynamicState>>,
+    watchers: AsyncMutex<HashMap<String, WatcherHandle>>,
+    workers: AsyncMutex<Option<WorkerHandle>>,
+    generation: AtomicU64,
 }
 
 impl Engine {
@@ -181,7 +193,13 @@ impl Engine {
             http,
             steam_games,
             shared: Arc::new(Shared::new()),
-            runtime: AsyncMutex::new(None),
+            state: Arc::new(RwLock::new(DynamicState {
+                providers: HashMap::new(),
+                configs: HashMap::new(),
+            })),
+            watchers: AsyncMutex::new(HashMap::new()),
+            workers: AsyncMutex::new(None),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -197,105 +215,228 @@ impl Engine {
         self.shared.upload_progress_snapshot()
     }
 
-    /// Stops the current generation of watchers and workers and starts tasks for
-    /// the supplied configurations. Queued work persists across reloads.
+    /// Updates providers and watchers surgically: unchanged configurations keep
+    /// their watcher tasks and in-flight worker uploads are never aborted by a
+    /// configuration edit.
     pub async fn reload(&self, configs: &[Config], legacy_oauth: &GoogleOAuth) -> Result<()> {
-        let mut runtime_guard = self.runtime.lock().await;
-        if let Some(old) = runtime_guard.take() {
-            old.cancel.cancel();
-            for handle in &old.handles {
-                handle.abort();
-            }
-            for handle in old.handles {
-                let _ = handle.await;
-            }
-        }
         self.store.recover_interrupted()?;
-        self.shared.clear_cooldowns();
-        {
-            let mut info = self.shared.info.lock().unwrap_or_else(|e| e.into_inner());
-            *info = RuntimeSnapshot {
-                running: true,
-                ..Default::default()
-            };
-        }
-
-        let cancel = CancellationToken::new();
-        let mut handles: Vec<JoinHandle<()>> = Vec::new();
         let resolved = oauth_config::resolve(&legacy_oauth.client_id, &legacy_oauth.client_secret);
         if let Err(err) = &resolved {
             tracing::warn!(error = %err, "Google OAuth client is not configured");
-            for cfg in configs.iter().filter(|cfg| cfg.enabled) {
-                self.shared.set_error(&cfg.id, err.to_string());
-            }
         } else if let Ok(client) = &resolved {
             tracing::info!(source = client.source, "Google OAuth client configured");
         }
+        let previous_configs = self
+            .state
+            .read()
+            .map(|state| state.configs.clone())
+            .unwrap_or_default();
+        let previous_auth_ready = self
+            .shared
+            .info
+            .lock()
+            .map(|info| info.auth_ready.clone())
+            .unwrap_or_default();
 
         let mut providers: HashMap<String, Arc<DriveClient>> = HashMap::new();
-        for cfg in configs.iter().filter(|cfg| cfg.enabled) {
-            if let Ok(client) = &resolved {
-                match self.credentials.load(&cfg.id) {
-                    Ok(Some(token)) => {
-                        providers.insert(
-                            cfg.id.clone(),
-                            Arc::new(
-                                DriveClient::new(
-                                    self.http.clone(),
-                                    client.clone(),
-                                    token,
+        let mut auth_ready: HashSet<String> = HashSet::new();
+        let mut config_errors: Vec<(String, Option<String>)> = Vec::new();
+        let mut changed_ids: Vec<String> = Vec::new();
+        for cfg in configs {
+            let unchanged = previous_configs.get(&cfg.id) == Some(cfg);
+            if !unchanged {
+                changed_ids.push(cfg.id.clone());
+            }
+            let mut loaded = false;
+            if cfg.enabled {
+                match &resolved {
+                    Ok(client) => {
+                        let credential_key = crate::credentials::credential_key_for_config(cfg);
+                        match self.credentials.load_async(&credential_key).await {
+                            Ok(Some(token)) => {
+                                providers.insert(
                                     cfg.id.clone(),
-                                    self.credentials.clone(),
-                                )
-                                .with_store(self.store.clone()),
-                            ),
-                        );
+                                    Arc::new(
+                                        DriveClient::new(
+                                            self.http.clone(),
+                                            client.clone(),
+                                            token,
+                                            credential_key,
+                                            self.credentials.clone(),
+                                        )
+                                        .with_store(self.store.clone()),
+                                    ),
+                                );
+                                loaded = true;
+                            }
+                            Ok(None) => config_errors.push((
+                                cfg.id.clone(),
+                                Some("Google Drive is not connected".into()),
+                            )),
+                            Err(err) => config_errors.push((
+                                cfg.id.clone(),
+                                Some(format!("load Google Drive credentials: {err}")),
+                            )),
+                        }
                     }
-                    Ok(None) => self
-                        .shared
-                        .set_error(&cfg.id, "Google Drive is not connected"),
-                    Err(err) => self
-                        .shared
-                        .set_error(&cfg.id, format!("load Google Drive credentials: {err}")),
+                    Err(err) => config_errors.push((cfg.id.clone(), Some(err.to_string()))),
                 }
             }
-            handles.push(spawn_scanner(
-                cfg.clone(),
-                self.store.clone(),
-                self.shared.clone(),
-                cancel.clone(),
-            ));
-            handles.push(spawn_watcher_supervisor(
-                cfg.clone(),
-                self.store.clone(),
-                self.shared.clone(),
-                cancel.clone(),
-            ));
+            if loaded {
+                let ready = if unchanged {
+                    previous_auth_ready.contains(&cfg.id)
+                } else {
+                    true
+                };
+                if ready {
+                    auth_ready.insert(cfg.id.clone());
+                }
+                if !unchanged {
+                    config_errors.push((cfg.id.clone(), None));
+                }
+            }
         }
-
+        {
+            let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
+            *state = DynamicState {
+                providers,
+                configs: configs
+                    .iter()
+                    .map(|config| (config.id.clone(), config.clone()))
+                    .collect(),
+            };
+        }
+        let active_ids: HashSet<String> = configs.iter().map(|cfg| cfg.id.clone()).collect();
         {
             let mut info = self.shared.info.lock().unwrap_or_else(|e| e.into_inner());
-            info.auth_ready = providers.keys().cloned().collect();
+            info.running = true;
+            info.auth_ready = auth_ready;
+            for id in previous_configs.keys() {
+                if !active_ids.contains(id) {
+                    info.watchers.remove(id);
+                    info.errors.remove(id);
+                }
+            }
+            for (id, error) in config_errors {
+                if let Some(error) = error {
+                    info.errors.insert(id, error);
+                } else {
+                    info.errors.remove(&id);
+                }
+            }
         }
-        let config_map: HashMap<String, Config> = configs
-            .iter()
-            .map(|cfg| (cfg.id.clone(), cfg.clone()))
-            .collect();
-        let providers = Arc::new(providers);
-        for _ in 0..WORKER_COUNT {
-            let store = self.store.clone();
-            let providers = providers.clone();
-            let config_map = config_map.clone();
-            let shared = self.shared.clone();
-            let cancel = cancel.clone();
-            let steam_games = self.steam_games.clone();
-            handles.push(tokio::spawn(async move {
-                worker_loop(store, providers, config_map, shared, cancel, steam_games).await;
-            }));
+        for id in &changed_ids {
+            self.shared.clear_cooldown(id);
         }
 
-        *runtime_guard = Some(Runtime { cancel, handles });
+        self.reload_watchers(configs).await;
+        self.ensure_workers().await;
         Ok(())
+    }
+
+    async fn reload_watchers(&self, configs: &[Config]) {
+        let mut watchers = self.watchers.lock().await;
+        let new_configs: HashMap<&str, &Config> = configs
+            .iter()
+            .map(|config| (config.id.as_str(), config))
+            .collect();
+        let stale_ids: Vec<String> = watchers
+            .iter()
+            .filter(|(id, handle)| {
+                new_configs
+                    .get(id.as_str())
+                    .is_none_or(|config| **config != handle.config)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_ids {
+            if let Some(handle) = watchers.remove(&id) {
+                handle.cancel.cancel();
+                for handle in handle.handles {
+                    handle.abort();
+                }
+            }
+        }
+        for cfg in configs {
+            if watchers.contains_key(&cfg.id) {
+                continue;
+            }
+            let cancel = CancellationToken::new();
+            let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::debug!(config = %cfg.id, generation, "starting watcher runtime");
+            let handles = vec![
+                spawn_scanner(
+                    cfg.clone(),
+                    self.store.clone(),
+                    self.shared.clone(),
+                    cancel.clone(),
+                ),
+                spawn_watcher_supervisor(
+                    cfg.clone(),
+                    self.store.clone(),
+                    self.shared.clone(),
+                    cancel.clone(),
+                ),
+            ];
+            watchers.insert(
+                cfg.id.clone(),
+                WatcherHandle {
+                    config: cfg.clone(),
+                    generation,
+                    cancel,
+                    handles,
+                },
+            );
+        }
+    }
+
+    async fn ensure_workers(&self) {
+        let mut workers = self.workers.lock().await;
+        if workers.is_some() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut handles = Vec::with_capacity(WORKER_COUNT);
+        for _ in 0..WORKER_COUNT {
+            handles.push(tokio::spawn(worker_loop(
+                self.store.clone(),
+                Arc::clone(&self.state),
+                self.shared.clone(),
+                cancel.clone(),
+                self.steam_games.clone(),
+            )));
+        }
+        *workers = Some(WorkerHandle {
+            generation,
+            cancel,
+            handles,
+        });
+    }
+
+    #[cfg(test)]
+    fn watcher_generation(&self, config_id: &str) -> Option<u64> {
+        self.watchers
+            .try_lock()
+            .ok()
+            .and_then(|watchers| watchers.get(config_id).map(|handle| handle.generation))
+    }
+
+    #[cfg(test)]
+    async fn worker_generation(&self) -> Option<u64> {
+        self.workers
+            .lock()
+            .await
+            .as_ref()
+            .map(|workers| workers.generation)
+    }
+
+    pub fn mark_connected(&self, config_id: &str) {
+        if let Ok(mut info) = self.shared.info.lock() {
+            info.auth_ready.insert(config_id.to_owned());
+            info.errors.remove(config_id);
+        }
+        self.shared.wake.notify_waiters();
     }
 
     pub fn clear_cooldown(&self, config_id: &str) {
@@ -304,8 +445,16 @@ impl Engine {
     }
 
     pub async fn shutdown(&self) {
-        let mut runtime_guard = self.runtime.lock().await;
-        if let Some(old) = runtime_guard.take() {
+        let mut watchers = self.watchers.lock().await;
+        for (_, handle) in watchers.drain() {
+            handle.cancel.cancel();
+            for handle in handle.handles {
+                handle.abort();
+            }
+        }
+        drop(watchers);
+        let mut workers = self.workers.lock().await;
+        if let Some(old) = workers.take() {
             old.cancel.cancel();
             for handle in &old.handles {
                 handle.abort();
@@ -382,6 +531,8 @@ fn scan_once(
                         &rel,
                         &hashes.sha256,
                         &hashes.md5,
+                        config.account_id.as_deref().unwrap_or(""),
+                        &config.remote_root,
                     ) {
                         tracing::warn!(path = %path.display(), error = %err, "queue discovered file");
                         shared.set_error(
@@ -593,6 +744,8 @@ async fn verify_and_enqueue(
         &relative,
         &hashes.sha256,
         &hashes.md5,
+        config.account_id.as_deref().unwrap_or(""),
+        &config.remote_root,
     ) {
         tracing::warn!(path = %path.display(), error = %err, "queue changed file");
         shared.set_error(
@@ -607,8 +760,7 @@ async fn verify_and_enqueue(
 
 async fn worker_loop(
     store: Arc<UploadStore>,
-    providers: Arc<HashMap<String, Arc<DriveClient>>>,
-    configs: HashMap<String, Config>,
+    state: Arc<RwLock<DynamicState>>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
     steam_games: Arc<GameNameResolver>,
@@ -620,10 +772,28 @@ async fn worker_loop(
         let active_ids = shared.claimable_config_ids();
         match store.claim_next(&active_ids, Utc::now()) {
             Ok(Some(job)) => {
+                let looked_up = {
+                    let state = state.read().unwrap_or_else(|err| err.into_inner());
+                    match (
+                        state.providers.get(&job.config_id).cloned(),
+                        state.configs.get(&job.config_id).cloned(),
+                    ) {
+                        (Some(provider), Some(config)) => Some((provider, config)),
+                        _ => None,
+                    }
+                };
+                let Some((provider, config)) = looked_up else {
+                    let _ = store.mark_retry(
+                        &job,
+                        "cloud provider is not available",
+                        Utc::now() + ChronoDuration::minutes(1),
+                    );
+                    continue;
+                };
                 if process_job(
                     &store,
-                    &providers,
-                    &configs,
+                    provider.as_ref(),
+                    &config,
                     &shared,
                     &cancel,
                     &steam_games,
@@ -655,8 +825,8 @@ async fn worker_loop(
 /// Returns true when shutdown was requested during an upload.
 async fn process_job(
     store: &UploadStore,
-    providers: &HashMap<String, Arc<DriveClient>>,
-    configs: &HashMap<String, Config>,
+    provider: &DriveClient,
+    config: &Config,
     shared: &Arc<Shared>,
     cancel: &CancellationToken,
     steam_games: &GameNameResolver,
@@ -682,22 +852,10 @@ async fn process_job(
             return false;
         }
     };
-    let Some(config) = configs.get(&job.config_id) else {
-        let _ = store.mark_canceled(job, "configuration was removed");
-        return false;
-    };
     if !config.enabled {
         let _ = store.mark_canceled(job, "configuration was disabled");
         return false;
     }
-    let Some(provider) = providers.get(&job.config_id) else {
-        let _ = store.mark_retry(
-            job,
-            "cloud provider is not available",
-            Utc::now() + ChronoDuration::minutes(1),
-        );
-        return false;
-    };
 
     let remote_relative_path = match config.integration {
         Some(IntegrationKind::Steam) => {
@@ -796,6 +954,9 @@ async fn process_job(
         Err(DriveError::AuthRequired(message)) => {
             let next = Utc::now() + ChronoDuration::hours(1);
             let _ = store.mark_retry(job, &message, next);
+            if let Some(account_id) = &config.account_id {
+                let _ = store.set_account_auth_status(account_id, "auth_required");
+            }
             shared.set_auth_required(
                 &job.config_id,
                 format!("Google Drive needs to be reconnected: {message}"),
@@ -963,6 +1124,63 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_of_one_config_preserves_other_watchers_and_workers() {
+        let root_a = tempdir().unwrap();
+        let root_b = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let engine = Engine::new(
+            store,
+            credentials,
+            Client::new(),
+            state.path().join("steam_games.json"),
+        );
+        let now = Utc::now();
+        let make_config = |id: &str, root: &Path, remote_root: &str| Config {
+            id: id.into(),
+            name: id.into(),
+            local_root: root.to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: remote_root.into(),
+            enabled: false,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: None,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        };
+        let config_a = make_config("a", root_a.path(), "A");
+        let config_b = make_config("b", root_b.path(), "B");
+        engine
+            .reload(
+                &[config_a.clone(), config_b.clone()],
+                &GoogleOAuth::default(),
+            )
+            .await
+            .unwrap();
+        let a_generation = engine.watcher_generation("a").unwrap();
+        let b_generation = engine.watcher_generation("b").unwrap();
+        let workers_generation = engine.worker_generation().await.unwrap();
+
+        let mut changed_a = config_a;
+        changed_a.remote_root = "A-Changed".into();
+        changed_a.updated_at = Utc::now();
+        engine
+            .reload(&[changed_a, config_b], &GoogleOAuth::default())
+            .await
+            .unwrap();
+        assert_ne!(engine.watcher_generation("a").unwrap(), a_generation);
+        assert_eq!(engine.watcher_generation("b").unwrap(), b_generation);
+        assert_eq!(
+            engine.worker_generation().await.unwrap(),
+            workers_generation
+        );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watcher_queues_a_new_nested_image() {
         let root = tempdir().unwrap();
         let state = tempdir().unwrap();
@@ -984,6 +1202,7 @@ mod tests {
             enabled: true,
             include_extensions: vec![".png".into()],
             exclude_patterns: vec![],
+            account_id: None,
             created_at: now,
             updated_at: now,
             integration: None,
@@ -1065,6 +1284,7 @@ mod tests {
             enabled: true,
             include_extensions: vec![".png".into(), ".jpg".into(), ".jpeg".into()],
             exclude_patterns: vec![],
+            account_id: None,
             created_at: now,
             updated_at: now,
             integration: Some(crate::config::IntegrationKind::Nvidia),

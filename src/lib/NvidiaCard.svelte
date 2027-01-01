@@ -1,9 +1,11 @@
 <script lang="ts">
-  import type { NvidiaView } from "./types";
+  import type { AccountView, NvidiaView } from "./types";
+  import { accountName, accountStorage } from "./account";
   import Icon from "./Icon.svelte";
 
   let {
     nvidia,
+    accounts,
     oauthConfigured,
     pending,
     openingDrive,
@@ -11,12 +13,14 @@
     onToggle,
     onChooseFolder,
     onRedetect,
+    onSelectGoogleAccount,
     onConnect,
     onOpenDrive,
     onDisconnect,
     onRetry,
   }: {
     nvidia: NvidiaView;
+    accounts: AccountView[];
     oauthConfigured: boolean;
     pending: boolean;
     openingDrive: boolean;
@@ -24,6 +28,7 @@
     onToggle: (enabled: boolean) => void;
     onChooseFolder: () => void;
     onRedetect: () => void;
+    onSelectGoogleAccount: (accountId: string | null) => void;
     onConnect: () => void;
     onOpenDrive: () => void;
     onDisconnect: () => void;
@@ -169,6 +174,30 @@
         {nvidia.remoteRoot}/<span class="muted">&lt;Game or Profile Name&gt;</span>/…
       </span>
     </div>
+    <div class="path-row">
+      <span class="path-label"><Icon name="drive" size={14} /> Account</span>
+      <span class="path-value">
+        {#if accounts.length > 0}
+          <select
+            class="account-select"
+            aria-label="Google account for NVIDIA screenshots"
+            value={nvidia.account?.permissionId ?? ""}
+            disabled={blocked}
+            onchange={(event) => onSelectGoogleAccount((event.currentTarget as HTMLSelectElement).value || null)}
+          >
+            <option value="">Not selected</option>
+            {#each accounts as account (account.permissionId)}
+              <option value={account.permissionId}>{accountName(account)}</option>
+            {/each}
+          </select>
+          {#if nvidia.account?.storageUsage != null}
+            <span class="muted"> · {accountStorage(nvidia.account)}</span>
+          {/if}
+        {:else}
+          <span class="muted">Not connected</span>
+        {/if}
+      </span>
+    </div>
   </div>
 
   {#if nvidia.enabled && active}
@@ -219,7 +248,7 @@
             {#if openingDrive}<span class="spinner small dark"></span>{:else}<Icon name="external" size={15} />{/if}
             Open in Google Drive
           </button>
-          <button class="button ghost" type="button" onclick={onDisconnect} disabled={blocked}>Disconnect</button>
+          <button class="button ghost" type="button" onclick={onDisconnect} disabled={blocked}>Unbind</button>
         {/if}
         {#if nvidia.queue.failed > 0 || nvidia.queue.retryWait > 0 || nvidia.queue.canceled > 0}
           <button class="button ghost" type="button" onclick={onRetry} disabled={blocked}>

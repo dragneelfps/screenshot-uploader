@@ -81,6 +81,39 @@ pub async fn disconnect_config(service: State<'_, Arc<Service>>, id: String) -> 
 }
 
 #[tauri::command]
+pub async fn revoke_account(
+    service: State<'_, Arc<Service>>,
+    account_id: String,
+) -> Result<(), String> {
+    service
+        .revoke_account(&account_id)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn set_steam_account(
+    service: State<'_, Arc<Service>>,
+    account_id: Option<String>,
+) -> Result<(), String> {
+    service
+        .set_steam_account(account_id)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn set_nvidia_account(
+    service: State<'_, Arc<Service>>,
+    account_id: Option<String>,
+) -> Result<(), String> {
+    service
+        .set_nvidia_account(account_id)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
 pub async fn set_steam_enabled(
     service: State<'_, Arc<Service>>,
     enabled: bool,

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ConfigView } from "./types";
+  import { accountName, accountSummary, accountStorage } from "./account";
   import Icon from "./Icon.svelte";
 
   let {
@@ -36,6 +37,13 @@
   let notice = $derived(noticeFor(view));
   let badges = $derived(queueBadges(view));
   let isConnected = $derived(view.connected || view.authReady);
+  let accountText = $derived(
+    view.account
+      ? accountSummary(view.account)
+      : isConnected
+        ? "Reconnect to identify account"
+        : "Not connected",
+  );
 
   function stateFor(configView: ConfigView): { label: string; tone: string } {
     if (!configView.config.enabled) return { label: "Paused", tone: "paused" };
@@ -129,6 +137,10 @@
       <span class="path-label"><Icon name="drive" size={14} /> Drive</span>
       <span class="path-value" title={view.config.remoteRoot}>{view.config.remoteRoot}</span>
     </div>
+    <div class="path-row">
+      <span class="path-label"><Icon name="drive" size={14} /> Account</span>
+      <span class="path-value" title={accountText}>{accountText}</span>
+    </div>
   </div>
 
   <div class="card-status">
@@ -172,7 +184,7 @@
           {#if openingDrive}<span class="spinner small dark"></span>{:else}<Icon name="external" size={15} />{/if}
           Open in Google Drive
         </button>
-        <button class="button ghost" type="button" onclick={onDisconnect} disabled={disabled}>Disconnect</button>
+        <button class="button ghost" type="button" onclick={onDisconnect} disabled={disabled}>Unbind</button>
       {/if}
       {#if view.queue.failed > 0 || view.queue.retryWait > 0 || view.queue.canceled > 0}
         <button class="button ghost" type="button" onclick={onRetry} disabled={disabled}>

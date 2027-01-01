@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const PROVIDER_GOOGLE_DRIVE: &str = "google-drive";
 pub const DEFAULT_STEAM_REMOTE_ROOT: &str = "Steam Screenshots";
 pub const DEFAULT_NVIDIA_REMOTE_ROOT: &str = "NVIDIA Screenshots";
@@ -39,6 +39,8 @@ pub struct SteamSettings {
     pub enabled: bool,
     #[serde(default)]
     pub user_id: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
     #[serde(default = "default_steam_remote_root")]
     pub remote_root: String,
 }
@@ -48,6 +50,7 @@ impl Default for SteamSettings {
         Self {
             enabled: false,
             user_id: None,
+            account_id: None,
             remote_root: default_steam_remote_root(),
         }
     }
@@ -65,6 +68,8 @@ pub struct NvidiaSettings {
     /// Optional manual override for the NVIDIA gallery root. Null means auto-detect.
     #[serde(default)]
     pub gallery_root: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
     #[serde(default = "default_nvidia_remote_root")]
     pub remote_root: String,
 }
@@ -74,6 +79,7 @@ impl Default for NvidiaSettings {
         Self {
             enabled: false,
             gallery_root: None,
+            account_id: None,
             remote_root: default_nvidia_remote_root(),
         }
     }
@@ -109,6 +115,9 @@ pub struct Config {
     pub include_extensions: Vec<String>,
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
+    /// Google account (permission ID) this folder uploads with.
+    #[serde(default)]
+    pub account_id: Option<String>,
     #[serde(default = "now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "now")]
@@ -134,6 +143,8 @@ pub struct ConfigInput {
     pub include_extensions: Option<Vec<String>>,
     #[serde(default)]
     pub exclude_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +308,7 @@ impl ConfigStore {
             enabled: input.enabled.unwrap_or(true),
             include_extensions: input.include_extensions.unwrap_or_default(),
             exclude_patterns: input.exclude_patterns.unwrap_or_default(),
+            account_id: normalize_account_id(input.account_id),
             created_at: created,
             updated_at: created,
             integration: None,
@@ -332,6 +344,7 @@ impl ConfigStore {
             exclude_patterns: input
                 .exclude_patterns
                 .unwrap_or_else(|| existing.exclude_patterns.clone()),
+            account_id: normalize_account_id(input.account_id).or(existing.account_id.clone()),
             created_at: existing.created_at,
             updated_at: now(),
             integration: None,
@@ -344,6 +357,35 @@ impl ConfigStore {
             return Err(err);
         }
         Ok(cfg)
+    }
+
+    pub fn set_account(&mut self, id: &str, account_id: Option<String>) -> Result<()> {
+        let index = self
+            .settings
+            .configurations
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| anyhow!("configuration not found"))?;
+        let old = self.settings.configurations[index].clone();
+        self.settings.configurations[index].account_id = normalize_account_id(account_id);
+        self.settings.configurations[index].updated_at = now();
+        if let Err(err) = self.persist() {
+            self.settings.configurations[index] = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn set_steam_account(&mut self, account_id: Option<String>) -> Result<()> {
+        let mut settings = self.settings.steam.clone();
+        settings.account_id = normalize_account_id(account_id);
+        self.set_steam(settings)
+    }
+
+    pub fn set_nvidia_account(&mut self, account_id: Option<String>) -> Result<()> {
+        let mut settings = self.settings.nvidia.clone();
+        settings.account_id = normalize_account_id(account_id);
+        self.set_nvidia(settings)
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
@@ -401,6 +443,12 @@ impl ConfigStore {
         fs::rename(&tmp, &self.path).with_context(|| format!("replace {}", self.path.display()))?;
         Ok(())
     }
+}
+
+fn normalize_account_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 pub fn normalize_remote_root(input: &str) -> Result<String> {
@@ -516,6 +564,7 @@ mod tests {
             enabled: Some(true),
             include_extensions: Some(vec!["PNG".into(), ".jpg".into(), "png".into()]),
             exclude_patterns: Some(vec![" temp/* ".into(), "temp/*".into()]),
+            account_id: None,
         }
     }
 
@@ -593,6 +642,7 @@ mod tests {
             .set_steam(SteamSettings {
                 enabled: true,
                 user_id: Some("181608701".into()),
+                account_id: None,
                 remote_root: "Steam Screenshots".into(),
             })
             .unwrap();
@@ -601,12 +651,13 @@ mod tests {
             .set_nvidia(NvidiaSettings {
                 enabled: true,
                 gallery_root: Some(gallery.to_string_lossy().into_owned()),
+                account_id: None,
                 remote_root: "NVIDIA Screenshots".into(),
             })
             .unwrap();
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(persisted["version"], 3);
+        assert_eq!(persisted["version"], 4);
         assert_eq!(persisted["steam"]["enabled"], true);
         assert_eq!(persisted["steam"]["userId"], "181608701");
         assert_eq!(persisted["nvidia"]["enabled"], true);
@@ -651,7 +702,7 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
         let store = ConfigStore::open(&path).unwrap();
-        assert_eq!(store.settings.version, 3);
+        assert_eq!(store.settings.version, 4);
         assert_eq!(store.configs().len(), 1);
         assert_eq!(store.configs()[0].id, "folder-1");
         assert!(store.steam_settings().enabled);

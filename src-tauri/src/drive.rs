@@ -422,7 +422,8 @@ impl DriveClient {
             *token = updated.clone();
         }
         self.credentials
-            .save(&self.credential_key, &updated)
+            .save_async(&self.credential_key, &updated)
+            .await
             .map_err(|err| {
                 DriveError::Transient(format!("save refreshed Google credentials: {err}"))
             })?;
@@ -2269,6 +2270,8 @@ mod tests {
                 "large.png",
                 &hashes.sha256,
                 &hashes.md5,
+                "account",
+                "Screenshots",
             )
             .unwrap();
         let job = store

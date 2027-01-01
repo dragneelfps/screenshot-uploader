@@ -251,6 +251,7 @@ mod tests {
             enabled: true,
             include_extensions: vec![".png".into(), ".jpg".into()],
             exclude_patterns: vec!["private/*".into(), "*.draft.png".into()],
+            account_id: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             integration: None,

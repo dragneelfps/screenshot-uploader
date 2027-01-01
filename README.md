@@ -9,9 +9,9 @@ A cross-platform desktop app that watches folders for new images and uploads the
 - Per-file upload activity with progress bars, queue states, and errors.
 - Creates nested Drive folders, uploads with resumable sessions, and opens destinations in the browser.
 - One-click **Steam Screenshots** and **NVIDIA Screenshots** integrations with per-game Drive folders.
-- Multiple folder configurations, bundled OAuth client, per-user tokens in the OS keychain, tray operation, launch at login, and single-instance handling.
+- Multiple folder configurations, shared Google accounts with one credential per account, bundled OAuth client, per-user tokens in the OS keychain, tray operation, launch at login, and single-instance handling.
 - Automatic GitHub release checks notify when a newer version is available and open its release page for manual download and installation.
-- Uses Google's restricted `drive.file` scope.
+- Uses Google's non-sensitive `drive.file` scope. Folders are created inside an app-managed area of your Google Drive.
 
 ## Requirements
 
@@ -54,7 +54,7 @@ bash scripts/build.sh
 
 The default Windows build produces `build/Screenshot-Uploader-Setup.exe` (per-user NSIS installer) and `build/screenshot-uploader.exe` (portable). For portable only, add `-PortableOnly` to `build.ps1`. Installers are unsigned, so SmartScreen may warn. Silent install: `Screenshot-Uploader-Setup.exe /S`.
 
-Embedded desktop OAuth credentials are extractable and must not be treated as server secrets. Publish and verify the OAuth app for long-term use; testing-mode refresh tokens may be short-lived.
+Embedded desktop OAuth credentials are extractable and must not be treated as server secrets. Before publishing a release, publish the OAuth consent screen to **Production** (basic verification is sufficient for the non-sensitive `drive.file` scope); testing-mode refresh tokens expire after 7 days and are capped at 100 test users.
 
 ## Usage
 

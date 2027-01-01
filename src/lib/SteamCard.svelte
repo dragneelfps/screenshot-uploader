@@ -1,27 +1,32 @@
 <script lang="ts">
-  import type { SteamView } from "./types";
+  import type { AccountView, SteamView } from "./types";
+  import { accountName, accountStorage } from "./account";
   import Icon from "./Icon.svelte";
 
   let {
     steam,
+    accounts,
     oauthConfigured,
     pending,
     openingDrive,
     disabled,
     onToggle,
     onSelectAccount,
+    onSelectGoogleAccount,
     onConnect,
     onOpenDrive,
     onDisconnect,
     onRetry,
   }: {
     steam: SteamView;
+    accounts: AccountView[];
     oauthConfigured: boolean;
     pending: boolean;
     openingDrive: boolean;
     disabled: boolean;
     onToggle: (enabled: boolean) => void;
     onSelectAccount: (userId: string) => void;
+    onSelectGoogleAccount: (accountId: string | null) => void;
     onConnect: () => void;
     onOpenDrive: () => void;
     onDisconnect: () => void;
@@ -177,6 +182,30 @@
         {steam.remoteRoot}/<span class="muted">&lt;Game Name&gt; [AppID]</span>/…
       </span>
     </div>
+    <div class="path-row">
+      <span class="path-label"><Icon name="drive" size={14} /> Account</span>
+      <span class="path-value">
+        {#if accounts.length > 0}
+          <select
+            class="account-select"
+            aria-label="Google account for Steam screenshots"
+            value={steam.account?.permissionId ?? ""}
+            disabled={blocked}
+            onchange={(event) => onSelectGoogleAccount((event.currentTarget as HTMLSelectElement).value || null)}
+          >
+            <option value="">Not selected</option>
+            {#each accounts as account (account.permissionId)}
+              <option value={account.permissionId}>{accountName(account)}</option>
+            {/each}
+          </select>
+          {#if steam.account?.storageUsage != null}
+            <span class="muted"> · {accountStorage(steam.account)}</span>
+          {/if}
+        {:else}
+          <span class="muted">Not connected</span>
+        {/if}
+      </span>
+    </div>
   </div>
 
   {#if steam.enabled && steam.needsAccount}
@@ -250,7 +279,7 @@
             {#if openingDrive}<span class="spinner small dark"></span>{:else}<Icon name="external" size={15} />{/if}
             Open in Google Drive
           </button>
-          <button class="button ghost" type="button" onclick={onDisconnect} disabled={blocked}>Disconnect</button>
+          <button class="button ghost" type="button" onclick={onDisconnect} disabled={blocked}>Unbind</button>
         {/if}
         {#if steam.queue.failed > 0 || steam.queue.retryWait > 0 || steam.queue.canceled > 0}
           <button class="button ghost" type="button" onclick={onRetry} disabled={blocked}>

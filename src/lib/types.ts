@@ -7,6 +7,7 @@ export interface Config {
   enabled: boolean;
   includeExtensions: string[];
   excludePatterns: string[];
+  accountId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -18,6 +19,16 @@ export interface ConfigInput {
   enabled: boolean;
   includeExtensions: string[];
   excludePatterns: string[];
+  accountId: string | null;
+}
+
+export interface AccountView {
+  permissionId: string;
+  email: string;
+  displayName: string;
+  authStatus: string;
+  storageLimit: number | null;
+  storageUsage: number | null;
 }
 
 export interface QueueStats {
@@ -38,6 +49,7 @@ export interface ConfigView {
   watcherActive: boolean;
   runtimeError: string | null;
   queue: QueueStats;
+  account: AccountView | null;
 }
 
 export interface SteamAccount {
@@ -64,6 +76,7 @@ export interface SteamView {
   runtimeError: string | null;
   discoveryError: string | null;
   queue: QueueStats;
+  account: AccountView | null;
 }
 
 export interface NvidiaView {
@@ -80,6 +93,7 @@ export interface NvidiaView {
   runtimeError: string | null;
   discoveryError: string | null;
   queue: QueueStats;
+  account: AccountView | null;
 }
 
 export interface UploadActivity {
@@ -105,6 +119,7 @@ export interface AppStatus {
   steam: SteamView;
   nvidia: NvidiaView;
   activity: UploadActivity[];
+  accounts: AccountView[];
 }
 
 export interface ConnectOutcome {
