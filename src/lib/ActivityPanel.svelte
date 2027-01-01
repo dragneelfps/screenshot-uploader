@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { UploadActivity } from "./types";
   import Icon from "./Icon.svelte";
-  import { folderHint, formatBytes, isIndeterminate, progressPercent, progressText, relativeTime, stateInfo, thumbnailStyle } from "./ui";
+  import { activityImageUrl, folderHint, formatBytes, isIndeterminate, progressPercent, progressText, relativeTime, stateInfo, thumbnailStyle } from "./ui";
 
   let {
     items,
@@ -48,6 +48,12 @@
     return item.state === "failed" && item.bytesTotal > 0 && item.bytesUploaded > 0;
   }
 
+  let failedImages = $state<Record<number, boolean>>({});
+
+  function markImageFailed(jobId: number) {
+    failedImages = { ...failedImages, [jobId]: true };
+  }
+
   let viewItems = $derived(
     items.map((item) => ({
       ...item,
@@ -90,7 +96,20 @@
     <div class="activity-list">
       {#each viewItems as item (item.jobId)}
         <div class="activity-row">
-          <span class="thumb" style={thumbnailStyle(item)} aria-hidden="true"></span>
+          {#if failedImages[item.jobId]}
+            <span class="thumb" style={thumbnailStyle(item)} aria-hidden="true"></span>
+          {:else}
+            <span class="thumb actual" aria-hidden="true">
+              <img
+                src={activityImageUrl(item)}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                draggable="false"
+                onerror={() => markImageFailed(item.jobId)}
+              />
+            </span>
+          {/if}
           <div class="activity-main">
             <span class="file-name" title={item.relativePath}>{item.fileName}</span>
             <span class="file-meta" title={`${item.configName}${item.hint ? ` · ${item.hint}` : ""}`}>

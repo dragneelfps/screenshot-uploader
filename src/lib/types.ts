@@ -1,4 +1,4 @@
-export type AppView = "overview" | "activity" | "gallery" | "sources" | "settings";
+export type AppView = "gallery" | "activity" | "sources" | "settings";
 
 export interface Config {
   id: string;

@@ -1,9 +1,18 @@
 <script lang="ts">
-  import type { GalleryItem } from "./types";
+  import type { AppStatus, GalleryItem } from "./types";
   import Icon from "./Icon.svelte";
-  import { formatBytes, fullDateTime, galleryImageUrl } from "./ui";
+  import {
+    countConnectedTargets,
+    formatBytes,
+    fullDateTime,
+    galleryImageUrl,
+    relativeTime,
+    summarizeQueues,
+    summarizeSources,
+  } from "./ui";
 
   let {
+    status,
     items,
     loading,
     error,
@@ -12,7 +21,10 @@
     onOpenFile,
     onCopyLink,
     onAddSource,
+    onNavigateSources,
+    onNavigateActivity,
   }: {
+    status: AppStatus;
     items: GalleryItem[] | null;
     loading: boolean;
     error: string | null;
@@ -21,6 +33,8 @@
     onOpenFile: (item: GalleryItem) => void;
     onCopyLink: (item: GalleryItem) => void;
     onAddSource: () => void;
+    onNavigateSources: () => void;
+    onNavigateActivity: () => void;
   } = $props();
 
   type GalleryMode = "timeline" | "grid";
@@ -65,6 +79,79 @@
   let failedImages = $state<Record<number, boolean>>({});
 
   let allItems = $derived(items ?? []);
+  let queue = $derived(summarizeQueues(status));
+  let sources = $derived(summarizeSources(status));
+  let connectedTargets = $derived(countConnectedTargets(status));
+
+  let latestUpload = $derived.by(() => {
+    const times = [
+      ...status.configs.map((view) => view.queue.lastSuccess),
+      status.steam.enabled ? status.steam.queue.lastSuccess : null,
+      status.nvidia.enabled ? status.nvidia.queue.lastSuccess : null,
+    ].filter((value): value is string => Boolean(value));
+    if (times.length === 0) return "";
+    return times.sort((left, right) => Date.parse(right) - Date.parse(left))[0];
+  });
+
+  let statusStrip = $derived.by((): {
+    tone: "green" | "amber" | "red" | "neutral";
+    icon: string;
+    title: string;
+    detail: string;
+    action: "sources" | "activity" | null;
+  } => {
+    if (!status.running) {
+      return {
+        tone: "red",
+        icon: "alert",
+        title: "Backup service stopped",
+        detail: "Restart the app to resume automatic uploads.",
+        action: null,
+      };
+    }
+    if (sources.issues > 0) {
+      return {
+        tone: "amber",
+        icon: "alert",
+        title: sources.issues === 1 ? "1 source needs attention" : `${sources.issues} sources need attention`,
+        detail: "Open Sources to reconnect a source or retry an upload.",
+        action: "sources",
+      };
+    }
+    if (queue.failed > 0) {
+      return {
+        tone: "amber",
+        icon: "alert",
+        title: queue.failed === 1 ? "1 upload failed" : `${queue.failed} uploads failed`,
+        detail: "Review failed uploads in Activity.",
+        action: "activity",
+      };
+    }
+    if (sources.enabled === 0) {
+      return {
+        tone: "neutral",
+        icon: "layers",
+        title: "Ready for a source",
+        detail: "Add a source to start backing up screenshots.",
+        action: null,
+      };
+    }
+    return {
+      tone: "green",
+      icon: "check-circle",
+      title: "Automatic backup is active",
+      detail: `${sources.enabled} active ${sources.enabled === 1 ? "source" : "sources"} · ${sources.connected} connected`,
+      action: null,
+    };
+  });
+
+  let accountStrip = $derived.by(() => {
+    const count = status.accounts.length;
+    if (count > 0) {
+      return count === 1 ? "1 Google account connected" : `${count} Google accounts connected`;
+    }
+    return connectedTargets > 0 ? "Google Drive connected" : "Google Drive not connected";
+  });
 
   function matchesFilter(item: GalleryItem, value: GalleryFilter): boolean {
     switch (value) {
@@ -390,6 +477,38 @@
       <button class="button ghost small" type="button" onclick={onRefresh} disabled={loading}>Retry</button>
     </div>
   {/if}
+
+  <section class="gallery-status-strip" aria-label="Backup status">
+    <div class="gallery-status-lead">
+      <span class="gallery-status-icon {statusStrip.tone}">
+        <Icon name={statusStrip.icon} size={17} />
+      </span>
+      <div>
+        <strong>{statusStrip.title}</strong>
+        <span>{statusStrip.detail}</span>
+      </div>
+    </div>
+    <div class="gallery-status-items">
+      <span class="gallery-status-item">
+        <Icon name="queue" size={14} /><b>{queue.uploading + queue.waiting}</b> in queue
+      </span>
+      <span class="gallery-status-item">
+        <Icon name="clock" size={14} />{latestUpload ? `Last upload ${relativeTime(latestUpload)}` : "No uploads yet"}
+      </span>
+      <span class="gallery-status-item">
+        <Icon name="drive" size={14} />{accountStrip}
+      </span>
+      {#if statusStrip.action === "sources"}
+        <button class="text-link" type="button" onclick={onNavigateSources}>
+          Review sources <Icon name="arrow" size={13} />
+        </button>
+      {:else if statusStrip.action === "activity"}
+        <button class="text-link" type="button" onclick={onNavigateActivity}>
+          Review activity <Icon name="arrow" size={13} />
+        </button>
+      {/if}
+    </div>
+  </section>
 
   <div class="gallery-toolbar final-toolbar">
     <div class="gallery-chips" role="group" aria-label="Filter screenshots">

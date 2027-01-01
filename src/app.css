@@ -4224,6 +4224,112 @@ textarea.text-input {
   padding-bottom: 22px;
 }
 
+.thumb.actual {
+  background: #0b111c;
+}
+
+.thumb.actual::before,
+.thumb.actual::after {
+  display: none;
+}
+
+.thumb.actual img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.gallery-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  min-height: 52px;
+  margin-bottom: 12px;
+  padding: 10px 16px;
+  border: 1px solid #253146;
+  border-radius: 12px;
+  background: linear-gradient(105deg, #131d2b, #111925);
+}
+
+.gallery-status-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 250px;
+  min-width: 0;
+}
+
+.gallery-status-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 9px;
+  color: var(--green);
+  background: var(--green-bg);
+}
+
+.gallery-status-icon.amber {
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+
+.gallery-status-icon.red {
+  color: var(--red);
+  background: var(--red-bg);
+}
+
+.gallery-status-icon.neutral {
+  color: #98a6ba;
+  background: #172231;
+}
+
+.gallery-status-lead > div > strong {
+  display: block;
+  color: #e0e6ef;
+  font-size: 11.5px;
+  font-weight: 590;
+}
+
+.gallery-status-lead > div > span {
+  display: block;
+  margin-top: 2px;
+  color: #7c8a9e;
+  font-size: 9.5px;
+  line-height: 1.4;
+}
+
+.gallery-status-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px 16px;
+}
+
+.gallery-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #8d9aad;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.gallery-status-item svg {
+  color: #8594f6;
+}
+
+.gallery-status-item b {
+  color: #cbd6e4;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
 .gallery-state {
   display: flex;
   flex-direction: column;

@@ -37,24 +37,26 @@
   };
 
   const APP_VERSION = __APP_VERSION__;
-  const VIEWS: AppView[] = ["overview", "activity", "gallery", "sources", "settings"];
+  const VIEWS: AppView[] = ["gallery", "activity", "sources", "settings"];
   const PAGE_META: Record<AppView, { title: string; subtitle: string }> = {
-    overview: { title: "Overview", subtitle: "A clear view of your automatic screenshot backup." },
-    activity: { title: "Activity", subtitle: "Live progress and recent uploads across every source." },
     gallery: { title: "Gallery", subtitle: "Browse your backed-up screenshots by day or in a clean grid." },
+    activity: { title: "Activity", subtitle: "Live progress and recent uploads across every source." },
     sources: { title: "Sources", subtitle: "Choose what gets backed up and where it goes." },
     settings: { title: "Settings", subtitle: "Manage accounts, startup, updates, and diagnostics." },
   };
+  const OVERVIEW_META = {
+    title: "Overview",
+    subtitle: "A clear view of your automatic screenshot backup.",
+  };
   const WORKSPACE_NAV = [
-    { id: "overview", label: "Overview", icon: "home" },
-    { id: "activity", label: "Activity", icon: "activity" },
     { id: "gallery", label: "Gallery", icon: "image" },
+    { id: "activity", label: "Activity", icon: "activity" },
     { id: "sources", label: "Sources", icon: "layers" },
   ] as const;
 
   function viewFromHash(): AppView {
     const value = window.location.hash.replace(/^#\/?/, "") as AppView;
-    return VIEWS.includes(value) ? value : "overview";
+    return VIEWS.includes(value) ? value : "gallery";
   }
 
   let view = $state<AppView>(viewFromHash());
@@ -99,7 +101,10 @@
   let navBadge = $derived(uploading + waiting);
   let primaryAccount = $derived(status?.accounts[0] ?? null);
   let connectedTargets = $derived(status ? countConnectedTargets(status) : 0);
-  let pageMeta = $derived(PAGE_META[view]);
+  let emptyGalleryOnboarding = $derived(
+    view === "gallery" && galleryItems !== null && galleryItems.length === 0 && !galleryError,
+  );
+  let pageMeta = $derived(emptyGalleryOnboarding ? OVERVIEW_META : PAGE_META[view]);
 
   let steamConfigId = $derived(status?.steam.configId ?? null);
   let nvidiaConfigId = $derived(status?.nvidia.configId ?? null);
@@ -782,7 +787,7 @@
         <p class="page-subtitle">{pageMeta.subtitle}</p>
       </div>
       <div class="head-actions">
-        {#if status}
+        {#if status && view !== "gallery"}
           <span class="service-pill {health.tone}" title={health.title}>
             <span class="dot"></span>
             <span class="service-label">{health.label}</span>
@@ -852,25 +857,30 @@
             </div>
           {/if}
 
-          {#if view === "overview"}
-            <OverviewView
-              {status}
-              onAddSource={() => openConfig(null)}
-              onNavigate={navigate}
-            />
+          {#if view === "gallery"}
+            {#if emptyGalleryOnboarding}
+              <OverviewView
+                {status}
+                onAddSource={() => openConfig(null)}
+                onNavigate={navigate}
+              />
+            {:else}
+              <GalleryView
+                {status}
+                items={galleryItems}
+                loading={galleryLoading}
+                error={galleryError}
+                onRefresh={() => void loadGallery(false)}
+                onOpenDrive={(item) => void openGalleryDrive(item)}
+                onOpenFile={(item) => void openGalleryFile(item)}
+                onCopyLink={(item) => void copyGalleryLink(item)}
+                onAddSource={() => openConfig(null)}
+                onNavigateSources={() => navigate("sources")}
+                onNavigateActivity={() => navigate("activity")}
+              />
+            {/if}
           {:else if view === "activity"}
             <ActivityView {status} />
-          {:else if view === "gallery"}
-            <GalleryView
-              items={galleryItems}
-              loading={galleryLoading}
-              error={galleryError}
-              onRefresh={() => void loadGallery(false)}
-              onOpenDrive={(item) => void openGalleryDrive(item)}
-              onOpenFile={(item) => void openGalleryFile(item)}
-              onCopyLink={(item) => void copyGalleryLink(item)}
-              onAddSource={() => openConfig(null)}
-            />
           {:else if view === "sources"}
             <SourcesView
               {status}

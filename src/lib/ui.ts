@@ -248,6 +248,12 @@ export function galleryImageUrl(item: GalleryItem): string {
   return `${base}?thumb=1&v=${version}`;
 }
 
+export function activityImageUrl(item: Pick<UploadActivity, "jobId" | "updatedAt">): string {
+  const base = convertFileSrc(String(item.jobId), "gallery");
+  const version = encodeURIComponent(item.updatedAt);
+  return `${base}?thumb=1&v=${version}`;
+}
+
 export function thumbnailStyle(item: UploadActivity): string {
   const theme = THUMBNAIL_THEMES[hashString(`${item.fileName}-${item.jobId}`) % THUMBNAIL_THEMES.length];
   const blend = item.isSteam
