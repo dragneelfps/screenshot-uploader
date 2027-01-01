@@ -31,7 +31,7 @@ foreach ($filePath in $Path) {
             $snippet = $text.Substring($start, $length)
             $snippet = [regex]::Replace($snippet, '(?i)([A-Za-z]:[\\/]Users[\\/])[^\\/\s]+', '$1<user>')
             $snippet = [regex]::Replace($snippet, '[^\x20-\x7E]', '?')
-            throw "Embedded build path detected in $(Split-Path -Leaf $filePath): $($pattern.Label) [$snippet]. Build with --remap-path-prefix."
+            throw "Embedded build path detected in $(Split-Path -Leaf $filePath): $($pattern.Label) [$snippet]. Check trim-paths and native compiler prefix maps."
         }
     }
     Write-Host "Path scan passed: $filePath"

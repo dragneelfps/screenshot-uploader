@@ -26,7 +26,6 @@ function Get-ShortPath([string]$value) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$previousRustFlags = $env:RUSTFLAGS
 $previousCFlags = $env:CFLAGS
 $previousCxxFlags = $env:CXXFLAGS
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
@@ -35,14 +34,6 @@ $cargoHomeShort = Get-ShortPath $cargoHome
 $rustupHomeShort = Get-ShortPath $rustupHome
 $rootShort = Get-ShortPath $root
 $profileShort = Get-ShortPath $env:USERPROFILE
-$remapFlags = @(
-    "--remap-path-prefix=$cargoHome=/cargo",
-    "--remap-path-prefix=$cargoHomeShort=/cargo",
-    "--remap-path-prefix=$rustupHome=/rustup",
-    "--remap-path-prefix=$rustupHomeShort=/rustup",
-    "--remap-path-prefix=$root=.",
-    "--remap-path-prefix=$rootShort=."
-) | Select-Object -Unique
 $trimPaths = @(
     $cargoHome, $cargoHomeShort,
     $rustupHome, $rustupHomeShort,
@@ -50,7 +41,6 @@ $trimPaths = @(
     $env:USERPROFILE, $profileShort
 ) | Select-Object -Unique
 $trimFlags = ($trimPaths | ForEach-Object { "/d1trimfile:$_" }) -join " "
-$env:RUSTFLAGS = (@($previousRustFlags) + $remapFlags | Where-Object { $_ }) -join " "
 $env:CFLAGS = (@($previousCFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
 $env:CXXFLAGS = (@($previousCxxFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
 
@@ -137,9 +127,8 @@ try {
         Write-Host "Windows installer complete: $installerPath"
     }
 } finally {
-    foreach ($name in @("RUSTFLAGS", "CFLAGS", "CXXFLAGS")) {
+    foreach ($name in @("CFLAGS", "CXXFLAGS")) {
         $previous = switch ($name) {
-            "RUSTFLAGS" { $previousRustFlags }
             "CFLAGS" { $previousCFlags }
             "CXXFLAGS" { $previousCxxFlags }
         }

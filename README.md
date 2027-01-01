@@ -17,7 +17,7 @@ A cross-platform desktop app that watches folders for new images and uploads the
 
 ## Requirements
 
-- Rust 1.92+ (MSVC toolchain on Windows), Node.js 22, npm.
+- Rust 1.101+ (MSVC toolchain on Windows), Node.js 22, npm. The repository pins Rust `1.101.0` in `rust-toolchain.toml`; release binaries use Cargo `trim-paths` plus native compiler prefix maps.
 - Windows: C++ Build Tools, WebView2, NSIS 3.13 (`winget install NSIS.NSIS`).
 - macOS: Xcode Command Line Tools.
 - Linux: WebKitGTK 4.1, GTK 3, appindicator, librsvg. On Debian/Ubuntu:

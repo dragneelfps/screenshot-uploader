@@ -161,14 +161,6 @@ jobs:
           $rustupHomeShort = Get-ShortPath $rustupHome
           $workspaceShort = Get-ShortPath $workspace
           $profileShort = Get-ShortPath $env:USERPROFILE
-          $env:RUSTFLAGS = (@($env:RUSTFLAGS) + @(
-            "--remap-path-prefix=$cargoHome=/cargo",
-            "--remap-path-prefix=$cargoHomeShort=/cargo",
-            "--remap-path-prefix=$rustupHome=/rustup",
-            "--remap-path-prefix=$rustupHomeShort=/rustup",
-            "--remap-path-prefix=$workspace=.",
-            "--remap-path-prefix=$workspaceShort=."
-          ) | Select-Object -Unique | Where-Object { $_ }) -join " "
           $trimPaths = @(
             $cargoHome, $cargoHomeShort,
             $rustupHome, $rustupHomeShort,
