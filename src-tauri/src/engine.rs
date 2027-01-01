@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, GoogleOAuth};
 use crate::credentials::CredentialStore;
-use crate::drive::{DriveClient, DriveError, UploadRequest};
+use crate::drive::{DriveClient, DriveError, UploadProgress as DriveUploadProgress, UploadRequest};
 use crate::files::{self, FileFilter};
 use crate::oauth_config;
 use crate::steam::{self, GameNameResolver};
@@ -35,9 +35,16 @@ pub struct RuntimeSnapshot {
     pub errors: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UploadProgressSnapshot {
+    pub bytes_uploaded: u64,
+    pub bytes_total: u64,
+}
+
 pub struct Shared {
     pub info: Mutex<RuntimeSnapshot>,
     pub wake: Notify,
+    progress: Mutex<HashMap<i64, UploadProgressSnapshot>>,
 }
 
 impl Shared {
@@ -45,7 +52,27 @@ impl Shared {
         Self {
             info: Mutex::new(RuntimeSnapshot::default()),
             wake: Notify::new(),
+            progress: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn set_upload_progress(&self, job_id: i64, bytes_uploaded: u64, bytes_total: u64) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.insert(
+                job_id,
+                UploadProgressSnapshot {
+                    bytes_uploaded,
+                    bytes_total,
+                },
+            );
+        }
+    }
+
+    fn upload_progress_snapshot(&self) -> HashMap<i64, UploadProgressSnapshot> {
+        self.progress
+            .lock()
+            .map(|progress| progress.clone())
+            .unwrap_or_default()
     }
 
     fn set_error(&self, config_id: &str, message: impl Into<String>) {
@@ -114,6 +141,10 @@ impl Engine {
             .lock()
             .map(|info| info.clone())
             .unwrap_or_default()
+    }
+
+    pub fn upload_progress(&self) -> HashMap<i64, UploadProgressSnapshot> {
+        self.shared.upload_progress_snapshot()
     }
 
     /// Stops the current generation of watchers and workers and starts tasks for
@@ -570,7 +601,7 @@ async fn process_job(
     store: &UploadStore,
     providers: &HashMap<String, Arc<DriveClient>>,
     configs: &HashMap<String, Config>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     cancel: &CancellationToken,
     steam_games: &GameNameResolver,
     job: &Job,
@@ -579,8 +610,8 @@ async fn process_job(
         return true;
     }
     let local_path = PathBuf::from(&job.local_path);
-    match tokio::fs::metadata(&local_path).await {
-        Ok(meta) if meta.is_file() => {}
+    let total_size = match tokio::fs::metadata(&local_path).await {
+        Ok(meta) if meta.is_file() => meta.len(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let _ = store.mark_canceled(job, "source file is no longer available");
             return false;
@@ -594,7 +625,7 @@ async fn process_job(
             let _ = store.mark_retry(job, &message, Utc::now() + retry_delay(job.attempts));
             return false;
         }
-    }
+    };
     let Some(config) = configs.get(&job.config_id) else {
         let _ = store.mark_canceled(job, "configuration was removed");
         return false;
@@ -647,16 +678,23 @@ async fn process_job(
         remote_root: config.remote_root.clone(),
         remote_file_id: job.remote_file_id.clone(),
     };
+    shared.set_upload_progress(job.id, 0, total_size);
+    let progress_shared = Arc::clone(shared);
+    let progress_job_id = job.id;
+    let progress: DriveUploadProgress = Arc::new(move |bytes_uploaded, bytes_total| {
+        progress_shared.set_upload_progress(progress_job_id, bytes_uploaded, bytes_total);
+    });
     let result = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = store.mark_retry(job, "upload interrupted by application shutdown", Utc::now() + ChronoDuration::minutes(1));
             return true;
         }
-        result = provider.upload(&request) => result,
+        result = provider.upload(&request, progress) => result,
     };
 
     match result {
         Ok(uploaded) => {
+            shared.set_upload_progress(job.id, total_size, total_size);
             if let Err(err) = store.mark_success(job, &uploaded.remote_file_id) {
                 tracing::error!(error = %err, "record upload success");
                 shared.set_error(

@@ -131,6 +131,7 @@ Completed:
 - Release workflow checks out full history, builds a release summary from commits since the previous merged tag with a published GitHub Release (ignoring failed-release tags), and publishes via `gh release create --notes-file release-notes.md --verify-tag` instead of a third-party action or GitHub's automatic commit list.
 - Project-level `publish-release` OpenCode skill with preflight, summary generation, and guarded publish scripts; preflight checks branch, clean/synced `main`, six version fields, newer version and new commits since previous release, summary generation, required files, secret references/names, production environment, missing tags/releases, and green CI for the exact HEAD.
 - `production` GitHub environment for release OAuth secrets; CI uses no secrets and only read permissions.
+- Per-file upload activity: Drive body streaming reports bytes uploaded to shared engine state; status merges live progress with the 100 most recent SQLite queue rows; Svelte activity panel shows state badges, progress bars, uploaded/total bytes, partial progress after interruption/failure, and per-file errors.
 
 Follow-up:
 
@@ -139,7 +140,7 @@ Follow-up:
 3. Windows code signing, auto-updaters, and macOS/Linux installer bundles with notarization.
 4. Optional Drive folder picker.
 5. Provider abstraction expansion beyond Google Drive.
-6. Per-file progress and richer activity history.
+6. Per-file cancel/pause controls and searchable multi-day activity history.
 
 ## Verification commands
 

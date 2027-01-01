@@ -39,6 +39,18 @@ pub struct QueueStats {
     pub last_success: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadRecord {
+    pub id: i64,
+    pub config_id: String,
+    pub relative_path: String,
+    pub state: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 pub struct UploadStore {
     conn: Mutex<Connection>,
 }
@@ -306,6 +318,46 @@ impl UploadStore {
         Ok(())
     }
 
+    /// Returns recent per-file jobs ordered with active work first, then recent
+    /// completions. Used by the UI to render per-file status and progress.
+    pub fn recent_activity(&self, limit: usize) -> Result<Vec<UploadRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, config_id, relative_path, state, attempts, last_error, updated_at
+            FROM uploads
+            ORDER BY CASE state
+                WHEN 'uploading' THEN 0
+                WHEN 'retry_wait' THEN 1
+                WHEN 'failed' THEN 2
+                WHEN 'queued' THEN 3
+                WHEN 'canceled' THEN 4
+                ELSE 5
+            END, updated_at DESC, id DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let error: String = row.get(5)?;
+            let updated: i64 = row.get(6)?;
+            Ok(UploadRecord {
+                id: row.get(0)?,
+                config_id: row.get(1)?,
+                relative_path: row.get(2)?,
+                state: row.get(3)?,
+                attempts: row.get(4)?,
+                last_error: if error.is_empty() { None } else { Some(error) },
+                updated_at: DateTime::from_timestamp(updated, 0)
+                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
     pub fn stats(&self, config_id: &str) -> Result<QueueStats> {
         let conn = self.lock()?;
         let mut stats = QueueStats::default();
@@ -410,6 +462,55 @@ mod tests {
         let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         assert_eq!(next.fingerprint, "new");
         assert_eq!(next.remote_file_id, "remote-id");
+    }
+
+    #[test]
+    fn activity_lists_active_work_before_completed_files() {
+        let s = store();
+
+        s.enqueue("cfg", "/tmp/uploaded.jpg", "uploaded.jpg", "fp-uploaded")
+            .unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&job, "remote-uploaded").unwrap();
+
+        s.enqueue("cfg", "/tmp/failed.jpg", "failed.jpg", "fp-failed")
+            .unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_failed(&job, "boom").unwrap();
+
+        s.enqueue("cfg", "/tmp/retry.jpg", "retry.jpg", "fp-retry")
+            .unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_retry(&job, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+
+        s.enqueue("cfg", "/tmp/uploading.jpg", "uploading.jpg", "fp-uploading")
+            .unwrap();
+        s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+
+        s.enqueue("cfg", "/tmp/queued.jpg", "queued.jpg", "fp-queued")
+            .unwrap();
+
+        let activity = s.recent_activity(10).unwrap();
+        let states: Vec<&str> = activity
+            .iter()
+            .map(|record| record.state.as_str())
+            .collect();
+        assert_eq!(
+            states,
+            vec!["uploading", "retry_wait", "failed", "queued", "uploaded"]
+        );
+        let failed = activity
+            .iter()
+            .find(|record| record.relative_path == "failed.jpg")
+            .unwrap();
+        assert_eq!(failed.last_error.as_deref(), Some("boom"));
+        assert_eq!(failed.attempts, 1);
+
+        let limited = s.recent_activity(2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].state, "uploading");
+        assert_eq!(limited[1].state, "retry_wait");
     }
 
     #[test]

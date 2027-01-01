@@ -6,6 +6,7 @@
   import ConfigModal from "./lib/ConfigModal.svelte";
   import ConfigCard from "./lib/ConfigCard.svelte";
   import SteamCard from "./lib/SteamCard.svelte";
+  import UploadActivityPanel from "./lib/UploadActivityPanel.svelte";
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
   import ConnectOverlay from "./lib/ConnectOverlay.svelte";
 
@@ -449,6 +450,10 @@
             <Icon name="plus" size={17} /> Add another folder
           </button>
         </div>
+      {/if}
+
+      {#if status.activity.length > 0}
+        <UploadActivityPanel activity={status.activity} />
       {/if}
     {/if}
   </main>

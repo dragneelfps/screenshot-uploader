@@ -1417,6 +1417,265 @@ select:focus-visible {
   background: var(--accent-soft);
 }
 
+/* Per-file upload activity */
+.activity-panel {
+  margin-top: 22px;
+  border-radius: 15px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.activity-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface-2), var(--surface));
+}
+
+.activity-panel-head h2 {
+  font-size: 14px;
+  font-weight: 680;
+  letter-spacing: -0.01em;
+}
+
+.activity-panel-head p {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.activity-count {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--surface-3);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.activity-list {
+  max-height: 380px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.activity-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 18px;
+}
+
+.activity-row + .activity-row {
+  border-top: 1px solid var(--border);
+}
+
+.activity-file-icon {
+  display: grid;
+  place-items: center;
+  width: 31px;
+  height: 31px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  color: var(--muted);
+  background: var(--surface-3);
+}
+
+.activity-file-icon.steam {
+  color: #eaf6ff;
+  background: linear-gradient(145deg, #2b4b66, #162b3e);
+}
+
+.activity-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.activity-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.activity-name {
+  min-width: 0;
+}
+
+.activity-name strong {
+  display: block;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 640;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.activity-name span {
+  display: block;
+  margin-top: 1px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.activity-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.activity-status .status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.activity-status.blue {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.activity-status.green {
+  color: var(--success);
+  background: var(--success-soft);
+}
+
+.activity-status.amber {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.activity-status.red {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.activity-status.neutral {
+  color: var(--muted);
+  background: var(--surface-3);
+}
+
+.activity-progress-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 7px;
+}
+
+.activity-progress {
+  position: relative;
+  flex: 1;
+  min-width: 100px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-3);
+}
+
+.activity-progress-fill {
+  position: relative;
+  display: block;
+  height: 100%;
+  min-width: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.35s ease;
+}
+
+.activity-progress-fill.blue {
+  background: linear-gradient(90deg, var(--accent), #6ba8ff);
+}
+
+.activity-progress-fill.green {
+  background: var(--success);
+}
+
+.activity-progress-fill.amber {
+  background: var(--warn);
+}
+
+.activity-progress-fill.red {
+  background: var(--danger);
+}
+
+.activity-progress-fill.neutral {
+  background: var(--muted-2);
+}
+
+.activity-progress-fill.indeterminate {
+  position: absolute;
+  left: 0;
+  width: 35% !important;
+  animation: activity-indeterminate 1.25s ease-in-out infinite;
+}
+
+@keyframes activity-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.activity-progress-text {
+  flex-shrink: 0;
+  min-width: 136px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.activity-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.4;
+  user-select: text;
+}
+
+.activity-error svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.activity-error span {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 /* Loading / errors */
 .center-state {
   display: flex;
@@ -2086,6 +2345,20 @@ textarea.text-input {
   }
 
   .steam-reuses {
+    text-align: left;
+  }
+
+  .activity-top {
+    flex-wrap: wrap;
+  }
+
+  .activity-progress-line {
+    flex-wrap: wrap;
+    gap: 5px 10px;
+  }
+
+  .activity-progress-text {
+    min-width: 0;
     text-align: left;
   }
 }
