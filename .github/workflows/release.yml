@@ -137,10 +137,34 @@ jobs:
           shared-key: windows-ci
 
       - name: Build Windows installer with bundled OAuth client
+        shell: pwsh
         env:
           SU_GOOGLE_CLIENT_ID: ${{ secrets.SU_GOOGLE_CLIENT_ID }}
           SU_GOOGLE_CLIENT_SECRET: ${{ secrets.SU_GOOGLE_CLIENT_SECRET }}
-        run: npm run bundle:windows
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $env:RUSTFLAGS = (@($env:RUSTFLAGS) + @(
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          ) | Where-Object { $_ }) -join " "
+          $trimFlags = @(
+            "/d1trimfile:$cargoHome",
+            "/d1trimfile:$rustupHome",
+            "/d1trimfile:$env:GITHUB_WORKSPACE",
+            "/d1trimfile:$env:USERPROFILE"
+          ) -join " "
+          $env:CFLAGS = (@($env:CFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
+          $env:CXXFLAGS = (@($env:CXXFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
+          npm run bundle:windows
+
+      - name: Scan built executable for embedded paths
+        shell: pwsh
+        run: |
+          & "./scripts/check-binary-paths.ps1" `
+            -Path "src-tauri/target/release/screenshot-uploader.exe" `
+            -WorkspacePath "$env:GITHUB_WORKSPACE"
 
       - name: Generate release summary
         shell: pwsh

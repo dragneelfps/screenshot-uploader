@@ -13,6 +13,25 @@ if ([string]::IsNullOrWhiteSpace($ClientID) -or [string]::IsNullOrWhiteSpace($Cl
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+$previousRustFlags = $env:RUSTFLAGS
+$previousCFlags = $env:CFLAGS
+$previousCxxFlags = $env:CXXFLAGS
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+$remapFlags = @(
+    "--remap-path-prefix=$cargoHome=/cargo",
+    "--remap-path-prefix=$rustupHome=/rustup",
+    "--remap-path-prefix=$root=."
+)
+$trimFlags = @(
+    "/d1trimfile:$cargoHome",
+    "/d1trimfile:$rustupHome",
+    "/d1trimfile:$root",
+    "/d1trimfile:$env:USERPROFILE"
+) -join " "
+$env:RUSTFLAGS = (@($previousRustFlags) + $remapFlags | Where-Object { $_ }) -join " "
+$env:CFLAGS = (@($previousCFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
+$env:CXXFLAGS = (@($previousCxxFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
 
 function Resolve-OutputPath([string]$value, [string]$base) {
     if ([System.IO.Path]::IsPathRooted($value)) { return $value }
@@ -62,6 +81,7 @@ try {
         }
         $outputPath = Resolve-OutputPath $Output $root
         Copy-BuildOutput "src-tauri/target/release/screenshot-uploader.exe" $outputPath
+        & (Join-Path $PSScriptRoot "check-binary-paths.ps1") -Path $outputPath -WorkspacePath $root
         Write-Host "Portable build complete: $outputPath"
     } else {
         Write-Host "Building Windows NSIS installer with the bundled Google OAuth client..."
@@ -80,9 +100,22 @@ try {
         }
         $installerPath = Resolve-OutputPath $InstallerOutput $root
         Copy-BuildOutput $installer.FullName $installerPath
+        & (Join-Path $PSScriptRoot "check-binary-paths.ps1") -Path $outputPath -WorkspacePath $root
         Write-Host "Portable build complete: $outputPath"
         Write-Host "Windows installer complete: $installerPath"
     }
 } finally {
+    foreach ($name in @("RUSTFLAGS", "CFLAGS", "CXXFLAGS")) {
+        $previous = switch ($name) {
+            "RUSTFLAGS" { $previousRustFlags }
+            "CFLAGS" { $previousCFlags }
+            "CXXFLAGS" { $previousCxxFlags }
+        }
+        if ($null -eq $previous) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            Set-Item "Env:$name" $previous
+        }
+    }
     Pop-Location
 }

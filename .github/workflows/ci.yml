@@ -65,7 +65,32 @@ jobs:
 
       - name: Build Windows installer
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-        run: npm run bundle:windows
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $env:RUSTFLAGS = (@($env:RUSTFLAGS) + @(
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          ) | Where-Object { $_ }) -join " "
+          $trimFlags = @(
+            "/d1trimfile:$cargoHome",
+            "/d1trimfile:$rustupHome",
+            "/d1trimfile:$env:GITHUB_WORKSPACE",
+            "/d1trimfile:$env:USERPROFILE"
+          ) -join " "
+          $env:CFLAGS = (@($env:CFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
+          $env:CXXFLAGS = (@($env:CXXFLAGS) + @($trimFlags) | Where-Object { $_ }) -join " "
+          npm run bundle:windows
+
+      - name: Scan built executable for embedded paths
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          & "./scripts/check-binary-paths.ps1" `
+            -Path "src-tauri/target/release/screenshot-uploader.exe" `
+            -WorkspacePath "$env:GITHUB_WORKSPACE"
 
       - name: Prepare CI artifacts
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
