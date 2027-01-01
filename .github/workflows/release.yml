@@ -159,11 +159,25 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: Screenshot Uploader ${{ github.ref_name }}
-          body_path: release-notes.md
-          files: release/*
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: false
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if (-not (Test-Path "release-notes.md")) {
+            throw "release-notes.md is missing."
+          }
+          $assets = @(Get-ChildItem "release" -File | Sort-Object Name | ForEach-Object { "release/$($_.Name)" })
+          if ($assets.Count -ne 3) {
+            throw "Expected 3 release assets, found $($assets.Count)."
+          }
+
+          & gh release create $env:TAG $assets `
+            --repo "${{ github.repository }}" `
+            --title "Screenshot Uploader $env:TAG" `
+            --notes-file "release-notes.md" `
+            --verify-tag
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed."
+          }
+          Write-Host "Published GitHub Release $($env:TAG)."

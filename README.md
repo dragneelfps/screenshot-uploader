@@ -269,7 +269,7 @@ Triggered by pushing a version tag such as `v0.3.0`:
 3. Reads repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`. The job runs in the `production` environment; optional environment secrets with the same names override repository secrets.
 4. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
 5. Generates a Markdown release summary from the commits between the previous merged release tag and the new tag, grouped by Conventional Commit type, with commit links, contributors, and a compare link.
-6. Passes that summary to `softprops/action-gh-release@v2` as `body_path` (instead of GitHub's automatic commit list) and publishes:
+6. Creates the GitHub Release with the preinstalled GitHub CLI (`gh release create --notes-file release-notes.md --verify-tag`), replacing GitHub's automatic commit-list notes with the generated summary, and publishes:
    - `Screenshot-Uploader-Setup-<version>.exe`
    - `screenshot-uploader-<version>.exe`
    - `SHA256SUMS.txt`

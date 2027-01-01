@@ -209,15 +209,20 @@ try {
             Write-Fail "Release workflow does not reference secrets.$secretName."
         }
     }
-    foreach ($workflowNeedle in @("fetch-depth: 0", "generate-release-notes.ps1", "body_path: release-notes.md")) {
+    foreach ($workflowNeedle in @("fetch-depth: 0", "generate-release-notes.ps1", "gh release create", "--notes-file", "release-notes.md")) {
         if ($workflowText.Contains($workflowNeedle)) {
             Write-Pass "Release workflow uses: $workflowNeedle."
         } else {
             Write-Fail "Release workflow is missing: $workflowNeedle."
         }
     }
-    if ($workflowText -match 'generate_release_notes\s*:\s*true') {
-        Write-Fail "Release workflow still enables GitHub's automatic release notes; use the generated body_path summary instead."
+    if ($workflowText -match 'softprops/action-gh-release') {
+        Write-Fail "Release workflow still references softprops/action-gh-release; publish with gh release create instead."
+    } else {
+        Write-Pass "Release workflow publishes with the GitHub CLI instead of a third-party release action."
+    }
+    if ($workflowText -match 'generate_release_notes\s*:\s*true' -or $workflowText -match '(?m)^\s*--generate-notes\b') {
+        Write-Fail "Release workflow still enables automatic release notes; use the generated release-notes.md summary instead."
     } else {
         Write-Pass "Release workflow uses the generated release summary instead of automatic notes."
     }

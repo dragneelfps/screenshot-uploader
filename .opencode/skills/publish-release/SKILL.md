@@ -118,7 +118,7 @@ The workflow:
 - Builds the NSIS installer with production OAuth credentials.
 - Runs the same `generate-release-notes.ps1` script to write `release-notes.md`.
 - Publishes `Screenshot-Uploader-Setup-<version>.exe`, `screenshot-uploader-<version>.exe`, and `SHA256SUMS.txt`.
-- Uses `body_path: release-notes.md` in `softprops/action-gh-release@v2`, so GitHub's automatic commit-list notes are replaced by this generated summary.
+- Publishes with the preinstalled GitHub CLI: `gh release create <tag> <assets...> --title ... --notes-file release-notes.md --verify-tag`. This replaces GitHub's automatic commit-list notes with the generated summary and requires no third-party release action.
 
 ### 5. Verify the published release
 
