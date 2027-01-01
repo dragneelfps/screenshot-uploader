@@ -114,5 +114,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-r
 ```
 
 Current limitations: only Windows has been exercised; auto-updates, code signing, macOS/Linux installers, remote deletion/rename sync, and live Drive verification with real credentials remain outstanding.
-
-See [PLAN.md](PLAN.md) for the migration plan and acceptance criteria.
