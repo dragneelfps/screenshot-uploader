@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows build and test
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check frontend
+        run: npm run check
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: windows-ci
+
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Build Windows installer
+        run: npm run bundle:windows
+
+      - name: Prepare CI artifacts
+        shell: pwsh
+        run: |
+          $installerDir = "src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem $installerDir -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer was not produced under $installerDir"
+          }
+          $portable = "src-tauri/target/release/screenshot-uploader.exe"
+          if (-not (Test-Path $portable)) {
+            throw "Portable executable was not produced at $portable"
+          }
+
+          New-Item -ItemType Directory -Force artifact | Out-Null
+          Copy-Item $installer.FullName "artifact/Screenshot-Uploader-Setup.exe" -Force
+          Copy-Item $portable "artifact/screenshot-uploader.exe" -Force
+          $hash = (Get-FileHash "artifact/Screenshot-Uploader-Setup.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  Screenshot-Uploader-Setup.exe" | Set-Content "artifact/SHA256SUMS.txt" -Encoding ascii
+
+          Write-Host "Installer: $($installer.Name) ($($installer.Length) bytes)"
+          Write-Host "Installer SHA-256: $hash"
+          Get-ChildItem artifact | Format-Table Name, Length
+
+      - name: Upload CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-uploader-windows-ci
+          path: artifact/
+          retention-days: 7
+          if-no-files-found: error

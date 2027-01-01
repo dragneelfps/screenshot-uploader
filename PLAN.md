@@ -127,6 +127,8 @@ Completed:
 - Installer bundle built and inspected (4.08 MiB, unsigned test build with dummy credentials removed afterward).
 - Build-time OAuth injection verified with test credentials.
 - Isolated smoke tests for empty state, folder status, watcher discovery, embedded OAuth source, and real Steam account/path discovery.
+- GitHub Actions Windows CI (`ci.yml`) for `main` pushes and pull requests, plus tag-triggered release workflow (`release.yml`) publishing an unsigned NSIS installer, portable executable, checksums, and generated release notes.
+- `production` GitHub environment for release OAuth secrets; CI uses no secrets and only read permissions.
 
 Follow-up:
 

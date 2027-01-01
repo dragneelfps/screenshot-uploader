@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment:
+      name: production
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v(?<version>\d+\.\d+\.\d+)$') {
+            throw "Release tags must look like v0.2.0; received '$tag'."
+          }
+          $version = $Matches.version
+
+          $cargoVersion = (Select-String -Path "src-tauri/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          $tauriVersion = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $packageVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+
+          if ($cargoVersion -ne $version -or $tauriVersion -ne $version -or $packageVersion -ne $version) {
+            throw "Version mismatch for tag $tag: Cargo.toml=$cargoVersion, tauri.conf.json=$tauriVersion, package.json=$packageVersion."
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Validated release version $version"
+
+      - name: Verify release secrets
+        shell: pwsh
+        env:
+          CLIENT_ID: ${{ secrets.SU_GOOGLE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.SU_GOOGLE_CLIENT_SECRET }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CLIENT_ID) -or [string]::IsNullOrWhiteSpace($env:CLIENT_SECRET)) {
+            throw "Set SU_GOOGLE_CLIENT_ID and SU_GOOGLE_CLIENT_SECRET in the 'production' environment before publishing a release."
+          }
+          Write-Host "Google OAuth release secrets are configured."
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check frontend
+        run: npm run check
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: windows-release
+
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Build Windows installer with bundled OAuth client
+        env:
+          SU_GOOGLE_CLIENT_ID: ${{ secrets.SU_GOOGLE_CLIENT_ID }}
+          SU_GOOGLE_CLIENT_SECRET: ${{ secrets.SU_GOOGLE_CLIENT_SECRET }}
+        run: npm run bundle:windows
+
+      - name: Prepare release assets
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $installerDir = "src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem $installerDir -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer was not produced under $installerDir"
+          }
+          $portable = "src-tauri/target/release/screenshot-uploader.exe"
+          if (-not (Test-Path $portable)) {
+            throw "Portable executable was not produced at $portable"
+          }
+
+          New-Item -ItemType Directory -Force release | Out-Null
+          $installerAsset = "release/Screenshot-Uploader-Setup-$env:VERSION.exe"
+          $portableAsset = "release/screenshot-uploader-$env:VERSION.exe"
+          Copy-Item $installer.FullName $installerAsset -Force
+          Copy-Item $portable $portableAsset -Force
+
+          $lines = foreach ($asset in @($installerAsset, $portableAsset)) {
+            $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+            "$hash  $(Split-Path -Leaf $asset)"
+          }
+          $lines | Set-Content "release/SHA256SUMS.txt" -Encoding ascii
+          $lines | ForEach-Object { Write-Host $_ }
+          Get-ChildItem release | Format-Table Name, Length
+
+      - name: Upload release workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-uploader-windows-release-${{ steps.version.outputs.version }}
+          path: release/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Screenshot Uploader ${{ github.ref_name }}
+          files: release/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false

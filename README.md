@@ -245,6 +245,56 @@ Local deletions and renames are not propagated to Drive. Changed content updates
 
 Live Google Drive authorization and uploads still require manual verification with a real OAuth client and test account.
 
+## GitHub Actions
+
+Both workflows are Windows-only for now and live in `.github/workflows/`.
+
+### CI (`ci.yml`)
+
+Runs on pushes to `main`, pull requests targeting `main`, and manual dispatch:
+
+- Installs the Svelte frontend and runs `npm run check` and `npm run build`.
+- Runs `cargo fmt --check`, Rust tests, and Clippy with warnings denied.
+- Builds the NSIS installer with `npm run bundle:windows` using no Google OAuth secrets.
+- Uploads the test installer, portable executable, and SHA-256 checksum as a workflow artifact for 7 days.
+
+Only `contents: read` permission is used. Forked pull requests never receive Google credentials.
+
+### Release (`release.yml`)
+
+Triggered by pushing a version tag such as `v0.3.0`:
+
+1. Verifies the tag matches the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
+2. Uses the `production` GitHub environment's `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` secrets.
+3. Runs frontend checks, Rust formatting/tests/Clippy, and builds the NSIS installer with the bundled OAuth client.
+4. Publishes a GitHub Release with:
+   - `Screenshot-Uploader-Setup-<version>.exe`
+   - `screenshot-uploader-<version>.exe`
+   - `SHA256SUMS.txt`
+   - Generated release notes.
+
+Configure the environment secrets once with GitHub CLI (values are read without being printed):
+
+```powershell
+gh secret set SU_GOOGLE_CLIENT_ID --env production --repo dragneelfps/screenshot-uploader
+gh secret set SU_GOOGLE_CLIENT_SECRET --env production --repo dragneelfps/screenshot-uploader
+```
+
+To publish a release:
+
+1. Update the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
+2. Run `cargo check --manifest-path src-tauri/Cargo.toml` so `src-tauri/Cargo.lock` records the new version.
+3. Commit, tag, and push:
+
+   ```powershell
+   git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
+   git commit -m "release: v0.3.0"
+   git tag v0.3.0
+   git push origin main --tags
+   ```
+
+GitHub environment protection rules can optionally require manual approval before the release job runs. The workflow requires `contents: write` only for the release job; credentials are never printed and PR builds do not use them.
+
 ## Current scope
 
 Implemented in this migration:
