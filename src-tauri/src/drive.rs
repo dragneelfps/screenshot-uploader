@@ -2,15 +2,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
+use tokio::time::sleep;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
@@ -21,13 +23,30 @@ use crate::oauth_config::ResolvedClient;
 
 const GOOGLE_API: &str = "https://www.googleapis.com";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+const MAX_SESSION_RESTARTS: usize = 3;
+const INLINE_RETRIES: u32 = 3;
+const MAX_INLINE_BACKOFF: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Error, Clone)]
 pub enum DriveError {
     #[error("{0}")]
     Transient(String),
+    #[error("{message}")]
+    RateLimited {
+        message: String,
+        retry_after: Option<Duration>,
+        daily: bool,
+    },
     #[error("{0}")]
     AuthRequired(String),
+    #[error("{0}")]
+    QuotaExceeded(String),
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    Blocked(String),
     #[error("{message}")]
     Permanent {
         message: String,
@@ -45,6 +64,16 @@ impl DriveError {
             }
         )
     }
+
+    fn is_session_expired(&self) -> bool {
+        matches!(
+            self,
+            Self::Permanent {
+                status: Some(400 | 404),
+                ..
+            }
+        )
+    }
 }
 
 impl From<OAuthError> for DriveError {
@@ -52,6 +81,7 @@ impl From<OAuthError> for DriveError {
         match value {
             OAuthError::AuthRequired(message) => Self::AuthRequired(message),
             OAuthError::Transient(message) => Self::Transient(message),
+            OAuthError::ClientConfig(message) => Self::Config(message),
         }
     }
 }
@@ -139,6 +169,7 @@ impl DriveClient {
             });
         }
         let size = metadata.len();
+        let mime_type = mime_type_for_path(&request.local_path);
         let normalized = request.remote_relative_path.replace('\\', "/");
         let (dir, name) = match normalized.rsplit_once('/') {
             Some((dir, name)) => (dir, name),
@@ -157,30 +188,54 @@ impl DriveClient {
             remote_id = self.find_file(&folder_id, name).await?;
         }
 
-        if !remote_id.is_empty() {
-            match self.start_session(&remote_id, name, size).await {
-                Ok(session) => {
-                    return self
-                        .put_upload(
-                            &session,
-                            &request.local_path,
-                            size,
-                            Arc::clone(&on_progress),
-                        )
-                        .await;
-                }
-                Err(err) if err.is_not_found() => {
+        let mut use_update = !remote_id.is_empty();
+        let mut restarts = 0usize;
+        loop {
+            let start = if use_update {
+                self.start_session(&remote_id, name, mime_type, size).await
+            } else {
+                self.start_session_for_create(&folder_id, name, mime_type, size)
+                    .await
+            };
+            let session = match start {
+                Ok(session) => session,
+                Err(err) if use_update && err.is_not_found() => {
                     // The previously recorded file was deleted in Drive. Recreate it below.
+                    use_update = false;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match self
+                .put_upload(
+                    &session,
+                    &request.local_path,
+                    size,
+                    mime_type,
+                    Arc::clone(&on_progress),
+                )
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(err) if err.is_session_expired() => {
+                    if restarts >= MAX_SESSION_RESTARTS {
+                        return Err(DriveError::Transient(format!(
+                            "Google Drive upload session expired repeatedly: {err}"
+                        )));
+                    }
+                    // A resumable session can expire or be invalidated; start a new one.
+                    restarts += 1;
+                    tracing::debug!(
+                        path = %request.local_path.display(),
+                        restart = restarts,
+                        error = %err,
+                        "restarting Google Drive upload session"
+                    );
+                    continue;
                 }
                 Err(err) => return Err(err),
             }
         }
-
-        let session = self
-            .start_session_for_create(&folder_id, name, size)
-            .await?;
-        self.put_upload(&session, &request.local_path, size, on_progress)
-            .await
     }
 
     /// Resolves the configured remote root folder in Google Drive, creating it
@@ -190,17 +245,19 @@ impl DriveClient {
         Ok(drive_folder_url(&folder_id))
     }
 
-    async fn access_token(&self, force_refresh: bool) -> Result<String, DriveError> {
-        if !force_refresh {
+    async fn access_token(&self, rejected: Option<&str>) -> Result<String, DriveError> {
+        if rejected.is_none() {
             let token = self.token.lock().await;
             if !token.needs_refresh() {
                 return Ok(token.access_token.clone());
             }
         }
         let _refresh_guard = self.refresh_lock.lock().await;
-        if !force_refresh {
+        {
             let token = self.token.lock().await;
-            if !token.needs_refresh() {
+            let rejected_is_current =
+                rejected.is_some_and(|rejected| token.access_token == rejected);
+            if !token.needs_refresh() && !rejected_is_current {
                 return Ok(token.access_token.clone());
             }
         }
@@ -215,7 +272,11 @@ impl DriveClient {
             }
             *token = updated.clone();
         }
-        let _ = self.credentials.save(&self.credential_key, &updated);
+        self.credentials
+            .save(&self.credential_key, &updated)
+            .map_err(|err| {
+                DriveError::Transient(format!("save refreshed Google credentials: {err}"))
+            })?;
         Ok(updated.access_token.clone())
     }
 
@@ -225,25 +286,55 @@ impl DriveClient {
         url: &str,
         body: Option<&Value>,
     ) -> Result<(StatusCode, HeaderMap, Value), DriveError> {
-        for attempt in 0..2 {
-            let token = self.access_token(attempt > 0).await?;
-            let mut builder = self.http.request(method.clone(), url).bearer_auth(token);
+        let mut rejected: Option<String> = None;
+        let mut unauthorized_retried = false;
+        let mut retries: u32 = 0;
+        loop {
+            let token = self.access_token(rejected.as_deref()).await?;
+            let mut builder = self.http.request(method.clone(), url).bearer_auth(&token);
             if let Some(body) = body {
                 builder = builder.json(body);
             }
-            let response = builder.send().await.map_err(|err| {
-                DriveError::Transient(format!("Google Drive request failed: {err}"))
-            })?;
+            let response = match builder.send().await {
+                Ok(response) => response,
+                Err(err) => {
+                    let error =
+                        DriveError::Transient(format!("Google Drive request failed: {err}"));
+                    if let Some(delay) = inline_retry_delay(&error, retries) {
+                        retries += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             let status = response.status();
             let headers = response.headers().clone();
-            let bytes = response.bytes().await.map_err(|err| {
-                DriveError::Transient(format!("read Google Drive response: {err}"))
-            })?;
-            if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let error = DriveError::Transient(format!("read Google Drive response: {err}"));
+                    if let Some(delay) = inline_retry_delay(&error, retries) {
+                        retries += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if status == StatusCode::UNAUTHORIZED && !unauthorized_retried {
+                unauthorized_retried = true;
+                rejected = Some(token);
                 continue;
             }
             if !status.is_success() {
-                return Err(classify_http(status, &bytes));
+                let error = classify_response(status, &headers, &bytes);
+                if let Some(delay) = inline_retry_delay(&error, retries) {
+                    retries += 1;
+                    sleep(delay).await;
+                    continue;
+                }
+                return Err(error);
             }
             let value = if bytes.is_empty() {
                 Value::Null
@@ -254,64 +345,97 @@ impl DriveClient {
             };
             return Ok((status, headers, value));
         }
-        Err(DriveError::AuthRequired(
-            "Google Drive rejected the refreshed access token".into(),
-        ))
     }
 
     async fn start_session(
         &self,
         remote_id: &str,
         name: &str,
+        mime_type: &str,
         size: u64,
     ) -> Result<String, DriveError> {
         let url = upload_url(Some(remote_id));
-        let metadata = json!({ "name": name });
-        self.start_session_request(&url, &metadata, size).await
+        let metadata = json!({ "name": name, "mimeType": mime_type });
+        self.start_session_request(session_http_method(true), &url, &metadata, mime_type, size)
+            .await
     }
 
     async fn start_session_for_create(
         &self,
         folder_id: &str,
         name: &str,
+        mime_type: &str,
         size: u64,
     ) -> Result<String, DriveError> {
         let url = upload_url(None);
-        let metadata = json!({ "name": name, "parents": [folder_id] });
-        self.start_session_request(&url, &metadata, size).await
+        let metadata = json!({ "name": name, "mimeType": mime_type, "parents": [folder_id] });
+        self.start_session_request(session_http_method(false), &url, &metadata, mime_type, size)
+            .await
     }
 
     async fn start_session_request(
         &self,
+        method: Method,
         url: &str,
         metadata: &Value,
+        mime_type: &str,
         size: u64,
     ) -> Result<String, DriveError> {
-        for attempt in 0..2 {
-            let token = self.access_token(attempt > 0).await?;
-            let response = self
+        let mut rejected: Option<String> = None;
+        let mut unauthorized_retried = false;
+        let mut retries: u32 = 0;
+        loop {
+            let token = self.access_token(rejected.as_deref()).await?;
+            let response = match self
                 .http
-                .post(url)
-                .bearer_auth(token)
+                .request(method.clone(), url)
+                .bearer_auth(&token)
                 .header(CONTENT_TYPE, "application/json; charset=UTF-8")
-                .header("X-Upload-Content-Type", "application/octet-stream")
+                .header("X-Upload-Content-Type", mime_type)
                 .header("X-Upload-Content-Length", size.to_string())
                 .json(metadata)
                 .send()
                 .await
-                .map_err(|err| {
-                    DriveError::Transient(format!("start Google Drive upload: {err}"))
-                })?;
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    let error = DriveError::Transient(format!("start Google Drive upload: {err}"));
+                    if let Some(delay) = inline_retry_delay(&error, retries) {
+                        retries += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             let status = response.status();
             let headers = response.headers().clone();
-            let bytes = response.bytes().await.map_err(|err| {
-                DriveError::Transient(format!("read Google Drive upload session: {err}"))
-            })?;
-            if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let error =
+                        DriveError::Transient(format!("read Google Drive upload session: {err}"));
+                    if let Some(delay) = inline_retry_delay(&error, retries) {
+                        retries += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if status == StatusCode::UNAUTHORIZED && !unauthorized_retried {
+                unauthorized_retried = true;
+                rejected = Some(token);
                 continue;
             }
             if !status.is_success() {
-                return Err(classify_http(status, &bytes));
+                let error = classify_response(status, &headers, &bytes);
+                if let Some(delay) = inline_retry_delay(&error, retries) {
+                    retries += 1;
+                    sleep(delay).await;
+                    continue;
+                }
+                return Err(error);
             }
             let location = headers
                 .get(LOCATION)
@@ -322,11 +446,8 @@ impl DriveClient {
                         "Google Drive did not return an upload session URL".into(),
                     )
                 })?;
-            return Ok(location.to_owned());
+            return validate_upload_session_url(location);
         }
-        Err(DriveError::AuthRequired(
-            "Google Drive rejected the refreshed access token".into(),
-        ))
     }
 
     async fn put_upload(
@@ -334,6 +455,7 @@ impl DriveClient {
         session_url: &str,
         local_path: &Path,
         size: u64,
+        mime_type: &str,
         on_progress: UploadProgress,
     ) -> Result<UploadResult, DriveError> {
         let file = tokio::fs::File::open(local_path).await.map_err(|err| {
@@ -345,7 +467,7 @@ impl DriveClient {
             .http
             .put(session_url)
             .header(CONTENT_LENGTH, size)
-            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_TYPE, mime_type)
             .body(body)
             .send()
             .await
@@ -353,11 +475,12 @@ impl DriveClient {
                 DriveError::Transient(format!("upload file data to Google Drive: {err}"))
             })?;
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = response.bytes().await.map_err(|err| {
             DriveError::Transient(format!("read Google Drive upload result: {err}"))
         })?;
         if !status.is_success() {
-            return Err(classify_http(status, &bytes));
+            return Err(classify_response(status, &headers, &bytes));
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
             DriveError::Transient(format!("decode Google Drive upload result: {err}"))
@@ -491,15 +614,63 @@ fn stream_with_progress(
     on_progress: UploadProgress,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
     let uploaded = Arc::new(AtomicU64::new(0));
+    let last_reported = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&uploaded);
-    ReaderStream::new(file).map(move |result| {
+    let last = Arc::clone(&last_reported);
+    ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE).map(move |result| {
         if let Ok(chunk) = &result {
             let sent =
                 counter.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-            on_progress(sent, size);
+            let previous = last.load(Ordering::Relaxed);
+            if sent == size || sent.saturating_sub(previous) >= PROGRESS_STEP_BYTES {
+                last.store(sent, Ordering::Relaxed);
+                on_progress(sent, size);
+            }
         }
         result
     })
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("tif" | "tiff") => "image/tiff",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("avif") => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+fn session_http_method(is_update: bool) -> Method {
+    if is_update {
+        Method::PATCH
+    } else {
+        Method::POST
+    }
+}
+
+fn validate_upload_session_url(location: &str) -> Result<String, DriveError> {
+    let url = Url::parse(location).map_err(|err| {
+        DriveError::Transient(format!(
+            "Google Drive returned an invalid upload session URL: {err}"
+        ))
+    })?;
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() != "https" || !(host == "googleapis.com" || host.ends_with(".googleapis.com")) {
+        return Err(DriveError::Transient(format!(
+            "Google Drive returned an unexpected upload session host: {host}"
+        )));
+    }
+    Ok(url.to_string())
 }
 
 fn files_url(file_id: Option<&str>, query: &[(&str, &str)]) -> String {
@@ -561,6 +732,8 @@ struct ApiError {
     message: Option<String>,
     #[serde(default)]
     errors: Vec<ApiErrorItem>,
+    #[serde(default)]
+    details: Vec<ApiErrorItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -568,7 +741,38 @@ struct ApiErrorItem {
     reason: Option<String>,
 }
 
-fn classify_http(status: StatusCode, bytes: &[u8]) -> DriveError {
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let seconds = (date.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+    (seconds > 0).then(|| Duration::from_secs(seconds as u64))
+}
+
+fn inline_retry_delay(error: &DriveError, retries: u32) -> Option<Duration> {
+    if retries >= INLINE_RETRIES {
+        return None;
+    }
+    let base = Duration::from_millis(250u64.saturating_mul(1u64 << retries.min(5)))
+        .min(MAX_INLINE_BACKOFF);
+    match error {
+        DriveError::RateLimited {
+            retry_after,
+            daily: false,
+            ..
+        } => Some(
+            retry_after
+                .unwrap_or(base)
+                .clamp(Duration::from_millis(250), Duration::from_secs(30)),
+        ),
+        DriveError::Transient(_) => Some(base),
+        _ => None,
+    }
+}
+
+fn classify_response(status: StatusCode, headers: &HeaderMap, bytes: &[u8]) -> DriveError {
     let mut message = String::new();
     let mut reasons: Vec<String> = Vec::new();
     if let Ok(envelope) = serde_json::from_slice::<ApiErrorEnvelope>(bytes)
@@ -578,6 +782,7 @@ fn classify_http(status: StatusCode, bytes: &[u8]) -> DriveError {
         reasons = error
             .errors
             .into_iter()
+            .chain(error.details)
             .filter_map(|item| item.reason)
             .collect();
     }
@@ -587,30 +792,55 @@ fn classify_http(status: StatusCode, bytes: &[u8]) -> DriveError {
             .unwrap_or("request failed")
             .to_owned();
     }
+    let reasons_include = |needle: &str| reasons.iter().any(|reason| reason == needle);
+    let retry_after = parse_retry_after(headers);
     let code = status.as_u16();
     match code {
         401 => {
             DriveError::AuthRequired(format!("Google Drive authorization is required: {message}"))
         }
         403 => {
-            if reasons.iter().any(|r| {
-                matches!(
-                    r.as_str(),
-                    "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded"
-                )
-            }) {
-                DriveError::Transient(format!("Google Drive rate limit: {message}"))
-            } else if reasons.iter().any(|r| r == "storageQuotaExceeded") {
+            if reasons_include("dailyLimitExceeded") {
+                DriveError::RateLimited {
+                    message: format!(
+                        "Google Drive daily upload quota exceeded: {message}. Retry after midnight Pacific Time or click Retry queue."
+                    ),
+                    retry_after: None,
+                    daily: true,
+                }
+            } else if reasons_include("rateLimitExceeded")
+                || reasons_include("userRateLimitExceeded")
+            {
+                DriveError::RateLimited {
+                    message: format!("Google Drive rate limit: {message}"),
+                    retry_after,
+                    daily: false,
+                }
+            } else if reasons_include("storageQuotaExceeded") {
+                DriveError::QuotaExceeded(format!("Google Drive storage is full: {message}"))
+            } else if reasons_include("accessNotConfigured") || reasons_include("SERVICE_DISABLED")
+            {
+                DriveError::Config(format!(
+                    "Google Drive API is not enabled for this application's Google Cloud project: {message}"
+                ))
+            } else if reasons_include("domainPolicy") {
+                DriveError::Blocked(format!(
+                    "Google Drive access is blocked by Google Workspace policy: {message}"
+                ))
+            } else {
                 DriveError::Permanent {
-                    message: format!("Google Drive storage is full: {message}"),
+                    message: format!("Google Drive rejected the request ({code}): {message}"),
                     status: Some(code),
                 }
-            } else {
-                DriveError::AuthRequired(format!("Google Drive permission denied: {message}"))
             }
         }
-        408 | 429 => DriveError::Transient(format!(
-            "Google Drive is temporarily rate limited ({code}): {message}"
+        429 => DriveError::RateLimited {
+            message: format!("Google Drive rate limit ({code}): {message}"),
+            retry_after,
+            daily: false,
+        },
+        408 => DriveError::Transient(format!(
+            "Google Drive request timed out ({code}): {message}"
         )),
         500..=599 => DriveError::Transient(format!(
             "Google Drive is temporarily unavailable ({code}): {message}"
@@ -629,32 +859,105 @@ mod tests {
 
     #[test]
     fn classifies_google_errors() {
-        let auth = classify_http(StatusCode::UNAUTHORIZED, b"{}");
+        let headers = HeaderMap::new();
+        let auth = classify_response(StatusCode::UNAUTHORIZED, &headers, b"{}");
         assert!(matches!(auth, DriveError::AuthRequired(_)));
 
-        let quota = classify_http(
+        let quota = classify_response(
             StatusCode::FORBIDDEN,
+            &headers,
             br#"{"error":{"message":"storage full","errors":[{"reason":"storageQuotaExceeded"}]}}"#,
         );
+        assert!(matches!(quota, DriveError::QuotaExceeded(_)));
+
+        let rate = classify_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            br#"{"error":{"message":"slow down","errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+        );
+        assert!(matches!(rate, DriveError::RateLimited { daily: false, .. }));
+
+        let daily = classify_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            br#"{"error":{"message":"daily","errors":[{"reason":"dailyLimitExceeded"}]}}"#,
+        );
+        assert!(matches!(daily, DriveError::RateLimited { daily: true, .. }));
+
+        let missing = classify_response(StatusCode::NOT_FOUND, &headers, b"{}");
+        assert!(missing.is_not_found());
+
+        let down = classify_response(StatusCode::SERVICE_UNAVAILABLE, &headers, b"{}");
+        assert!(matches!(down, DriveError::Transient(_)));
+    }
+
+    #[test]
+    fn classifies_non_auth_403_reasons_without_asking_for_reconnect() {
+        let headers = HeaderMap::new();
+        let policy = classify_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            br#"{"error":{"message":"blocked","errors":[{"reason":"domainPolicy"}]}}"#,
+        );
+        assert!(matches!(policy, DriveError::Blocked(_)));
+
+        let disabled = classify_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            br#"{"error":{"message":"disabled","details":[{"reason":"SERVICE_DISABLED"}]}}"#,
+        );
+        assert!(matches!(disabled, DriveError::Config(_)));
+
+        let forbidden = classify_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            br#"{"error":{"message":"no access","errors":[{"reason":"insufficientFilePermissions"}]}}"#,
+        );
         assert!(matches!(
-            quota,
+            forbidden,
             DriveError::Permanent {
                 status: Some(403),
                 ..
             }
         ));
+    }
 
-        let rate = classify_http(
-            StatusCode::FORBIDDEN,
-            br#"{"error":{"message":"slow down","errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+    #[test]
+    fn parses_retry_after_on_rate_limits() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "7".parse().unwrap());
+        let rate = classify_response(StatusCode::TOO_MANY_REQUESTS, &headers, b"{}");
+        match rate {
+            DriveError::RateLimited {
+                retry_after,
+                daily: false,
+                ..
+            } => assert_eq!(retry_after, Some(Duration::from_secs(7))),
+            other => panic!("unexpected classification: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infers_image_mime_types() {
+        assert_eq!(mime_type_for_path(Path::new("shot.PNG")), "image/png");
+        assert_eq!(mime_type_for_path(Path::new("shot.jpg")), "image/jpeg");
+        assert_eq!(mime_type_for_path(Path::new("shot.webp")), "image/webp");
+        assert_eq!(
+            mime_type_for_path(Path::new("shot.bin")),
+            "application/octet-stream"
         );
-        assert!(matches!(rate, DriveError::Transient(_)));
+    }
 
-        let missing = classify_http(StatusCode::NOT_FOUND, b"{}");
-        assert!(missing.is_not_found());
-
-        let down = classify_http(StatusCode::SERVICE_UNAVAILABLE, b"{}");
-        assert!(matches!(down, DriveError::Transient(_)));
+    #[test]
+    fn validates_upload_session_hosts() {
+        assert!(
+            validate_upload_session_url(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x"
+            )
+            .is_ok()
+        );
+        assert!(validate_upload_session_url("http://www.googleapis.com/upload").is_err());
+        assert!(validate_upload_session_url("https://evil.example/upload").is_err());
     }
 
     #[test]
@@ -695,6 +998,12 @@ mod tests {
     #[test]
     fn escape_query_handles_quotes_and_backslashes() {
         assert_eq!(escape_query("Bob's \\ file"), "Bob\\'s \\\\ file");
+    }
+
+    #[test]
+    fn updates_start_resumable_sessions_with_patch() {
+        assert_eq!(session_http_method(true), Method::PATCH);
+        assert_eq!(session_http_method(false), Method::POST);
     }
 
     #[test]

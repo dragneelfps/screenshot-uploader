@@ -46,6 +46,7 @@ pub struct Shared {
     pub info: Mutex<RuntimeSnapshot>,
     pub wake: Notify,
     progress: Mutex<HashMap<i64, UploadProgressSnapshot>>,
+    cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl Shared {
@@ -54,6 +55,7 @@ impl Shared {
             info: Mutex::new(RuntimeSnapshot::default()),
             wake: Notify::new(),
             progress: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -69,11 +71,58 @@ impl Shared {
         }
     }
 
+    fn remove_upload_progress(&self, job_id: i64) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.remove(&job_id);
+        }
+    }
+
     fn upload_progress_snapshot(&self) -> HashMap<i64, UploadProgressSnapshot> {
         self.progress
             .lock()
             .map(|progress| progress.clone())
             .unwrap_or_default()
+    }
+
+    fn set_auth_required(&self, config_id: &str, message: String) {
+        if let Ok(mut info) = self.info.lock() {
+            info.auth_ready.remove(config_id);
+            info.errors.insert(config_id.to_owned(), message);
+        }
+    }
+
+    fn set_cooldown(&self, config_id: &str, delay: Duration) {
+        if let Ok(mut cooldowns) = self.cooldowns.lock() {
+            cooldowns.insert(config_id.to_owned(), Instant::now() + delay);
+        }
+    }
+
+    fn clear_cooldown(&self, config_id: &str) {
+        if let Ok(mut cooldowns) = self.cooldowns.lock() {
+            cooldowns.remove(config_id);
+        }
+    }
+
+    fn clear_cooldowns(&self) {
+        if let Ok(mut cooldowns) = self.cooldowns.lock() {
+            cooldowns.clear();
+        }
+    }
+
+    fn claimable_config_ids(&self) -> Vec<String> {
+        let Ok(info) = self.info.lock() else {
+            return Vec::new();
+        };
+        let cooldowns = self.cooldowns.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
+        let mut ids: Vec<String> = info
+            .auth_ready
+            .iter()
+            .filter(|config_id| cooldowns.get(*config_id).is_none_or(|until| *until <= now))
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
     }
 
     fn set_error(&self, config_id: &str, message: impl Into<String>) {
@@ -162,6 +211,7 @@ impl Engine {
             }
         }
         self.store.recover_interrupted()?;
+        self.shared.clear_cooldowns();
         {
             let mut info = self.shared.info.lock().unwrap_or_else(|e| e.into_inner());
             *info = RuntimeSnapshot {
@@ -220,11 +270,9 @@ impl Engine {
             ));
         }
 
-        let mut active_ids: Vec<String> = providers.keys().cloned().collect();
-        active_ids.sort();
         {
             let mut info = self.shared.info.lock().unwrap_or_else(|e| e.into_inner());
-            info.auth_ready = active_ids.iter().cloned().collect();
+            info.auth_ready = providers.keys().cloned().collect();
         }
         let config_map: HashMap<String, Config> = configs
             .iter()
@@ -235,26 +283,21 @@ impl Engine {
             let store = self.store.clone();
             let providers = providers.clone();
             let config_map = config_map.clone();
-            let active_ids = active_ids.clone();
             let shared = self.shared.clone();
             let cancel = cancel.clone();
             let steam_games = self.steam_games.clone();
             handles.push(tokio::spawn(async move {
-                worker_loop(
-                    store,
-                    providers,
-                    config_map,
-                    active_ids,
-                    shared,
-                    cancel,
-                    steam_games,
-                )
-                .await;
+                worker_loop(store, providers, config_map, shared, cancel, steam_games).await;
             }));
         }
 
         *runtime_guard = Some(Runtime { cancel, handles });
         Ok(())
+    }
+
+    pub fn clear_cooldown(&self, config_id: &str) {
+        self.shared.clear_cooldown(config_id);
+        self.shared.wake.notify_waiters();
     }
 
     pub async fn shutdown(&self) {
@@ -554,7 +597,6 @@ async fn worker_loop(
     store: Arc<UploadStore>,
     providers: Arc<HashMap<String, Arc<DriveClient>>>,
     configs: HashMap<String, Config>,
-    active_ids: Vec<String>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
     steam_games: Arc<GameNameResolver>,
@@ -563,6 +605,7 @@ async fn worker_loop(
         if cancel.is_cancelled() {
             return;
         }
+        let active_ids = shared.claimable_config_ids();
         match store.claim_next(&active_ids, Utc::now()) {
             Ok(Some(job)) => {
                 if process_job(
@@ -694,6 +737,9 @@ async fn process_job(
         remote_file_id: job.remote_file_id.clone(),
     };
     shared.set_upload_progress(job.id, 0, total_size);
+    if let Err(err) = store.set_bytes_total(job.id, total_size) {
+        tracing::warn!(error = %err, job = job.id, "record upload size");
+    }
     let progress_shared = Arc::clone(shared);
     let progress_job_id = job.id;
     let progress: DriveUploadProgress = Arc::new(move |bytes_uploaded, bytes_total| {
@@ -702,14 +748,14 @@ async fn process_job(
     let result = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = store.mark_retry(job, "upload interrupted by application shutdown", Utc::now() + ChronoDuration::minutes(1));
+            shared.remove_upload_progress(job.id);
             return true;
         }
         result = provider.upload(&request, progress) => result,
     };
 
-    match result {
+    let keep_worker = match result {
         Ok(uploaded) => {
-            shared.set_upload_progress(job.id, total_size, total_size);
             if let Err(err) = store.mark_success(job, &uploaded.remote_file_id) {
                 tracing::error!(error = %err, "record upload success");
                 shared.set_error(
@@ -718,10 +764,7 @@ async fn process_job(
                 );
             } else {
                 tracing::info!(path = %job.relative_path, config = %job.config_id, "uploaded");
-                shared.clear_error_with_prefix(
-                    &job.config_id,
-                    "Google Drive needs to be reconnected:",
-                );
+                clear_drive_error(shared, &job.config_id);
             }
             false
         }
@@ -732,22 +775,126 @@ async fn process_job(
             false
         }
         Err(DriveError::AuthRequired(message)) => {
-            let next = Utc::now() + ChronoDuration::minutes(10);
+            let next = Utc::now() + ChronoDuration::hours(1);
             let _ = store.mark_retry(job, &message, next);
-            shared.set_error(
+            shared.set_auth_required(
                 &job.config_id,
                 format!("Google Drive needs to be reconnected: {message}"),
             );
-            tracing::warn!(path = %job.local_path, error = %message, "upload requires authorization");
+            tracing::warn!(path = %job.local_path, error = %message, "upload requires reauthorization");
+            false
+        }
+        Err(DriveError::RateLimited {
+            message,
+            retry_after,
+            daily,
+        }) => {
+            let delay = if daily {
+                daily_limit_delay()
+            } else {
+                retry_after
+                    .map(chrono_from_std)
+                    .unwrap_or_else(|| retry_delay(job.attempts))
+            };
+            let next = Utc::now() + delay;
+            let _ = store.mark_retry(job, &message, next);
+            shared.set_cooldown(&job.config_id, chrono_to_std(delay));
+            shared.set_error(&job.config_id, message.clone());
+            tracing::warn!(
+                path = %job.local_path,
+                attempt = job.attempts,
+                next = %next,
+                daily,
+                error = %message,
+                "Google Drive rate limited the upload; will retry"
+            );
+            false
+        }
+        Err(DriveError::QuotaExceeded(message)) => {
+            let delay = ChronoDuration::minutes(15);
+            let next = Utc::now() + delay;
+            let _ = store.mark_retry(job, &message, next);
+            shared.set_cooldown(&job.config_id, chrono_to_std(delay));
+            shared.set_error(&job.config_id, message.clone());
+            tracing::warn!(
+                path = %job.local_path,
+                next = %next,
+                error = %message,
+                "Google Drive storage is full; upload paused"
+            );
+            false
+        }
+        Err(DriveError::Config(message)) => {
+            let delay = ChronoDuration::hours(1);
+            let next = Utc::now() + delay;
+            let _ = store.mark_retry(job, &message, next);
+            shared.set_cooldown(&job.config_id, chrono_to_std(delay));
+            shared.set_error(&job.config_id, message.clone());
+            tracing::warn!(path = %job.local_path, error = %message, "Google Drive configuration error");
+            false
+        }
+        Err(DriveError::Blocked(message)) => {
+            let delay = ChronoDuration::hours(1);
+            let next = Utc::now() + delay;
+            let _ = store.mark_retry(job, &message, next);
+            shared.set_cooldown(&job.config_id, chrono_to_std(delay));
+            shared.set_error(&job.config_id, message.clone());
+            tracing::warn!(path = %job.local_path, error = %message, "Google Drive access blocked");
             false
         }
         Err(DriveError::Transient(message)) => {
-            let next = Utc::now() + retry_delay(job.attempts);
+            let delay = retry_delay(job.attempts);
+            let next = Utc::now() + delay;
             let _ = store.mark_retry(job, &message, next);
+            shared.set_cooldown(&job.config_id, chrono_to_std(delay));
             tracing::warn!(path = %job.local_path, attempt = job.attempts, next = %next, error = %message, "upload failed; will retry");
             false
         }
+    };
+    shared.remove_upload_progress(job.id);
+    keep_worker
+}
+
+fn clear_drive_error(shared: &Shared, config_id: &str) {
+    for prefix in [
+        "Google Drive needs to be reconnected:",
+        "Google Drive storage is full:",
+        "Google Drive rate limit",
+        "Google Drive daily upload quota",
+        "Google Drive is temporarily",
+        "Google Drive rejected the",
+        "Google Drive permission",
+        "Google Drive API is not",
+        "Google Drive access is blocked",
+        "Google OAuth client configuration is invalid",
+    ] {
+        shared.clear_error_with_prefix(config_id, prefix);
     }
+}
+
+fn chrono_from_std(duration: Duration) -> ChronoDuration {
+    ChronoDuration::from_std(duration).unwrap_or_else(|_| ChronoDuration::seconds(60))
+}
+
+fn chrono_to_std(duration: ChronoDuration) -> Duration {
+    duration.to_std().unwrap_or(Duration::from_secs(60))
+}
+
+fn daily_limit_delay() -> ChronoDuration {
+    let now = Utc::now();
+    let today_reset = now
+        .date_naive()
+        .and_hms_opt(8, 0, 0)
+        .expect("valid time")
+        .and_utc();
+    let next_reset = if now < today_reset {
+        today_reset
+    } else {
+        today_reset + ChronoDuration::days(1)
+    };
+    next_reset
+        .signed_duration_since(now)
+        .max(ChronoDuration::minutes(1))
 }
 
 fn retry_delay(attempts: i64) -> ChronoDuration {
@@ -766,6 +913,35 @@ fn retry_delay(attempts: i64) -> ChronoDuration {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn shared_state_gates_claiming_on_auth_and_cooldowns() {
+        let shared = Shared::new();
+        {
+            let mut info = shared.info.lock().unwrap();
+            info.auth_ready.insert("a".into());
+            info.auth_ready.insert("b".into());
+        }
+        assert_eq!(shared.claimable_config_ids(), vec!["a", "b"]);
+
+        shared.set_cooldown("a", Duration::from_secs(60));
+        assert_eq!(shared.claimable_config_ids(), vec!["b"]);
+        shared.clear_cooldown("a");
+        assert_eq!(shared.claimable_config_ids(), vec!["a", "b"]);
+
+        shared.set_auth_required("a", "reconnect".into());
+        assert_eq!(shared.claimable_config_ids(), vec!["b"]);
+        assert_eq!(
+            shared
+                .info
+                .lock()
+                .unwrap()
+                .errors
+                .get("a")
+                .map(String::as_str),
+            Some("reconnect")
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watcher_queues_a_new_nested_image() {

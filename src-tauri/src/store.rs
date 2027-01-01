@@ -49,6 +49,7 @@ pub struct UploadRecord {
     pub attempts: i64,
     pub last_error: Option<String>,
     pub updated_at: DateTime<Utc>,
+    pub bytes_total: u64,
 }
 
 pub struct UploadStore {
@@ -78,6 +79,7 @@ impl UploadStore {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '',
+                bytes_total INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 UNIQUE(config_id, relative_path)
@@ -87,6 +89,11 @@ impl UploadStore {
             "#,
         )
         .context("initialize upload database")?;
+        // Existing databases predate bytes_total; ignore the duplicate-column error.
+        let _ = conn.execute(
+            "ALTER TABLE uploads ADD COLUMN bytes_total INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -222,6 +229,15 @@ impl UploadStore {
         Ok(Some(job))
     }
 
+    pub fn set_bytes_total(&self, job_id: i64, bytes_total: u64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE uploads SET bytes_total = ?1 WHERE id = ?2",
+            params![bytes_total as i64, job_id],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_success(&self, job: &Job, remote_file_id: &str) -> Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -324,7 +340,7 @@ impl UploadStore {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, config_id, relative_path, state, attempts, last_error, updated_at
+            SELECT id, config_id, relative_path, state, attempts, last_error, updated_at, bytes_total
             FROM uploads
             ORDER BY CASE state
                 WHEN 'uploading' THEN 0
@@ -349,6 +365,7 @@ impl UploadStore {
                 last_error: if error.is_empty() { None } else { Some(error) },
                 updated_at: DateTime::from_timestamp(updated, 0)
                     .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                bytes_total: row.get::<_, i64>(7)?.max(0) as u64,
             })
         })?;
         let mut records = Vec::new();

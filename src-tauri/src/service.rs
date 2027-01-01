@@ -147,6 +147,8 @@ impl Service {
         let http = Client::builder()
             .user_agent(format!("ScreenshotUploader/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(600))
             .build()
             .context("create HTTP client")?;
         let steam_cache_path = paths.data_dir.join("steam_games.json");
@@ -584,7 +586,11 @@ impl Service {
                 });
             let live = live_progress.get(&record.id).copied().unwrap_or_default();
             let mut bytes_uploaded = live.bytes_uploaded;
-            let bytes_total = live.bytes_total;
+            let bytes_total = if live.bytes_total > 0 {
+                live.bytes_total
+            } else {
+                record.bytes_total
+            };
             if record.state == "uploaded" {
                 bytes_uploaded = bytes_total;
             }
@@ -665,12 +671,16 @@ impl Service {
             store.delete(id)?;
         }
         self.uploads.delete_config(id)?;
+        if let Err(err) = self.credentials.delete(id) {
+            tracing::warn!(config = %id, error = %err, "remove stored Google credentials");
+        }
         self.reload().await
     }
 
     pub async fn retry_config(&self, id: &str) -> Result<()> {
         self.uploads.retry_config(id)?;
-        self.reload().await
+        self.engine.clear_cooldown(id);
+        Ok(())
     }
 
     pub async fn set_steam_enabled(&self, enabled: bool) -> Result<()> {

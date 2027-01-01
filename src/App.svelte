@@ -113,7 +113,7 @@
     void initialize();
     pollTimer = window.setInterval(() => {
       if (!connecting) void refresh(true);
-    }, 1500);
+    }, 3000);
     updateStartupTimer = window.setTimeout(() => {
       if (!connecting) void checkUpdates(true);
     }, 1500);

@@ -1,11 +1,12 @@
 use std::time::Duration;
 
 use base64::Engine as _;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 use uuid::Uuid;
 
@@ -16,6 +17,7 @@ pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+const CALLBACK_HEADER_LIMIT: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
@@ -23,6 +25,8 @@ pub enum OAuthError {
     AuthRequired(String),
     #[error("{0}")]
     Transient(String),
+    #[error("{0}")]
+    ClientConfig(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,40 +82,93 @@ pub async fn authorize(
     open::that(url.as_str())
         .map_err(|err| OAuthError::Transient(format!("open the system browser: {err}")))?;
 
-    let code = tokio::time::timeout(CALLBACK_TIMEOUT, wait_for_callback(listener, &state))
-        .await
-        .map_err(|_| {
-            OAuthError::Transient("timed out waiting for Google sign-in in the browser".into())
-        })??;
+    let (code, mut callback_stream) =
+        tokio::time::timeout(CALLBACK_TIMEOUT, wait_for_callback(listener, &state))
+            .await
+            .map_err(|_| {
+                OAuthError::Transient("timed out waiting for Google sign-in in the browser".into())
+            })??;
 
-    let token = exchange_code(http, client, &code, &verifier, &redirect_uri).await?;
-    if token.refresh_token.is_empty() {
-        return Err(OAuthError::AuthRequired(
-            "Google did not return a refresh token; remove the app's access at myaccount.google.com/permissions and try again".into(),
-        ));
-    }
+    let token = match exchange_code(http, client, &code, &verifier, &redirect_uri).await {
+        Ok(token) if !token.refresh_token.is_empty() => token,
+        Ok(_) => {
+            let message = "Google did not return a refresh token; remove the app's access at myaccount.google.com/permissions and try again";
+            let _ = write_http_response(
+                &mut callback_stream,
+                400,
+                "Screenshot Uploader could not connect",
+                &format!("{message}. You can close this tab and try again."),
+            )
+            .await;
+            return Err(OAuthError::AuthRequired(message.into()));
+        }
+        Err(err) => {
+            let _ = write_http_response(
+                &mut callback_stream,
+                400,
+                "Screenshot Uploader could not connect",
+                &format!("{} You can close this tab and try again.", err),
+            )
+            .await;
+            return Err(err);
+        }
+    };
+    let _ = write_http_response(
+        &mut callback_stream,
+        200,
+        "Screenshot Uploader connected",
+        "You can close this tab and return to the application.",
+    )
+    .await;
     Ok(token)
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if buffer.len() > CALLBACK_HEADER_LIMIT {
+            return None;
+        }
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&buffer).into_owned());
+        }
+    }
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left_byte, right_byte) in left.iter().zip(right) {
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
 }
 
 async fn wait_for_callback(
     listener: TcpListener,
     expected_state: &str,
-) -> Result<String, OAuthError> {
+) -> Result<(String, TcpStream), OAuthError> {
     loop {
         let (mut stream, _) = listener
             .accept()
             .await
             .map_err(|err| OAuthError::Transient(format!("accept OAuth callback: {err}")))?;
-        let mut buffer = vec![0u8; 16 * 1024];
-        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
-            .await
-            .ok()
-            .and_then(|result| result.ok())
-            .unwrap_or(0);
-        if read == 0 {
+        let Some(request) = read_http_request(&mut stream).await else {
             continue;
-        }
-        let request = String::from_utf8_lossy(&buffer[..read]);
+        };
         let target = request
             .lines()
             .next()
@@ -147,7 +204,10 @@ async fn wait_for_callback(
             }
         }
 
-        if state.as_deref() != Some(expected_state) {
+        if !state
+            .as_deref()
+            .is_some_and(|state| constant_time_eq(state, expected_state))
+        {
             let _ = write_http_response(
                 &mut stream,
                 400,
@@ -181,14 +241,7 @@ async fn wait_for_callback(
             ));
         };
 
-        let _ = write_http_response(
-            &mut stream,
-            200,
-            "Screenshot Uploader connected",
-            "You can close this tab and return to the application.",
-        )
-        .await;
-        return Ok(code);
+        return Ok((code, stream));
     }
 }
 
@@ -305,11 +358,7 @@ async fn parse_token_response(
         } else {
             format!("Google token endpoint returned {code}: {description}")
         };
-        return if status.is_client_error() {
-            Err(OAuthError::AuthRequired(text))
-        } else {
-            Err(OAuthError::Transient(text))
-        };
+        return Err(classify_token_error(status, &code, text));
     }
     let parsed: TokenResponse = serde_json::from_slice(&bytes)
         .map_err(|err| OAuthError::Transient(format!("decode Google token response: {err}")))?;
@@ -319,4 +368,54 @@ async fn parse_token_response(
         parsed.expires_in,
         previous_refresh_token,
     ))
+}
+
+fn classify_token_error(status: StatusCode, code: &str, text: String) -> OAuthError {
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return OAuthError::Transient(text);
+    }
+    match code.to_ascii_lowercase().as_str() {
+        "invalid_grant" => OAuthError::AuthRequired(text),
+        "invalid_client"
+        | "unauthorized_client"
+        | "invalid_request"
+        | "invalid_scope"
+        | "unsupported_grant_type" => OAuthError::ClientConfig(format!(
+            "Google OAuth client configuration is invalid: {text}"
+        )),
+        _ if status.is_client_error() => OAuthError::AuthRequired(text),
+        _ => OAuthError::Transient(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_token_endpoint_errors() {
+        assert!(matches!(
+            classify_token_error(StatusCode::BAD_REQUEST, "invalid_grant", "bad".into()),
+            OAuthError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_token_error(StatusCode::BAD_REQUEST, "invalid_client", "bad".into()),
+            OAuthError::ClientConfig(_)
+        ));
+        assert!(matches!(
+            classify_token_error(StatusCode::TOO_MANY_REQUESTS, "", "slow".into()),
+            OAuthError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_token_error(StatusCode::SERVICE_UNAVAILABLE, "", "down".into()),
+            OAuthError::Transient(_)
+        ));
+    }
+
+    #[test]
+    fn compares_state_in_constant_time() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
 }
