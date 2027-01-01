@@ -123,6 +123,8 @@ Completed:
 - Existing config/token compatibility; schema v2 migration adds Steam settings.
 - Unit/integration tests, Clippy clean, Svelte check clean.
 - Windows debug and release builds verified.
+- Windows NSIS installer support: per-user install, Start Menu shortcut, WebView2 bootstrapper, uninstall registration, GUI-subsystem release executable, build script copies `Screenshot-Uploader-Setup.exe` and portable exe to `build/`.
+- Installer bundle built and inspected (4.08 MiB, unsigned test build with dummy credentials removed afterward).
 - Build-time OAuth injection verified with test credentials.
 - Isolated smoke tests for empty state, folder status, watcher discovery, embedded OAuth source, and real Steam account/path discovery.
 
@@ -130,7 +132,7 @@ Follow-up:
 
 1. Live Google OAuth/Drive test with real credentials and a test account.
 2. Cross-platform CI for Windows, macOS, Linux; verify tray/keychain/autostart differences.
-3. Tauri installer bundles (`cargo tauri build`) and signing/notarization.
+3. Windows code signing, auto-updaters, and macOS/Linux installer bundles with notarization.
 4. Optional Drive folder picker.
 5. Provider abstraction expansion beyond Google Drive.
 6. Per-file progress and richer activity history.
@@ -142,6 +144,7 @@ npm run check
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run bundle:windows   # checked-in CLI via package.json; requires NSIS on Windows
 ```
 
 Release build:

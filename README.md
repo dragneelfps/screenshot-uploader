@@ -38,7 +38,7 @@ The previous Go/Fyne implementation is preserved in Git history (commit `820d84b
 
 - Rust 1.92 or newer with the MSVC toolchain on Windows.
 - Node.js 22 and npm.
-- Windows: Microsoft C++ Build Tools and WebView2 (included with current Windows releases).
+- Windows: Microsoft C++ Build Tools, WebView2 (included with current Windows releases), and NSIS 3.13 for the installer (`winget install NSIS.NSIS`). The build script finds NSIS in its standard install locations and Tauri can also download its tools on first use.
 - macOS: Xcode Command Line Tools.
 - Linux: WebKitGTK 4.1, GTK 3, appindicator, librsvg, and related Tauri development packages. On Debian/Ubuntu:
 
@@ -76,7 +76,38 @@ export SU_GOOGLE_CLIENT_SECRET="your-client-secret"
 bash scripts/build.sh
 ```
 
-The build script compiles the Svelte frontend, embeds it into the Tauri binary, and compiles Rust with the OAuth values captured by `option_env!`. Output defaults to `build/screenshot-uploader.exe` on Windows.
+The build script compiles the Svelte frontend, embeds it into the Tauri binary, and compiles Rust with the OAuth values captured by `option_env!`.
+
+### Windows installer
+
+On Windows the default build produces both:
+
+- `build/Screenshot-Uploader-Setup.exe` — NSIS installer
+- `build/screenshot-uploader.exe` — portable executable
+
+The installer is per-user and does not require administrator access. It installs the GUI-subsystem application, adds a Start Menu shortcut, registers an uninstaller in **Apps & features**, and installs the WebView2 bootstrapper only if the runtime is missing. `allowDowngrades` is disabled.
+
+For a portable-only build:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -PortableOnly
+```
+
+To build the bundle directly:
+
+```powershell
+npm run bundle:windows
+```
+
+Custom output paths:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
+  -Output "build\screenshot-uploader.exe" `
+  -InstallerOutput "build\Screenshot-Uploader-Setup.exe"
+```
+
+The first installer build may download NSIS tools/plugins into Tauri's cache. Installers are currently **unsigned**, so Windows SmartScreen may warn until code signing is configured. Silent install is supported with `Screenshot-Uploader-Setup.exe /S`.
 
 The app requests only:
 
@@ -210,7 +241,7 @@ Local deletions and renames are not propagated to Drive. Changed content updates
 - Svelte/TypeScript: `npm run check`.
 - Rust: 29 unit/integration tests covering configuration migration and validation, credential fallback, OAuth credential precedence, token format compatibility, Drive error classification, file filters and hashing, queue lifecycle/recovery, recursive runtime watching of a new nested image, and Steam account/VDF/library/game-name/path handling.
 - Clippy is clean with warnings denied.
-- Release build script verified with test OAuth credentials embedded in the binary.
+- Release build script and Windows NSIS installer verified with test OAuth credentials embedded in the binary. The test installer was removed afterward.
 
 Live Google Drive authorization and uploads still require manual verification with a real OAuth client and test account.
 
@@ -222,12 +253,13 @@ Implemented in this migration:
 - Bundled OAuth client, per-user keychain tokens, Drive upload and retries.
 - Recursive watching, reconciliation, persistent queue, launch at login, single instance.
 - One-click Steam Screenshots integration with account/auto-discovery and per-game Drive folders.
+- Windows NSIS installer with per-user installation, Start Menu shortcut, uninstall entry, and WebView2 bootstrap.
 - Compatibility with the existing config and queue formats; schema v2 adds Steam settings.
 
 Not yet implemented:
 
 - Live Google Drive end-to-end verification with real credentials.
-- Native installers, auto-updates, Windows signing, and macOS notarization/universal binaries.
+- Auto-updates, Windows code signing, and macOS/Linux installers plus notarization/universal binaries.
 - Linux and macOS build/runtime validation (only Windows has been exercised).
 - Google Drive folder picker for arbitrary existing folders.
 - Remote deletion/rename synchronization or bidirectional sync.

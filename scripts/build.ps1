@@ -1,7 +1,9 @@
 param(
     [string]$ClientID = $env:SU_GOOGLE_CLIENT_ID,
     [string]$ClientSecret = $env:SU_GOOGLE_CLIENT_SECRET,
-    [string]$Output = "build/screenshot-uploader.exe"
+    [string]$Output = "build/screenshot-uploader.exe",
+    [string]$InstallerOutput = "build/Screenshot-Uploader-Setup.exe",
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,6 +13,20 @@ if ([string]::IsNullOrWhiteSpace($ClientID) -or [string]::IsNullOrWhiteSpace($Cl
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+
+function Resolve-OutputPath([string]$value, [string]$base) {
+    if ([System.IO.Path]::IsPathRooted($value)) { return $value }
+    return Join-Path $base $value
+}
+
+function Copy-BuildOutput([string]$source, [string]$destination) {
+    $directory = Split-Path -Parent $destination
+    if ($directory) {
+        New-Item -ItemType Directory -Force $directory | Out-Null
+    }
+    Copy-Item $source $destination -Force
+}
+
 Push-Location $root
 try {
     if (-not (Test-Path "node_modules")) {
@@ -26,22 +42,47 @@ try {
     $env:SU_GOOGLE_CLIENT_ID = $ClientID
     $env:SU_GOOGLE_CLIENT_SECRET = $ClientSecret
 
-    Write-Host "Building Rust/Tauri application with the bundled Google OAuth client..."
-    Push-Location "src-tauri"
-    try {
-        cargo build --release --features custom-protocol
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-    } finally {
-        Pop-Location
+    if (-not $PortableOnly -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+        foreach ($nsisDir in @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS", "$env:LOCALAPPDATA\Programs\NSIS")) {
+            if ($nsisDir -and (Test-Path (Join-Path $nsisDir "makensis.exe"))) {
+                $env:PATH = "$nsisDir;$env:PATH"
+                break
+            }
+        }
     }
 
-    $outputPath = if ([System.IO.Path]::IsPathRooted($Output)) { $Output } else { Join-Path $root $Output }
-    $outputDir = Split-Path -Parent $outputPath
-    if ($outputDir) {
-        New-Item -ItemType Directory -Force $outputDir | Out-Null
+    if ($PortableOnly) {
+        Write-Host "Building portable Rust/Tauri executable with the bundled Google OAuth client..."
+        Push-Location "src-tauri"
+        try {
+            cargo build --release --features custom-protocol
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+        } finally {
+            Pop-Location
+        }
+        $outputPath = Resolve-OutputPath $Output $root
+        Copy-BuildOutput "src-tauri/target/release/screenshot-uploader.exe" $outputPath
+        Write-Host "Portable build complete: $outputPath"
+    } else {
+        Write-Host "Building Windows NSIS installer with the bundled Google OAuth client..."
+        npm.cmd run bundle:windows
+        if ($LASTEXITCODE -ne 0) { throw "Tauri installer build failed" }
+
+        $outputPath = Resolve-OutputPath $Output $root
+        Copy-BuildOutput "src-tauri/target/release/screenshot-uploader.exe" $outputPath
+
+        $bundleDir = Join-Path $root "src-tauri/target/release/bundle/nsis"
+        $installer = Get-ChildItem $bundleDir -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if (-not $installer) {
+            throw "NSIS installer was not found under $bundleDir"
+        }
+        $installerPath = Resolve-OutputPath $InstallerOutput $root
+        Copy-BuildOutput $installer.FullName $installerPath
+        Write-Host "Portable build complete: $outputPath"
+        Write-Host "Windows installer complete: $installerPath"
     }
-    Copy-Item "src-tauri/target/release/screenshot-uploader.exe" $outputPath -Force
-    Write-Host "Build complete: $outputPath"
 } finally {
     Pop-Location
 }

@@ -6,13 +6,15 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
-    "check": "svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "bundle:windows": "tauri build --bundles nsis --ci"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tauri-apps/cli": "^2.13.1",
     "@tsconfig/svelte": "^5.0.9",
     "svelte": "^5.64.0",
     "svelte-check": "^4.8.2",
