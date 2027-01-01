@@ -1,3 +1,5 @@
+export type AppView = "overview" | "activity" | "gallery" | "sources" | "settings";
+
 export interface Config {
   id: string;
   name: string;
@@ -110,6 +112,27 @@ export interface UploadActivity {
   attempts: number;
   error: string | null;
   updatedAt: string;
+}
+
+export interface GalleryItem {
+  jobId: number;
+  configId: string;
+  configName: string;
+  title: string;
+  fileName: string;
+  relativePath: string;
+  isSteam: boolean;
+  isNvidia: boolean;
+  state: string;
+  bytesTotal: number;
+  width: number | null;
+  height: number | null;
+  imageCreatedAt: string;
+  imageModifiedAt: string | null;
+  uploadedAt: string;
+  destination: string;
+  remoteFileId: string | null;
+  error: string | null;
 }
 
 export interface AppStatus {

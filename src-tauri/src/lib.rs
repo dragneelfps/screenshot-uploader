@@ -4,6 +4,7 @@ mod credentials;
 mod drive;
 mod engine;
 mod files;
+mod gallery;
 mod logging;
 mod nvidia;
 mod oauth;
@@ -22,9 +23,10 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WindowEvent};
 
 use crate::commands::{
-    WindowState, add_config, check_for_updates, connect_config, delete_config, disconnect_config,
-    get_autostart, get_status, open_drive_folder, open_log, open_release_page, pick_folder,
-    quit_app, retry_config, revoke_account, set_autostart, set_enabled, set_nvidia_account,
+    WindowState, add_config, check_for_updates, connect_config, copy_gallery_link, delete_config,
+    disconnect_config, get_autostart, get_gallery, get_status, open_drive_folder,
+    open_gallery_file, open_gallery_in_drive, open_log, open_release_page, pick_folder, quit_app,
+    retry_config, revoke_account, set_autostart, set_enabled, set_nvidia_account,
     set_nvidia_enabled, set_nvidia_gallery_root, set_steam_account, set_steam_enabled,
     set_steam_user, show_main_window, update_config,
 };
@@ -81,10 +83,21 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
+        .register_asynchronous_uri_scheme_protocol("gallery", |ctx, request, responder| {
+            let service = ctx.app_handle().state::<Arc<Service>>().inner().clone();
+            let uri = request.uri().clone();
+            std::thread::spawn(move || {
+                responder.respond(gallery::asset_response(&service, &uri));
+            });
+        })
         .manage(service.clone())
         .manage(WindowState::default())
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_gallery,
+            open_gallery_file,
+            open_gallery_in_drive,
+            copy_gallery_link,
             add_config,
             update_config,
             set_enabled,

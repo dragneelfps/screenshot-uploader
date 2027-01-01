@@ -5,7 +5,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::config::{Config, ConfigInput};
-use crate::service::{AppStatus, ConnectOutcome, Service};
+use crate::service::{AppStatus, ConnectOutcome, GalleryItem, Service};
 use crate::updates::UpdateStatus;
 
 #[derive(Default)]
@@ -29,6 +29,30 @@ fn text_error(err: impl std::fmt::Display) -> String {
 #[tauri::command]
 pub fn get_status(service: State<'_, Arc<Service>>) -> Result<AppStatus, String> {
     service.status().map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn get_gallery(service: State<'_, Arc<Service>>) -> Result<Vec<GalleryItem>, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.gallery())
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub fn open_gallery_file(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
+    service.open_gallery_file(job_id).map_err(text_error)
+}
+
+#[tauri::command]
+pub fn open_gallery_in_drive(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
+    service.open_gallery_in_drive(job_id).map_err(text_error)
+}
+
+#[tauri::command]
+pub fn copy_gallery_link(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
+    service.copy_gallery_link(job_id).map_err(text_error)
 }
 
 #[tauri::command]

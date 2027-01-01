@@ -1,0 +1,686 @@
+<script lang="ts">
+  import type { GalleryItem } from "./types";
+  import Icon from "./Icon.svelte";
+  import { formatBytes, fullDateTime, galleryImageUrl } from "./ui";
+
+  let {
+    items,
+    loading,
+    error,
+    onRefresh,
+    onOpenDrive,
+    onOpenFile,
+    onCopyLink,
+    onAddSource,
+  }: {
+    items: GalleryItem[] | null;
+    loading: boolean;
+    error: string | null;
+    onRefresh: () => void;
+    onOpenDrive: (item: GalleryItem) => void;
+    onOpenFile: (item: GalleryItem) => void;
+    onCopyLink: (item: GalleryItem) => void;
+    onAddSource: () => void;
+  } = $props();
+
+  type GalleryMode = "timeline" | "grid";
+  type GalleryFilter = "all" | "steam" | "nvidia" | "folder";
+  type SortOrder = "newest" | "oldest";
+  type StateTone = "green" | "blue" | "amber" | "red" | "neutral";
+  type DayStatus = { ok: boolean; label: string; icon: "check" | "clock" | "alert" };
+  type TimelineGroup = {
+    key: string;
+    kicker: string;
+    title: string;
+    items: GalleryItem[];
+    featured: GalleryItem | null;
+    rest: GalleryItem[];
+    status: DayStatus;
+    today: boolean;
+  };
+
+  const PAGE_SIZE = 30;
+  const VIEW_STORAGE_KEY = "screenshot-uploader.gallery-view";
+  const FILTERS: { id: GalleryFilter; label: string }[] = [
+    { id: "all", label: "All screenshots" },
+    { id: "steam", label: "Steam" },
+    { id: "nvidia", label: "NVIDIA" },
+    { id: "folder", label: "Folders" },
+  ];
+
+  function storedViewMode(): GalleryMode {
+    try {
+      return window.localStorage.getItem(VIEW_STORAGE_KEY) === "grid" ? "grid" : "timeline";
+    } catch {
+      return "timeline";
+    }
+  }
+
+  let viewMode = $state<GalleryMode>(storedViewMode());
+  let filter = $state<GalleryFilter>("all");
+  let query = $state("");
+  let sortOrder = $state<SortOrder>("newest");
+  let visibleLimit = $state(PAGE_SIZE);
+  let selectedId = $state<number | null>(null);
+  let failedImages = $state<Record<number, boolean>>({});
+
+  let allItems = $derived(items ?? []);
+
+  function matchesFilter(item: GalleryItem, value: GalleryFilter): boolean {
+    switch (value) {
+      case "steam":
+        return item.isSteam;
+      case "nvidia":
+        return item.isNvidia;
+      case "folder":
+        return !item.isSteam && !item.isNvidia;
+      case "all":
+      default:
+        return true;
+    }
+  }
+
+  function createdTime(item: GalleryItem): number {
+    const value = Date.parse(item.imageCreatedAt);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  let counts = $derived.by(() => {
+    const result: Record<GalleryFilter, number> = { all: 0, steam: 0, nvidia: 0, folder: 0 };
+    for (const item of allItems) {
+      result.all += 1;
+      if (item.isSteam) result.steam += 1;
+      else if (item.isNvidia) result.nvidia += 1;
+      else result.folder += 1;
+    }
+    return result;
+  });
+
+  let filtered = $derived.by(() => {
+    const search = query.trim().toLowerCase();
+    const list = allItems.filter((item) => {
+      if (!matchesFilter(item, filter)) return false;
+      if (!search) return true;
+      const haystack = `${item.fileName} ${item.title} ${item.configName} ${item.relativePath} ${item.destination}`;
+      return haystack.toLowerCase().includes(search);
+    });
+    return list.sort((left, right) => {
+      const delta = createdTime(right) - createdTime(left);
+      if (delta !== 0) return sortOrder === "newest" ? delta : -delta;
+      return sortOrder === "newest" ? right.jobId - left.jobId : left.jobId - right.jobId;
+    });
+  });
+
+  let visibleItems = $derived(filtered.slice(0, visibleLimit));
+
+  let effectiveSelectedId = $derived(
+    selectedId !== null && filtered.some((item) => item.jobId === selectedId)
+      ? selectedId
+      : (filtered[0]?.jobId ?? null),
+  );
+
+  let selectedItem = $derived(
+    filtered.find((item) => item.jobId === effectiveSelectedId) ?? null,
+  );
+
+  let selectedPosition = $derived(
+    selectedItem ? filtered.findIndex((item) => item.jobId === selectedItem?.jobId) + 1 : 0,
+  );
+
+  function dayKey(date: Date): string {
+    return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+  }
+
+  function localDayNumber(date: Date): number {
+    return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000);
+  }
+
+  function isValidDate(date: Date): boolean {
+    return !Number.isNaN(date.getTime());
+  }
+
+  function dateFromIso(iso: string): Date {
+    return new Date(iso);
+  }
+
+  function formatKicker(date: Date, now: Date): string {
+    const options: Intl.DateTimeFormatOptions =
+      date.getFullYear() === now.getFullYear()
+        ? { month: "short", day: "numeric" }
+        : { month: "short", day: "numeric", year: "numeric" };
+    return new Intl.DateTimeFormat(undefined, options).format(date);
+  }
+
+  function dayTitle(date: Date, now: Date): string {
+    const difference = localDayNumber(now) - localDayNumber(date);
+    if (difference === 0) return "Today";
+    if (difference === 1) return "Yesterday";
+    return new Intl.DateTimeFormat(undefined, { weekday: "long" }).format(date);
+  }
+
+  function groupStatus(groupItems: GalleryItem[]): DayStatus {
+    if (groupItems.every((item) => item.state === "uploaded")) {
+      return { ok: true, label: "All backed up", icon: "check" };
+    }
+    if (groupItems.some((item) => item.state === "failed" || item.state === "canceled")) {
+      return { ok: false, label: "Needs attention", icon: "alert" };
+    }
+    if (groupItems.some((item) => item.state === "uploading")) {
+      return { ok: false, label: "Uploading…", icon: "clock" };
+    }
+    return { ok: false, label: "Pending upload", icon: "clock" };
+  }
+
+  let timelineGroups = $derived.by((): TimelineGroup[] => {
+    const map = new Map<string, GalleryItem[]>();
+    for (const item of visibleItems) {
+      const date = dateFromIso(item.imageCreatedAt);
+      const safeDate = isValidDate(date) ? date : new Date(0);
+      const key = dayKey(safeDate);
+      const existing = map.get(key);
+      if (existing) existing.push(item);
+      else map.set(key, [item]);
+    }
+    const now = new Date();
+    const groups: TimelineGroup[] = [];
+    for (const [key, groupItems] of map) {
+      const date = dateFromIso(groupItems[0].imageCreatedAt);
+      const safeDate = isValidDate(date) ? date : new Date(0);
+      const hasFeature = groupItems.length >= 3;
+      groups.push({
+        key,
+        kicker: formatKicker(safeDate, now),
+        title: dayTitle(safeDate, now),
+        items: groupItems,
+        featured: hasFeature ? groupItems[0] : null,
+        rest: hasFeature ? groupItems.slice(1) : groupItems,
+        status: groupStatus(groupItems),
+        today: localDayNumber(now) - localDayNumber(safeDate) === 0,
+      });
+    }
+    return groups;
+  });
+
+  function preserveSelection() {
+    selectedId = effectiveSelectedId;
+  }
+
+  function selectFilter(next: GalleryFilter) {
+    if (filter === next) return;
+    preserveSelection();
+    filter = next;
+    visibleLimit = PAGE_SIZE;
+  }
+
+  function handleQueryInput(event: Event) {
+    preserveSelection();
+    query = (event.currentTarget as HTMLInputElement).value;
+    visibleLimit = PAGE_SIZE;
+  }
+
+  function clearQuery() {
+    preserveSelection();
+    query = "";
+    visibleLimit = PAGE_SIZE;
+  }
+
+  function toggleSort() {
+    preserveSelection();
+    sortOrder = sortOrder === "newest" ? "oldest" : "newest";
+    visibleLimit = PAGE_SIZE;
+  }
+
+  function setViewMode(next: GalleryMode) {
+    if (viewMode === next) return;
+    preserveSelection();
+    viewMode = next;
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, next);
+    } catch {
+      // The selected view still applies for this session.
+    }
+  }
+
+  function selectItem(jobId: number) {
+    selectedId = jobId;
+  }
+
+  function loadMore() {
+    visibleLimit += PAGE_SIZE;
+  }
+
+  function markImageFailed(jobId: number) {
+    failedImages = { ...failedImages, [jobId]: true };
+  }
+
+  function sourceIcon(item: GalleryItem): string {
+    return item.isSteam ? "gamepad" : item.isNvidia ? "camera" : "folder";
+  }
+
+  function sourceKind(item: GalleryItem): "steam" | "nvidia" | "folder" {
+    return item.isSteam ? "steam" : item.isNvidia ? "nvidia" : "folder";
+  }
+
+  function sourceTag(item: GalleryItem): string {
+    return item.isSteam ? "Steam" : item.isNvidia ? "NVIDIA" : "Folder";
+  }
+
+  function dimensions(item: GalleryItem): string {
+    return item.width && item.height ? `${item.width} × ${item.height}` : "";
+  }
+
+  function formatLabel(fileName: string): string {
+    const match = /\.([a-z0-9]+)$/i.exec(fileName);
+    return match ? match[1].toUpperCase() : "IMAGE";
+  }
+
+  function originalFolder(item: GalleryItem): string {
+    if (item.isSteam) return "Steam library";
+    if (item.isNvidia) return `${item.title} · NVIDIA gallery`;
+    return item.configName;
+  }
+
+  function stateMeta(state: string): { label: string; tone: StateTone; icon: string } {
+    switch (state) {
+      case "uploaded":
+        return { label: "Uploaded", tone: "green", icon: "check" };
+      case "uploading":
+        return { label: "Uploading", tone: "blue", icon: "clock" };
+      case "retry_wait":
+        return { label: "Retrying", tone: "amber", icon: "clock" };
+      case "failed":
+        return { label: "Failed", tone: "red", icon: "alert" };
+      case "canceled":
+        return { label: "Canceled", tone: "neutral", icon: "x" };
+      case "queued":
+      default:
+        return { label: "Queued", tone: "neutral", icon: "clock" };
+    }
+  }
+
+  function formatCapturedLong(iso: string): string {
+    const date = dateFromIso(iso);
+    if (!isValidDate(date)) return "";
+    const now = new Date();
+    const difference = localDayNumber(now) - localDayNumber(date);
+    const datePart =
+      difference === 0
+        ? "Today"
+        : difference === 1
+          ? "Yesterday"
+          : new Intl.DateTimeFormat(undefined, {
+              month: "short",
+              day: "numeric",
+              year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+            }).format(date);
+    const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(date);
+    return `${datePart}, ${time}`;
+  }
+
+  function captureBadge(iso: string): string {
+    const date = dateFromIso(iso);
+    if (!isValidDate(date)) return "";
+    const now = new Date();
+    const delta = Math.max(0, now.getTime() - date.getTime());
+    const hour = 3_600_000;
+    const day = 86_400_000;
+    if (delta < 60_000) return "just now";
+    if (delta < hour) return `${Math.floor(delta / 60_000)} min ago`;
+    if (delta < day) return `${Math.floor(delta / hour)} hr ago`;
+    const difference = localDayNumber(now) - localDayNumber(date);
+    if (difference === 1) return "Yesterday";
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+    }).format(date);
+  }
+</script>
+
+{#snippet media(item: GalleryItem)}
+  {#if failedImages[item.jobId]}
+    <span class="gallery-image-fallback {sourceKind(item)}">
+      <Icon name={sourceIcon(item)} size={28} />
+      <span>Preview unavailable</span>
+    </span>
+  {:else}
+    <img
+      src={galleryImageUrl(item)}
+      alt={`${item.title} — ${item.fileName}`}
+      loading="lazy"
+      decoding="async"
+      draggable="false"
+      onerror={() => markImageFailed(item.jobId)}
+    />
+  {/if}
+{/snippet}
+
+{#if loading && items === null}
+  <section class="panel gallery-state" aria-live="polite">
+    <span class="spinner large"></span>
+    <strong>Loading screenshots…</strong>
+    <p>Reading your gallery and image capture dates.</p>
+  </section>
+{:else if error && items === null}
+  <section class="panel gallery-state error">
+    <span class="empty-icon state-error-icon"><Icon name="alert" size={22} /></span>
+    <strong>Could not load the gallery</strong>
+    <p>{error}</p>
+    <button class="button primary small" type="button" onclick={onRefresh}>
+      <Icon name="refresh" size={14} /> Try again
+    </button>
+  </section>
+{:else if allItems.length === 0}
+  <section class="panel gallery-state">
+    <span class="empty-icon"><Icon name="image" size={24} /></span>
+    <strong>No screenshots yet</strong>
+    <p>New screenshots picked up from your folders and game integrations will appear here.</p>
+    <button class="button primary small" type="button" onclick={onAddSource}>
+      <Icon name="plus" size={15} /> Add a source
+    </button>
+  </section>
+{:else}
+  {#if error}
+    <div class="banner warning gallery-error-banner" role="status">
+      <Icon name="alert" size={17} />
+      <div class="banner-copy">
+        <strong>Could not refresh the gallery.</strong>
+        <span>{error}</span>
+      </div>
+      <button class="button ghost small" type="button" onclick={onRefresh} disabled={loading}>Retry</button>
+    </div>
+  {/if}
+
+  <div class="gallery-toolbar final-toolbar">
+    <div class="gallery-chips" role="group" aria-label="Filter screenshots">
+      {#each FILTERS as option (option.id)}
+        <button
+          class="gallery-chip {filter === option.id ? 'active' : ''}"
+          type="button"
+          aria-pressed={filter === option.id}
+          onclick={() => selectFilter(option.id)}
+        >
+          {option.label}
+          <span class="gallery-chip-count">{counts[option.id]}</span>
+        </button>
+      {/each}
+    </div>
+    <div class="gallery-tools">
+      <div class="search-box gallery-search">
+        <Icon name="search" size={14} />
+        <input
+          type="search"
+          value={query}
+          oninput={handleQueryInput}
+          placeholder="Search game or file…"
+          aria-label="Search screenshots"
+        />
+        {#if query}
+          <button class="search-clear" type="button" aria-label="Clear search" onclick={clearQuery}>
+            <Icon name="x" size={13} />
+          </button>
+        {/if}
+      </div>
+      <div class="view-switch labeled" role="group" aria-label="Gallery view">
+        <button
+          class="view-choice {viewMode === 'timeline' ? 'active' : ''}"
+          type="button"
+          aria-pressed={viewMode === "timeline"}
+          onclick={() => setViewMode("timeline")}
+        >
+          <Icon name="clock" size={13} /> Timeline
+        </button>
+        <button
+          class="view-choice {viewMode === 'grid' ? 'active' : ''}"
+          type="button"
+          aria-pressed={viewMode === "grid"}
+          onclick={() => setViewMode("grid")}
+        >
+          <Icon name="grid" size={13} /> Grid
+        </button>
+      </div>
+      <button
+        class="sort-button"
+        type="button"
+        onclick={toggleSort}
+        title="Sorted by image capture time. Click to reverse."
+      >
+        {sortOrder === "newest" ? "Newest first" : "Oldest first"}
+        <Icon name="chevron" size={12} />
+      </button>
+    </div>
+  </div>
+
+  <div class="gallery-layout final-timeline-layout">
+    {#if viewMode === "timeline"}
+      <div class="final-timeline-column">
+        {#if visibleItems.length === 0}
+          <div class="panel panel-empty gallery-filter-empty">
+            <span class="empty-icon"><Icon name="search" size={21} /></span>
+            <strong>No screenshots match these filters</strong>
+            <p>Try another search or choose a different source.</p>
+          </div>
+        {:else}
+          {#each timelineGroups as group (group.key)}
+            <section class="timeline-group" aria-label={`${group.title}, ${group.kicker}`}>
+              <div class="timeline-rail {group.today ? '' : 'yesterday'}">
+                <div class="day-kicker">{group.kicker}</div>
+                <div class="day-title">{group.title}</div>
+                <div class="day-count">{group.items.length} {group.items.length === 1 ? "capture" : "captures"}</div>
+                <div class="day-backup {group.status.ok ? '' : 'pending'}">
+                  <Icon name={group.status.icon} size={10} /> {group.status.label}
+                </div>
+              </div>
+              <div class="timeline-mosaic {group.featured ? '' : 'few'} {group.rest.length === 1 && !group.featured ? 'single' : ''}">
+                {#if group.featured}
+                  <button
+                    type="button"
+                    class="mosaic-card featured {effectiveSelectedId === group.featured.jobId ? 'selected' : ''}"
+                    title={group.featured.fileName}
+                    onclick={() => selectItem(group.featured!.jobId)}
+                  >
+                    {@render media(group.featured)}
+                    <span class="source-pill {sourceKind(group.featured)}">
+                      <Icon name={sourceIcon(group.featured)} size={11} />{sourceTag(group.featured)}
+                    </span>
+                    {#if effectiveSelectedId === group.featured.jobId}
+                      <span class="selected-check"><Icon name="check" size={13} /></span>
+                    {/if}
+                    <span class="mosaic-caption">
+                      <span>
+                        <strong>{group.featured.title}</strong>
+                        <span>{group.featured.fileName}</span>
+                        <span class="featured-meta-row">
+                          <span class="featured-tags">
+                            <b>{group.featured.configName}</b>
+                            {#if dimensions(group.featured)}<b>{dimensions(group.featured)}</b>{/if}
+                            <b>{formatBytes(group.featured.bytesTotal)}</b>
+                          </span>
+                        </span>
+                      </span>
+                      <span class="featured-time">{formatCapturedLong(group.featured.imageCreatedAt)}</span>
+                    </span>
+                  </button>
+                {/if}
+                {#each group.rest as item (item.jobId)}
+                  <button
+                    type="button"
+                    class="mosaic-card {effectiveSelectedId === item.jobId ? 'selected' : ''}"
+                    title={item.fileName}
+                    onclick={() => selectItem(item.jobId)}
+                  >
+                    {@render media(item)}
+                    <span class="source-pill {sourceKind(item)}">
+                      <Icon name={sourceIcon(item)} size={11} />{sourceTag(item)}
+                    </span>
+                    {#if effectiveSelectedId === item.jobId}
+                      <span class="selected-check"><Icon name="check" size={13} /></span>
+                    {/if}
+                    <span class="small-caption">
+                      <strong>{item.title}</strong>
+                      <span>{captureBadge(item.imageCreatedAt)} · {formatBytes(item.bytesTotal)}</span>
+                    </span>
+                  </button>
+                {/each}
+              </div>
+            </section>
+          {/each}
+        {/if}
+        <div class="timeline-footnote">
+          <span>Showing {visibleItems.length} of {filtered.length} {filtered.length === 1 ? "screenshot" : "screenshots"} · Sorted by capture time</span>
+          {#if filtered.length > visibleItems.length}
+            <button class="text-link" type="button" onclick={loadMore}>
+              Load {Math.min(PAGE_SIZE, filtered.length - visibleItems.length)} more
+            </button>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <div class="grid-column">
+        {#if visibleItems.length === 0}
+          <div class="panel panel-empty gallery-filter-empty">
+            <span class="empty-icon"><Icon name="search" size={21} /></span>
+            <strong>No screenshots match these filters</strong>
+            <p>Try another search or choose a different source.</p>
+          </div>
+        {:else}
+          <div class="photo-grid">
+            {#each visibleItems as item (item.jobId)}
+              <button
+                type="button"
+                class="photo-card {effectiveSelectedId === item.jobId ? 'selected' : ''}"
+                title={item.fileName}
+                onclick={() => selectItem(item.jobId)}
+              >
+                {@render media(item)}
+                <span class="source-pill {sourceKind(item)}">
+                  <Icon name={sourceIcon(item)} size={11} />{sourceTag(item)}
+                </span>
+                {#if effectiveSelectedId === item.jobId}
+                  <span class="selected-check"><Icon name="check" size={13} /></span>
+                {/if}
+                <span class="card-caption">
+                  <span class="card-caption-text">
+                    <strong>{item.title}</strong>
+                    <span>{item.fileName}</span>
+                  </span>
+                  <span class="card-time">{captureBadge(item.imageCreatedAt)}</span>
+                </span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+        <div class="timeline-footnote">
+          <span>Showing {visibleItems.length} of {filtered.length} {filtered.length === 1 ? "screenshot" : "screenshots"} · Sorted by capture time</span>
+          {#if filtered.length > visibleItems.length}
+            <button class="text-link" type="button" onclick={loadMore}>
+              Load {Math.min(PAGE_SIZE, filtered.length - visibleItems.length)} more
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if selectedItem}
+      <aside class="inspector" aria-label="Screenshot details">
+        <div class="inspector-media">
+          {@render media(selectedItem)}
+          <span class="source-pill {sourceKind(selectedItem)}">
+            <Icon name={sourceIcon(selectedItem)} size={11} />{sourceTag(selectedItem)}
+          </span>
+          <span class="inspector-index">{selectedPosition} of {filtered.length}</span>
+        </div>
+        <div class="inspector-body">
+          <div class="inspector-title-row">
+            <div>
+              <h2 class="inspector-title">{selectedItem.fileName}</h2>
+              <div class="inspector-game">{selectedItem.title} · {selectedItem.configName}</div>
+            </div>
+            <button
+              class="icon-btn"
+              type="button"
+              title="Refresh gallery"
+              aria-label="Refresh gallery"
+              onclick={onRefresh}
+              disabled={loading}
+            >
+              {#if loading}
+                <span class="spinner tiny"></span>
+              {:else}
+                <Icon name="refresh" size={14} />
+              {/if}
+            </button>
+          </div>
+          <div class="inspector-status">
+            <span class="mini-chip {stateMeta(selectedItem.state).tone}">
+              <Icon name={stateMeta(selectedItem.state).icon} size={11} />{stateMeta(selectedItem.state).label}
+            </span>
+            {#if dimensions(selectedItem)}
+              <span class="mini-chip neutral">{dimensions(selectedItem)}</span>
+            {/if}
+          </div>
+          <div class="meta-list">
+            <div class="meta-row">
+              <span class="meta-row-label">Captured</span>
+              <span class="meta-row-value">{formatCapturedLong(selectedItem.imageCreatedAt)}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-row-label">{selectedItem.state === "uploaded" ? "Uploaded" : "Last activity"}</span>
+              <span class="meta-row-value">{fullDateTime(selectedItem.uploadedAt)}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-row-label">File size</span>
+              <span class="meta-row-value">{formatBytes(selectedItem.bytesTotal)}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-row-label">Format</span>
+              <span class="meta-row-value">{formatLabel(selectedItem.fileName)}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-row-label">Original folder</span>
+              <span class="meta-row-value">{originalFolder(selectedItem)}</span>
+            </div>
+          </div>
+          <div class="dest-box">
+            <div class="dest-label"><Icon name="drive" size={12} /> Google Drive location</div>
+            <div class="dest-path">{selectedItem.destination}</div>
+          </div>
+          {#if selectedItem.error}
+            <div class="notice error inspector-notice" title={selectedItem.error}>
+              <Icon name="alert" size={14} /><span>{selectedItem.error}</span>
+            </div>
+          {/if}
+          <div class="inspector-actions">
+            <button
+              class="button primary small wide"
+              type="button"
+              onclick={() => onOpenDrive(selectedItem)}
+              disabled={!selectedItem.remoteFileId}
+              title={!selectedItem.remoteFileId ? "Upload this screenshot to Google Drive to open it there." : undefined}
+            >
+              <Icon name="external" size={14} /> Open in Google Drive
+            </button>
+            <button
+              class="button secondary tiny-action"
+              type="button"
+              onclick={() => onCopyLink(selectedItem)}
+              disabled={!selectedItem.remoteFileId}
+              title={!selectedItem.remoteFileId ? "Upload this screenshot to Google Drive to copy its link." : undefined}
+            >
+              <Icon name="link" size={12} /> Copy link
+            </button>
+            <button class="button secondary tiny-action" type="button" onclick={() => onOpenFile(selectedItem)}>
+              <Icon name="folder" size={12} /> Show file
+            </button>
+          </div>
+        </div>
+      </aside>
+    {:else}
+      <aside class="inspector inspector-empty" aria-label="Screenshot details">
+        <span class="empty-icon"><Icon name="image" size={21} /></span>
+        <strong>No screenshot selected</strong>
+        <p>Choose a screenshot to inspect its capture time, size, and Drive location.</p>
+      </aside>
+    {/if}
+  </div>
+{/if}

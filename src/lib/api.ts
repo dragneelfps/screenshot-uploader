@@ -1,8 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppStatus, Config, ConfigInput, ConnectOutcome, UpdateStatus } from "./types";
+import type { AppStatus, Config, ConfigInput, ConnectOutcome, GalleryItem, UpdateStatus } from "./types";
 
 export const api = {
   getStatus: () => invoke<AppStatus>("get_status"),
+  getGallery: () => invoke<GalleryItem[]>("get_gallery"),
+  openGalleryFile: (jobId: number) => invoke<void>("open_gallery_file", { jobId }),
+  openGalleryInDrive: (jobId: number) => invoke<void>("open_gallery_in_drive", { jobId }),
+  copyGalleryLink: (jobId: number) => invoke<void>("copy_gallery_link", { jobId }),
   addConfig: (input: ConfigInput) => invoke<Config>("add_config", { input }),
   updateConfig: (id: string, input: ConfigInput) => invoke<Config>("update_config", { id, input }),
   setEnabled: (id: string, enabled: boolean) => invoke<void>("set_enabled", { id, enabled }),

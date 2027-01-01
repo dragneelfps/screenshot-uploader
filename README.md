@@ -7,6 +7,7 @@ A cross-platform desktop app that watches folders for new images and uploads the
 - Recursively watches configured folders, waits for files to settle, and reconciles every five minutes.
 - Persistent SQLite upload queue with content fingerprints, restart recovery, and exponential-backoff retries.
 - Per-file upload activity with progress bars, queue states, and errors.
+- Gallery with Timeline and Grid views organized by image creation time, plus an inspector for capture details, Drive links, and local files.
 - Creates nested Drive folders, uploads with resumable sessions, and opens destinations in the browser.
 - One-click **Steam Screenshots** and **NVIDIA Screenshots** integrations with per-game Drive folders.
 - Multiple folder configurations, shared Google accounts with one credential per account, bundled OAuth client, per-user tokens in the OS keychain, tray operation, launch at login, and single-instance handling.

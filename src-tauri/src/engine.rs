@@ -215,6 +215,10 @@ impl Engine {
         self.shared.upload_progress_snapshot()
     }
 
+    pub fn steam_game_name(&self, app_id: u32) -> Option<String> {
+        self.steam_games.cached_name(app_id)
+    }
+
     /// Updates providers and watchers surgically: unchanged configurations keep
     /// their watcher tasks and in-flight worker uploads are never aborted by a
     /// configuration edit.

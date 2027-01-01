@@ -58,6 +58,21 @@ pub struct UploadRecord {
     pub bytes_total: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct GalleryRecord {
+    pub id: i64,
+    pub config_id: String,
+    pub local_path: String,
+    pub relative_path: String,
+    pub state: String,
+    pub bytes_total: u64,
+    pub last_error: Option<String>,
+    pub remote_file_id: String,
+    pub remote_root: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
@@ -684,6 +699,67 @@ impl UploadStore {
             records.push(row?);
         }
         Ok(records)
+    }
+
+    /// Returns tracked files for the gallery, newest database rows first.
+    /// The service reconciles these against the local filesystem and sorts
+    /// them by the image's own creation time.
+    pub fn gallery_records(&self, limit: usize) -> Result<Vec<GalleryRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, config_id, local_path, relative_path, state, bytes_total, \
+                    last_error, remote_file_id, remote_root, created_at, updated_at \
+             FROM uploads \
+             ORDER BY id DESC \
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let error: String = row.get(6)?;
+            let created: i64 = row.get(9)?;
+            let updated: i64 = row.get(10)?;
+            Ok(GalleryRecord {
+                id: row.get(0)?,
+                config_id: row.get(1)?,
+                local_path: row.get(2)?,
+                relative_path: row.get(3)?,
+                state: row.get(4)?,
+                bytes_total: row.get::<_, i64>(5)?.max(0) as u64,
+                last_error: if error.is_empty() { None } else { Some(error) },
+                remote_file_id: row.get(7)?,
+                remote_root: row.get(8)?,
+                created_at: DateTime::from_timestamp(created, 0)
+                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                updated_at: DateTime::from_timestamp(updated, 0)
+                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    pub fn upload_local_path(&self, id: i64) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT local_path FROM uploads WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("look up local path for upload")
+    }
+
+    pub fn gallery_target(&self, id: i64) -> Result<Option<(String, String)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT local_path, remote_file_id FROM uploads WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("look up gallery target")
     }
 
     pub fn stats(&self, config_id: &str) -> Result<QueueStats> {

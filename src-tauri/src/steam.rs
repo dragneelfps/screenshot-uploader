@@ -653,6 +653,10 @@ impl GameNameResolver {
         }
     }
 
+    pub fn cached_name(&self, app_id: u32) -> Option<String> {
+        self.cached(app_id).map(|cached| cached.name)
+    }
+
     pub async fn resolve(&self, app_id: u32) -> Option<String> {
         let _guard = self.lookup_lock.lock().await;
 

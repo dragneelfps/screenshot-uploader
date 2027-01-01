@@ -48,6 +48,8 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2.6"
 glob = "0.3.3"
 walkdir = "2.5.0"
+arboard = "3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

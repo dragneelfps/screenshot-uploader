@@ -15,6 +15,7 @@
       {
         "label": "main",
         "title": "Screenshot Uploader",
+        "theme": "Dark",
         "width": 1000,
         "height": 680,
         "minWidth": 760,

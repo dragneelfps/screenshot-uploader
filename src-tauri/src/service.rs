@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +18,7 @@ use crate::credentials::{
 };
 use crate::drive::{AboutInfo, DriveClient, DriveError};
 use crate::engine::Engine;
+use crate::files;
 use crate::nvidia::{self, GalleryInfo};
 use crate::oauth::{self, AuthorizeOptions};
 use crate::oauth_config;
@@ -76,6 +79,29 @@ pub struct UploadActivity {
     pub attempts: i64,
     pub error: Option<String>,
     pub updated_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryItem {
+    pub job_id: i64,
+    pub config_id: String,
+    pub config_name: String,
+    pub title: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub is_steam: bool,
+    pub is_nvidia: bool,
+    pub state: String,
+    pub bytes_total: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub image_created_at: chrono::DateTime<Utc>,
+    pub image_modified_at: Option<chrono::DateTime<Utc>>,
+    pub uploaded_at: chrono::DateTime<Utc>,
+    pub destination: String,
+    pub remote_file_id: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -754,6 +780,216 @@ impl Service {
         })
     }
 
+    /// Returns local screenshots for the gallery. Ordering uses the image file's
+    /// filesystem creation time (falling back to modification time), never the
+    /// upload/enqueue timestamp.
+    pub fn gallery(&self) -> Result<Vec<GalleryItem>> {
+        const MAX_GALLERY_ITEMS: usize = 5000;
+
+        let records = self.uploads.gallery_records(MAX_GALLERY_ITEMS)?;
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut config_meta: HashMap<String, (String, String, Option<IntegrationKind>)> = {
+            let store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            store
+                .configs()
+                .into_iter()
+                .map(|config| {
+                    (
+                        config.id,
+                        (config.name, config.remote_root, config.integration),
+                    )
+                })
+                .collect()
+        };
+        let steam_info = self
+            .steam
+            .lock()
+            .map(|info| info.clone())
+            .unwrap_or_default();
+        let nvidia_info = self
+            .nvidia
+            .lock()
+            .map(|info| info.clone())
+            .unwrap_or_default();
+        if let Some(config) = &steam_info.synthetic {
+            config_meta.insert(
+                config.id.clone(),
+                (
+                    config.name.clone(),
+                    config.remote_root.clone(),
+                    config.integration,
+                ),
+            );
+        }
+        if let Some(config) = &nvidia_info.synthetic {
+            config_meta.insert(
+                config.id.clone(),
+                (
+                    config.name.clone(),
+                    config.remote_root.clone(),
+                    config.integration,
+                ),
+            );
+        }
+
+        let mut game_name_cache: HashMap<u32, Option<String>> = HashMap::new();
+        let mut items = Vec::new();
+        for record in records {
+            let is_steam = record.config_id.starts_with("steam-");
+            let is_nvidia = record.config_id.starts_with("nvidia-");
+            let relative = record.relative_path.replace('\\', "/");
+            if is_steam
+                && (relative.starts_with("thumbnails/") || relative.contains("/thumbnails/"))
+            {
+                // Steam stores small preview copies alongside full screenshots.
+                continue;
+            }
+
+            let meta = config_meta.get(&record.config_id).cloned().or_else(|| {
+                if is_steam {
+                    Some((
+                        "Steam Screenshots".to_owned(),
+                        steam_info.settings.remote_root.clone(),
+                        Some(IntegrationKind::Steam),
+                    ))
+                } else if is_nvidia {
+                    Some((
+                        "NVIDIA Screenshots".to_owned(),
+                        nvidia_info.settings.remote_root.clone(),
+                        Some(IntegrationKind::Nvidia),
+                    ))
+                } else {
+                    None
+                }
+            });
+            let (config_name, remote_root, integration) = meta.unwrap_or_else(|| {
+                (
+                    "Removed folder".to_owned(),
+                    if record.remote_root.is_empty() {
+                        "Screenshot Uploader".to_owned()
+                    } else {
+                        record.remote_root.clone()
+                    },
+                    None,
+                )
+            });
+            let remote_root = remote_root.trim_end_matches(['/', '\\']).to_owned();
+            let root_label = if remote_root.is_empty() {
+                "Screenshot Uploader"
+            } else {
+                remote_root.as_str()
+            };
+
+            let local_path = files::clean_path(Path::new(&record.local_path));
+            let Ok(metadata) = fs::metadata(&local_path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let modified = metadata.modified().ok().map(chrono::DateTime::<Utc>::from);
+            let image_created_at = metadata
+                .created()
+                .ok()
+                .map(chrono::DateTime::<Utc>::from)
+                .or(modified)
+                .unwrap_or(record.created_at);
+
+            let (title, destination) = match integration {
+                Some(IntegrationKind::Steam) => {
+                    if let Some(app_id) = relative
+                        .split('/')
+                        .next()
+                        .and_then(|part| part.parse::<u32>().ok())
+                    {
+                        let game_name = game_name_cache
+                            .entry(app_id)
+                            .or_insert_with(|| {
+                                self.engine
+                                    .steam_game_name(app_id)
+                                    .or_else(|| steam::installed_game_name(app_id))
+                            })
+                            .clone();
+                        let title = game_name
+                            .clone()
+                            .unwrap_or_else(|| format!("Steam App {app_id}"));
+                        let folder = steam::game_folder_name(game_name.as_deref(), app_id);
+                        (title, format!("{root_label} / {folder}"))
+                    } else {
+                        (config_name.clone(), root_label.to_owned())
+                    }
+                }
+                Some(IntegrationKind::Nvidia) => {
+                    let folder = relative.split_once('/').and_then(|(first, rest)| {
+                        (!first.is_empty() && !rest.is_empty()).then_some(first)
+                    });
+                    match folder {
+                        Some(folder) => (folder.to_owned(), format!("{root_label} / {folder}")),
+                        None => (config_name.clone(), root_label.to_owned()),
+                    }
+                }
+                None => {
+                    let parent = relative.rsplit_once('/').map(|(parent, _)| parent);
+                    let destination = match parent {
+                        Some(parent) if !parent.is_empty() => {
+                            format!("{root_label} / {}", parent.replace('\\', "/"))
+                        }
+                        _ => root_label.to_owned(),
+                    };
+                    (config_name.clone(), destination)
+                }
+            };
+
+            let file_name = relative.rsplit('/').next().unwrap_or(&relative).to_owned();
+            let (width, height) = match files::image_dimensions(&local_path) {
+                Some((width, height)) => (Some(width), Some(height)),
+                None => (None, None),
+            };
+            let remote_file_id = {
+                let trimmed = record.remote_file_id.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            items.push(GalleryItem {
+                job_id: record.id,
+                config_id: record.config_id,
+                config_name,
+                title,
+                file_name,
+                relative_path: relative,
+                is_steam,
+                is_nvidia,
+                state: record.state,
+                bytes_total: if metadata.len() > 0 {
+                    metadata.len()
+                } else {
+                    record.bytes_total
+                },
+                width,
+                height,
+                image_created_at,
+                image_modified_at: modified,
+                uploaded_at: record.updated_at,
+                destination,
+                remote_file_id,
+                error: record.last_error,
+            });
+        }
+
+        items.sort_by(|left, right| {
+            right
+                .image_created_at
+                .cmp(&left.image_created_at)
+                .then_with(|| right.job_id.cmp(&left.job_id))
+        });
+        Ok(items)
+    }
+
     pub async fn add_config(&self, input: ConfigInput) -> Result<Config> {
         self.validate_account_choice(input.account_id.as_deref())?;
         let config = {
@@ -1082,6 +1318,42 @@ impl Service {
         Ok(())
     }
 
+    pub fn open_gallery_file(&self, job_id: i64) -> Result<()> {
+        let (local_path, _) = self
+            .uploads
+            .gallery_target(job_id)?
+            .ok_or_else(|| anyhow!("Screenshot was not found."))?;
+        let path = files::clean_path(Path::new(&local_path));
+        if !path.is_file() {
+            bail!("The local screenshot file is no longer available.");
+        }
+        open::that(&path).with_context(|| format!("open {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn open_gallery_in_drive(&self, job_id: i64) -> Result<()> {
+        let (_, remote_file_id) = self
+            .uploads
+            .gallery_target(job_id)?
+            .ok_or_else(|| anyhow!("Screenshot was not found."))?;
+        let link = gallery_drive_url(&remote_file_id)?;
+        open::that(&link).with_context(|| format!("open {link} in default browser"))?;
+        Ok(())
+    }
+
+    pub fn copy_gallery_link(&self, job_id: i64) -> Result<()> {
+        let (_, remote_file_id) = self
+            .uploads
+            .gallery_target(job_id)?
+            .ok_or_else(|| anyhow!("Screenshot was not found."))?;
+        let link = gallery_drive_url(&remote_file_id)?;
+        let mut clipboard = arboard::Clipboard::new().context("open the system clipboard")?;
+        clipboard
+            .set_text(link)
+            .context("copy the Google Drive link")?;
+        Ok(())
+    }
+
     pub async fn check_for_updates(&self) -> Result<UpdateStatus> {
         let status = updates::check_for_updates(&self.http, env!("CARGO_PKG_VERSION")).await?;
         tracing::debug!(
@@ -1302,6 +1574,17 @@ impl Service {
         self.engine.mark_connected(&config.id);
         Ok(ConnectOutcome { used_fallback })
     }
+}
+
+fn gallery_drive_url(remote_file_id: &str) -> Result<String> {
+    let remote_file_id = remote_file_id.trim();
+    if remote_file_id.is_empty() {
+        bail!("This screenshot has not been uploaded to Google Drive yet.");
+    }
+    let mut url =
+        url::Url::parse("https://drive.google.com/open").context("build Google Drive file link")?;
+    url.query_pairs_mut().append_pair("id", remote_file_id);
+    Ok(url.to_string())
 }
 
 struct ConnectingGuard {
@@ -1657,6 +1940,170 @@ mod tests {
             .unwrap();
         let err = service.open_drive_folder(&config.id).await.unwrap_err();
         assert!(err.to_string().contains("not connected"));
+        service.engine.shutdown().await;
+    }
+
+    #[test]
+    fn gallery_drive_url_requires_an_uploaded_file_id() {
+        assert!(gallery_drive_url(" ").is_err());
+        assert_eq!(
+            gallery_drive_url("file_123").unwrap(),
+            "https://drive.google.com/open?id=file_123"
+        );
+    }
+
+    #[tokio::test]
+    async fn gallery_sorts_by_image_creation_time_and_skips_steam_thumbnails() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Shots".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "GalleryTest".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into(), ".jpg".into()]),
+                exclude_patterns: None,
+                account_id: None,
+            })
+            .unwrap();
+
+        let first = folder.join("first.png");
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&640u32.to_be_bytes());
+        png[20..24].copy_from_slice(&360u32.to_be_bytes());
+        std::fs::write(&first, png).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+
+        let second = folder.join("second.jpg");
+        let mut jpeg = vec![0u8; 22];
+        jpeg[..2].copy_from_slice(&[0xFF, 0xD8]);
+        jpeg[2] = 0xFF;
+        jpeg[3] = 0xC0;
+        jpeg[4..6].copy_from_slice(&17u16.to_be_bytes());
+        jpeg[6] = 8;
+        jpeg[7..9].copy_from_slice(&1080u16.to_be_bytes());
+        jpeg[9..11].copy_from_slice(&1920u16.to_be_bytes());
+        std::fs::write(&second, jpeg).unwrap();
+
+        let steam_dir = dir.path().join("steam");
+        std::fs::create_dir_all(steam_dir.join("screenshots/thumbnails")).unwrap();
+        let steam_full = steam_dir.join("screenshots/full.jpg");
+        let steam_thumb = steam_dir.join("screenshots/thumbnails/full.jpg");
+        std::fs::write(&steam_full, b"\xff\xd8\xff\xd9").unwrap();
+        std::fs::write(&steam_thumb, b"\xff\xd8\xff\xd9").unwrap();
+
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                first.to_string_lossy().as_ref(),
+                "first.png",
+                "fp-1",
+                "md5-1",
+                "",
+                "GalleryTest",
+            )
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                second.to_string_lossy().as_ref(),
+                "second.jpg",
+                "fp-2",
+                "md5-2",
+                "",
+                "GalleryTest",
+            )
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                dir.path().join("missing.png").to_string_lossy().as_ref(),
+                "missing.png",
+                "fp-3",
+                "md5-3",
+                "",
+                "GalleryTest",
+            )
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                "steam-1",
+                steam_full.to_string_lossy().as_ref(),
+                "3513350/screenshots/full.jpg",
+                "fp-4",
+                "md5-4",
+                "",
+                "Steam Screenshots",
+            )
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                "steam-1",
+                steam_thumb.to_string_lossy().as_ref(),
+                "3513350/screenshots/thumbnails/full.jpg",
+                "fp-5",
+                "md5-5",
+                "",
+                "Steam Screenshots",
+            )
+            .unwrap();
+
+        let first_job = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        service
+            .uploads
+            .mark_success(&first_job, "remote-1")
+            .unwrap();
+
+        // Make upload time run opposite to capture order so the test catches
+        // sorting by updated_at instead of filesystem creation time.
+        let conn = rusqlite::Connection::open(&service.paths.database).unwrap();
+        conn.execute(
+            "UPDATE uploads SET updated_at = ?1 WHERE relative_path = 'first.png'",
+            [Utc::now().timestamp() + 600],
+        )
+        .unwrap();
+        drop(conn);
+
+        let items = service.gallery().unwrap();
+        let shot_items: Vec<_> = items
+            .iter()
+            .filter(|item| item.config_id == config.id)
+            .collect();
+        assert_eq!(shot_items.len(), 2);
+        assert_eq!(shot_items[0].file_name, "second.jpg");
+        assert_eq!(shot_items[1].file_name, "first.png");
+        assert_eq!(
+            (shot_items[0].width, shot_items[0].height),
+            (Some(1920), Some(1080))
+        );
+        assert_eq!(
+            (shot_items[1].width, shot_items[1].height),
+            (Some(640), Some(360))
+        );
+        assert_eq!(shot_items[1].destination, "GalleryTest");
+        assert_eq!(shot_items[1].remote_file_id.as_deref(), Some("remote-1"));
+        assert!(
+            items
+                .iter()
+                .all(|item| !item.relative_path.contains("/thumbnails/"))
+        );
+        assert!(items.iter().all(|item| item.file_name != "missing.png"));
         service.engine.shutdown().await;
     }
 }

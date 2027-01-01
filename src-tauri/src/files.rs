@@ -106,6 +106,125 @@ pub struct FileHashes {
     pub md5: String,
 }
 
+/// Removes Windows' verbatim `\\?\` prefix so paths can be opened or shown
+/// by native applications and the webview.
+pub fn clean_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(raw) = path.to_string_lossy().strip_prefix(r"\\?\") {
+            return PathBuf::from(raw);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Reads just enough of an image header to determine its pixel dimensions.
+/// Supports PNG, JPEG, GIF, BMP, and WebP without decoding the full image.
+pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let mut data = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(512 * 1024)
+        .read_to_end(&mut data)
+        .ok()?;
+    parse_image_dimensions(&data)
+}
+
+fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() >= 24 && data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let width = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(data[20..24].try_into().ok()?);
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    if data.len() >= 10 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        let width = u16::from_le_bytes(data[6..8].try_into().ok()?) as u32;
+        let height = u16::from_le_bytes(data[8..10].try_into().ok()?) as u32;
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    if data.len() >= 26 && data.starts_with(b"BM") {
+        let width = i32::from_le_bytes(data[18..22].try_into().ok()?).unsigned_abs();
+        let height = i32::from_le_bytes(data[22..26].try_into().ok()?).unsigned_abs();
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        return jpeg_dimensions(data);
+    }
+    if data.len() >= 30 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        match &data[12..16] {
+            b"VP8X" => {
+                let width = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
+                let height = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
+                return (width > 0 && height > 0).then_some((width, height));
+            }
+            b"VP8 " if data.len() >= 30 => {
+                let width = (u16::from_le_bytes(data[26..28].try_into().ok()?) & 0x3FFF) as u32;
+                let height = (u16::from_le_bytes(data[28..30].try_into().ok()?) & 0x3FFF) as u32;
+                return (width > 0 && height > 0).then_some((width, height));
+            }
+            b"VP8L" if data.len() >= 25 && data[20] == 0x2F => {
+                let bits = u32::from_le_bytes(data[21..25].try_into().ok()?);
+                let width = 1 + (bits & 0x3FFF);
+                let height = 1 + ((bits >> 14) & 0x3FFF);
+                return (width > 0 && height > 0).then_some((width, height));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let mut index = 2usize;
+    while index + 1 < data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        while index < data.len() && data[index] == 0xFF {
+            index += 1;
+        }
+        if index >= data.len() {
+            break;
+        }
+        let marker = data[index];
+        index += 1;
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA || index + 1 >= data.len() {
+            break;
+        }
+        let length = u16::from_be_bytes([data[index], data[index + 1]]) as usize;
+        if length < 2 || index + length > data.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        ) {
+            if length >= 7 {
+                let height = u16::from_be_bytes([data[index + 3], data[index + 4]]) as u32;
+                let width = u16::from_be_bytes([data[index + 5], data[index + 6]]) as u32;
+                return (width > 0 && height > 0).then_some((width, height));
+            }
+            return None;
+        }
+        index += length;
+    }
+    None
+}
+
 pub fn hash_file(path: &Path) -> Result<FileHashes> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut sha256 = Sha256::new();
@@ -352,6 +471,43 @@ mod tests {
         assert_ne!(first.md5, second.md5);
         assert_eq!(first.sha256.len(), 64);
         assert_eq!(first.md5.len(), 32);
+    }
+
+    #[test]
+    fn reads_image_dimensions_from_headers() {
+        let root = tempdir().unwrap();
+
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&1920u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1080u32.to_be_bytes());
+        let png_path = root.path().join("image.png");
+        fs::write(&png_path, png).unwrap();
+        assert_eq!(image_dimensions(&png_path), Some((1920, 1080)));
+
+        let mut jpeg = vec![0u8; 22];
+        jpeg[..2].copy_from_slice(&[0xFF, 0xD8]);
+        jpeg[2] = 0xFF;
+        jpeg[3] = 0xC0;
+        jpeg[4..6].copy_from_slice(&17u16.to_be_bytes());
+        jpeg[6] = 8;
+        jpeg[7..9].copy_from_slice(&2160u16.to_be_bytes());
+        jpeg[9..11].copy_from_slice(&3840u16.to_be_bytes());
+        let jpeg_path = root.path().join("image.jpg");
+        fs::write(&jpeg_path, jpeg).unwrap();
+        assert_eq!(image_dimensions(&jpeg_path), Some((3840, 2160)));
+
+        let mut gif = vec![0u8; 16];
+        gif[..6].copy_from_slice(b"GIF89a");
+        gif[6..8].copy_from_slice(&320u16.to_le_bytes());
+        gif[8..10].copy_from_slice(&200u16.to_le_bytes());
+        let gif_path = root.path().join("image.gif");
+        fs::write(&gif_path, gif).unwrap();
+        assert_eq!(image_dimensions(&gif_path), Some((320, 200)));
+
+        let invalid = root.path().join("invalid.png");
+        fs::write(&invalid, b"not an image").unwrap();
+        assert_eq!(image_dimensions(&invalid), None);
     }
 
     #[test]
