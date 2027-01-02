@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
@@ -10,7 +11,7 @@ use crate::service::{
     AppStatus, ClearHistoryOutcome, ClearThumbnailsOutcome, ConnectOutcome, FolderPreview,
     GalleryItem, RevokeOutcome, Service,
 };
-use crate::updates::UpdateStatus;
+use crate::updates::{DownloadedUpdate, UpdateStatus};
 
 #[derive(Default)]
 pub struct WindowState {
@@ -246,6 +247,43 @@ pub async fn set_steam_lookup_online(
         .set_steam_lookup_online(enabled)
         .await
         .map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    service: State<'_, Arc<Service>>,
+) -> Result<DownloadedUpdate, String> {
+    let mut last_emit: Option<Instant> = None;
+    let mut last_percent: Option<u64> = None;
+    service
+        .download_update(move |progress| {
+            let now = Instant::now();
+            let percent = progress.total_bytes.and_then(|total| {
+                progress
+                    .downloaded_bytes
+                    .saturating_mul(100)
+                    .checked_div(total)
+            });
+            let significant = last_emit
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(120))
+                || percent != last_percent
+                || progress
+                    .total_bytes
+                    .is_some_and(|total| progress.downloaded_bytes == total);
+            if significant {
+                last_emit = Some(now);
+                last_percent = percent;
+                let _ = app.emit("update-download-progress", progress);
+            }
+        })
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub fn open_update_folder(service: State<'_, Arc<Service>>) -> Result<(), String> {
+    service.open_update_folder().map_err(text_error)
 }
 
 #[tauri::command]

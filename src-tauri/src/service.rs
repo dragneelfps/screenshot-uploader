@@ -27,7 +27,7 @@ use crate::oauth_config;
 use crate::paths::AppPaths;
 use crate::steam::{self, AccountSelection, SteamAccount, SteamInstallation};
 use crate::store::{AccountRecord, GalleryMetadataUpdate, QueueStats, UploadStore};
-use crate::updates::{self, UpdateStatus};
+use crate::updates::{self, DownloadedUpdate, UpdateDownloadProgress, UpdateStatus};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +235,7 @@ pub struct Service {
     nvidia: Mutex<NvidiaRuntimeInfo>,
     update_cache: Mutex<UpdateCache>,
     update_check_lock: tokio::sync::Mutex<()>,
+    update_download_lock: tokio::sync::Mutex<()>,
     update_wake: Arc<tokio::sync::Notify>,
     update_scheduler_started: AtomicBool,
     revoke_endpoint: String,
@@ -298,6 +299,7 @@ impl Service {
             nvidia: Mutex::new(NvidiaRuntimeInfo::default()),
             update_cache: Mutex::new(UpdateCache::default()),
             update_check_lock: tokio::sync::Mutex::new(()),
+            update_download_lock: tokio::sync::Mutex::new(()),
             update_wake: Arc::new(tokio::sync::Notify::new()),
             update_scheduler_started: AtomicBool::new(false),
             revoke_endpoint,
@@ -1723,6 +1725,27 @@ impl Service {
             "GitHub release update check completed"
         );
         Ok(status)
+    }
+
+    pub async fn download_update<P>(&self, progress: P) -> Result<DownloadedUpdate>
+    where
+        P: FnMut(UpdateDownloadProgress) + Send,
+    {
+        let _guard = self
+            .update_download_lock
+            .try_lock()
+            .map_err(|_| anyhow!("An update download is already in progress."))?;
+        let status = self
+            .cached_update_status()
+            .ok_or_else(|| anyhow!("Check for updates before downloading an update."))?;
+        if !status.update_available {
+            bail!("Screenshot Uploader is already up to date.");
+        }
+        updates::download_update(&self.http, &status, &self.paths.download_dir, progress).await
+    }
+
+    pub fn open_update_folder(&self) -> Result<()> {
+        updates::open_update_folder(&self.paths.download_dir)
     }
 
     pub fn open_release_page(&self, url: &str) -> Result<()> {

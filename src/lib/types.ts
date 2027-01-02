@@ -180,6 +180,20 @@ export interface UpdateStatus {
   latestVersion: string;
   updateAvailable: boolean;
   releaseUrl: string;
+  installerName: string | null;
+  downloadSize: number | null;
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
+export interface DownloadedUpdate {
+  version: string;
+  fileName: string;
+  path: string;
+  bytes: number;
 }
 
 export interface Toast {

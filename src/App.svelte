@@ -9,8 +9,10 @@
     AppView,
     Config,
     ConfigView,
+    DownloadedUpdate,
     GalleryItem,
     Toast,
+    UpdateDownloadProgress,
     UpdateStatus,
   } from "./lib/types";
   import { accountName } from "./lib/account";
@@ -26,6 +28,7 @@
   import {
     accountInitials,
     countConnectedTargets,
+    formatBytes,
     summarizeQueues,
     summarizeSources,
   } from "./lib/ui";
@@ -78,6 +81,10 @@
   let updateChecking = $state(false);
   let updateOpening = $state(false);
   let updateDismissed = $state(false);
+  let updateDownloading = $state(false);
+  let updateDownloadProgress = $state<UpdateDownloadProgress | null>(null);
+  let downloadedUpdate = $state<DownloadedUpdate | null>(null);
+  let openingUpdateFolder = $state(false);
   let autoUpdateBusy = $state(false);
   let steamLookupBusy = $state(false);
   let toasts = $state<Toast[]>([]);
@@ -116,6 +123,12 @@
     view === "gallery" && galleryItems !== null && galleryItems.length === 0 && !galleryError,
   );
   let pageMeta = $derived(emptyGalleryOnboarding ? OVERVIEW_META : PAGE_META[view]);
+
+  let updateDownloadPercent = $derived.by(() => {
+    const progress = updateDownloadProgress;
+    if (!progress || !progress.totalBytes || progress.totalBytes <= 0) return 0;
+    return Math.max(0, Math.min(100, (progress.downloadedBytes / progress.totalBytes) * 100));
+  });
 
   let steamConfigId = $derived(status?.steam.configId ?? null);
   let nvidiaConfigId = $derived(status?.nvidia.configId ?? null);
@@ -188,6 +201,10 @@
   function handleAutomaticUpdateStatus(next: UpdateStatus): void {
     const previous = updateStatus;
     updateStatus = next;
+    if (!next.updateAvailable || previous?.latestVersion !== next.latestVersion) {
+      downloadedUpdate = null;
+      if (!next.updateAvailable) updateDownloadProgress = null;
+    }
     if (previous && sameUpdateStatus(previous, next)) return;
     if (!next.updateAvailable) return;
     if (shouldNotifyUpdateToday()) {
@@ -363,33 +380,43 @@
     void (async () => {
       try {
         const currentWindow = getCurrentWindow();
-        const [unlistenFocus, unlistenResized, unlistenVisibility] = await Promise.all([
-          currentWindow.onFocusChanged(({ payload: focused }) => {
-            windowFocused = focused;
-            if (focused) nativeWindowVisible = true;
-            syncPolling();
-            if (focused) void refreshNativeVisibility();
-          }),
-          currentWindow.onResized(() => {
-            void refreshNativeVisibility();
-          }),
-          listen<boolean>("window-visibility", (event) => {
-            nativeWindowVisible = event.payload;
-            if (event.payload) {
-              windowFocused = true;
+        const [unlistenFocus, unlistenResized, unlistenVisibility, unlistenUpdateDownload] =
+          await Promise.all([
+            currentWindow.onFocusChanged(({ payload: focused }) => {
+              windowFocused = focused;
+              if (focused) nativeWindowVisible = true;
               syncPolling();
-            } else {
-              syncPolling();
-            }
-          }),
-        ]);
+              if (focused) void refreshNativeVisibility();
+            }),
+            currentWindow.onResized(() => {
+              void refreshNativeVisibility();
+            }),
+            listen<boolean>("window-visibility", (event) => {
+              nativeWindowVisible = event.payload;
+              if (event.payload) {
+                windowFocused = true;
+                syncPolling();
+              } else {
+                syncPolling();
+              }
+            }),
+            listen<UpdateDownloadProgress>("update-download-progress", (event) => {
+              if (updateDownloading) updateDownloadProgress = event.payload;
+            }),
+          ]);
         if (tauriSetupDisposed) {
           unlistenFocus();
           unlistenResized();
           unlistenVisibility();
+          unlistenUpdateDownload();
           return;
         }
-        unlisteners.push(unlistenFocus, unlistenResized, unlistenVisibility);
+        unlisteners.push(
+          unlistenFocus,
+          unlistenResized,
+          unlistenVisibility,
+          unlistenUpdateDownload,
+        );
       } catch {
         // Browser-only development falls back to document visibility/focus events.
       }
@@ -419,12 +446,17 @@
   });
 
   async function checkUpdates() {
-    if (updateChecking) return;
+    if (updateChecking || updateDownloading) return;
     updateChecking = true;
     try {
       const result = await api.checkForUpdates();
       if (!mounted) return;
+      const previous = updateStatus;
       updateStatus = result;
+      if (!result.updateAvailable || previous?.latestVersion !== result.latestVersion) {
+        downloadedUpdate = null;
+        if (!result.updateAvailable) updateDownloadProgress = null;
+      }
       if (result.updateAvailable) {
         updateDismissed = false;
       } else {
@@ -434,6 +466,43 @@
       notify("error", `Could not check for updates: ${errorMessage(err)}`, 9000);
     } finally {
       updateChecking = false;
+    }
+  }
+
+  async function downloadUpdate() {
+    if (updateDownloading || !updateStatus?.updateAvailable) return;
+    updateDownloading = true;
+    updateDownloadProgress = {
+      downloadedBytes: 0,
+      totalBytes: updateStatus.downloadSize,
+    };
+    downloadedUpdate = null;
+    try {
+      const result = await api.downloadUpdate();
+      if (!mounted) return;
+      downloadedUpdate = result;
+      notify(
+        "success",
+        `Downloaded ${result.fileName}. Run the installer from your Downloads folder to update.`,
+        12000,
+      );
+    } catch (err) {
+      notify("error", `Could not download the update: ${errorMessage(err)}`, 12000);
+    } finally {
+      updateDownloading = false;
+      updateDownloadProgress = null;
+    }
+  }
+
+  async function openUpdateFolder() {
+    if (openingUpdateFolder) return;
+    openingUpdateFolder = true;
+    try {
+      await api.openUpdateFolder();
+    } catch (err) {
+      notify("error", `Could not open the downloads folder: ${errorMessage(err)}`, 9000);
+    } finally {
+      openingUpdateFolder = false;
     }
   }
 
@@ -1082,19 +1151,87 @@
               <div class="banner-copy">
                 <strong>Screenshot Uploader {updateStatus.latestVersion} is available</strong>
                 <span>
-                  You are using version {updateStatus.currentVersion}. Download the new installer from the GitHub
-                  release page and install it manually.
+                  {#if downloadedUpdate}
+                    Downloaded {downloadedUpdate.fileName}. Run the installer to finish updating.
+                  {:else if updateDownloading}
+                    Downloading {updateStatus.installerName ?? "the installer"}…
+                    {#if updateDownloadProgress}
+                      {formatBytes(updateDownloadProgress.downloadedBytes)}{#if updateDownloadProgress.totalBytes}
+                        of {formatBytes(updateDownloadProgress.totalBytes)}{/if}
+                    {/if}
+                  {:else}
+                    You are using version {updateStatus.currentVersion}. Download the verified installer from the app
+                    and run it to update.
+                  {/if}
                 </span>
+                {#if updateDownloading}
+                  <div
+                    class="update-progress"
+                    role="progressbar"
+                    aria-label="Update download progress"
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-valuenow={Math.round(updateDownloadPercent)}
+                  >
+                    <span style={`width:${updateDownloadPercent}%`}></span>
+                  </div>
+                {/if}
               </div>
               <div class="banner-actions">
-                <button class="button primary small" type="button" onclick={() => void openUpdateRelease()} disabled={updateOpening}>
+                {#if downloadedUpdate}
+                  <button
+                    class="button primary small"
+                    type="button"
+                    onclick={() => void openUpdateFolder()}
+                    disabled={openingUpdateFolder}
+                  >
+                    {#if openingUpdateFolder}
+                      <span class="spinner small"></span> Opening…
+                    {:else}
+                      <Icon name="folder" size={14} /> Open folder
+                    {/if}
+                  </button>
+                  <button
+                    class="button secondary small"
+                    type="button"
+                    onclick={() => void downloadUpdate()}
+                    disabled={updateDownloading}
+                  >
+                    <Icon name="download" size={14} /> Download again
+                  </button>
+                {:else}
+                  <button
+                    class="button primary small"
+                    type="button"
+                    onclick={() => void downloadUpdate()}
+                    disabled={updateDownloading || !updateStatus.installerName}
+                    title={updateStatus.installerName ? undefined : "This release does not include a Windows installer"}
+                  >
+                    {#if updateDownloading}
+                      <span class="spinner small"></span> Downloading…
+                    {:else}
+                      <Icon name="download" size={14} /> Download update
+                    {/if}
+                  </button>
+                {/if}
+                <button
+                  class="button secondary small"
+                  type="button"
+                  onclick={() => void openUpdateRelease()}
+                  disabled={updateOpening}
+                >
                   {#if updateOpening}
                     <span class="spinner small"></span> Opening…
                   {:else}
                     <Icon name="external" size={14} /> View release on GitHub
                   {/if}
                 </button>
-                <button class="button ghost small" type="button" onclick={() => (updateDismissed = true)} disabled={updateOpening}>
+                <button
+                  class="button ghost small"
+                  type="button"
+                  onclick={() => (updateDismissed = true)}
+                  disabled={updateOpening || updateDownloading}
+                >
                   Dismiss
                 </button>
               </div>
@@ -1167,6 +1304,11 @@
               {updateStatus}
               {updateChecking}
               {updateOpening}
+              {updateDownloading}
+              {updateDownloadProgress}
+              {updateDownloadPercent}
+              {downloadedUpdate}
+              {openingUpdateFolder}
               {autoUpdateBusy}
               {steamLookupBusy}
               appVersion={APP_VERSION}
@@ -1174,6 +1316,8 @@
               onToggleAutoUpdateCheck={(enabled) => void toggleAutoUpdateCheck(enabled)}
               onToggleSteamLookupOnline={(enabled) => void toggleSteamLookupOnline(enabled)}
               onCheckUpdates={() => void checkUpdates()}
+              onDownloadUpdate={() => void downloadUpdate()}
+              onOpenUpdateFolder={() => void openUpdateFolder()}
               onOpenRelease={() => void openUpdateRelease()}
               onOpenPrivacyPolicy={() => void openPrivacyPolicy()}
               onOpenLog={() => void openLog()}
@@ -1201,7 +1345,7 @@
           class="status-link"
           type="button"
           onclick={() => void checkUpdates()}
-          disabled={updateChecking || !status}
+          disabled={updateChecking || updateDownloading || !status}
         >
           {#if updateChecking}<span class="spinner tiny"></span>{/if}
           {updateChecking ? "Checking…" : "Check for updates"}

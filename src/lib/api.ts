@@ -6,6 +6,7 @@ import type {
   Config,
   ConfigInput,
   ConnectOutcome,
+  DownloadedUpdate,
   FolderPreview,
   GalleryItem,
   RevokeOutcome,
@@ -47,6 +48,8 @@ export const api = {
   checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
   setAutoUpdateCheck: (enabled: boolean) =>
     invoke<void>("set_auto_update_check", { enabled }),
+  downloadUpdate: () => invoke<DownloadedUpdate>("download_update"),
+  openUpdateFolder: () => invoke<void>("open_update_folder"),
   openReleasePage: (url: string) => invoke<void>("open_release_page", { url }),
   openPrivacyPolicy: () => invoke<void>("open_privacy_policy"),
   openLog: () => invoke<void>("open_log"),

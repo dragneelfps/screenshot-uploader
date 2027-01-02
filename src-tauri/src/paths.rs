@@ -8,11 +8,13 @@ const DATABASE_FILE: &str = "uploads.db";
 const STEAM_CACHE_FILE: &str = "steam_games.json";
 pub const ENV_CONFIG_DIR: &str = "SU_CONFIG_DIR";
 pub const ENV_DATA_DIR: &str = "SU_DATA_DIR";
+pub const ENV_DOWNLOAD_DIR: &str = "SU_DOWNLOAD_DIR";
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub download_dir: PathBuf,
     pub log_dir: PathBuf,
     pub token_dir: PathBuf,
     pub legacy_token_dir: PathBuf,
@@ -45,12 +47,24 @@ impl AppPaths {
                 current
             }
         };
-        Self::from_roots(config_base, data_base)
+        let download_dir =
+            match std::env::var_os(ENV_DOWNLOAD_DIR).filter(|value| !value.is_empty()) {
+                Some(value) => PathBuf::from(value),
+                None => platform_download_dir(home.as_deref())
+                    .unwrap_or_else(|| data_base.join("downloads")),
+            };
+        Self::build(config_base, data_base, download_dir)
     }
 
+    #[allow(dead_code)]
     pub fn from_roots(config_dir: impl AsRef<Path>, data_dir: impl AsRef<Path>) -> Result<Self> {
         let config_dir = config_dir.as_ref().to_path_buf();
         let data_dir = data_dir.as_ref().to_path_buf();
+        let download_dir = data_dir.join("downloads");
+        Self::build(config_dir, data_dir, download_dir)
+    }
+
+    fn build(config_dir: PathBuf, data_dir: PathBuf, download_dir: PathBuf) -> Result<Self> {
         let log_dir = data_dir.join("logs");
         let token_dir = data_dir.join("tokens");
         let legacy_token_dir = config_dir.join("tokens");
@@ -59,6 +73,7 @@ impl AppPaths {
             database: data_dir.join(DATABASE_FILE),
             config_dir,
             data_dir,
+            download_dir,
             log_dir,
             token_dir,
             legacy_token_dir,
@@ -99,6 +114,36 @@ fn platform_config_dir(home: Option<&Path>) -> PathBuf {
     home.unwrap_or_else(|| Path::new("."))
         .join(".config")
         .join(APP_DIR)
+}
+
+fn platform_download_dir(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(directory) = xdg_download_dir(home) {
+        return Some(directory);
+    }
+    home.map(|home| home.join("Downloads"))
+}
+
+fn xdg_download_dir(home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let content = fs::read_to_string(config_dir.join("user-dirs.dirs")).ok()?;
+    for line in content.lines() {
+        let Some(value) = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(rest) = value.strip_prefix("$HOME") {
+            return Some(home.join(rest.trim_start_matches(['/', '\\'])));
+        }
+        return Some(PathBuf::from(value));
+    }
+    None
 }
 
 fn platform_data_dir(home: Option<&Path>) -> PathBuf {

@@ -1,26 +1,39 @@
-//! Checks GitHub Releases for a newer application version.
+//! Checks GitHub Releases for a newer application version and downloads release
+//! installers when the user explicitly asks for one.
 //!
-//! The application only notifies the user and opens the release page in the
-//! default browser; it never downloads or executes an installer.
+//! The application never checks for or downloads updates silently. Update
+//! checks only fetch metadata unless the user triggers a download, and
+//! downloaded installers are verified against the release's SHA-256 checksums
+//! before they are saved. The application never executes an installer.
 
 use std::fmt;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use url::Url;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/dragneelfps/screenshot-uploader/releases/latest";
 const RELEASE_PATH_PREFIX: &str = "/dragneelfps/screenshot-uploader/releases/";
+const RELEASE_DOWNLOAD_PATH_PREFIX: &str = "/dragneelfps/screenshot-uploader/releases/download/";
+const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const PRIVACY_POLICY_URL: &str =
     "https://github.com/dragneelfps/screenshot-uploader/blob/main/PRIVACY.md";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Generic User-Agent for release checks so background pings do not disclose
 /// the installed application version.
@@ -37,6 +50,28 @@ pub struct UpdateStatus {
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: String,
+    pub installer_name: Option<String>,
+    pub download_size: Option<u64>,
+    #[serde(skip_serializing)]
+    pub download_url: Option<String>,
+    #[serde(skip_serializing)]
+    pub checksum_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedUpdate {
+    pub version: String,
+    pub file_name: String,
+    pub path: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,6 +125,16 @@ struct ReleaseResponse {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,15 +242,33 @@ fn parse_latest_release(bytes: &[u8], current_version: &str) -> Result<UpdateSta
             release.tag_name
         )
     })?;
+    let installer_name = format!("Screenshot-Uploader-Setup-{latest}.exe");
+    let mut download_url = None;
+    let mut download_size = None;
+    let mut checksum_url = None;
+    for asset in &release.assets {
+        if asset.name == installer_name {
+            validate_release_asset_url(&asset.browser_download_url, &asset.name)?;
+            download_url = Some(asset.browser_download_url.clone());
+            download_size = asset.size.filter(|size| *size > 0);
+        } else if asset.name == CHECKSUM_ASSET_NAME {
+            validate_release_asset_url(&asset.browser_download_url, &asset.name)?;
+            checksum_url = Some(asset.browser_download_url.clone());
+        }
+    }
     Ok(UpdateStatus {
         current_version: current.to_string(),
         latest_version: latest.to_string(),
         update_available: latest > current,
         release_url: release.html_url,
+        installer_name: download_url.as_ref().map(|_| installer_name),
+        download_size,
+        download_url,
+        checksum_url,
     })
 }
 
-fn validate_release_url(raw: &str) -> Result<()> {
+fn validate_github_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).context("invalid release URL")?;
     if url.scheme() != "https" {
         bail!("release link must use HTTPS");
@@ -216,8 +279,31 @@ fn validate_release_url(raw: &str) -> Result<()> {
     if url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
         bail!("release link must be a standard github.com URL");
     }
+    Ok(url)
+}
+
+fn validate_release_url(raw: &str) -> Result<()> {
+    let url = validate_github_url(raw)?;
     if !url.path().starts_with(RELEASE_PATH_PREFIX) {
         bail!("release link does not point to this project's GitHub releases");
+    }
+    Ok(())
+}
+
+fn validate_release_asset_url(raw: &str, expected_name: &str) -> Result<()> {
+    let url = validate_github_url(raw)?;
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("release asset link must not include a query or fragment");
+    }
+    let Some(rest) = url.path().strip_prefix(RELEASE_DOWNLOAD_PATH_PREFIX) else {
+        bail!("release asset link does not point to this project's GitHub releases");
+    };
+    let mut segments = rest.split('/');
+    let (Some(tag), Some(name), None) = (segments.next(), segments.next(), segments.next()) else {
+        bail!("release asset link has an unexpected path");
+    };
+    if tag.is_empty() || name != expected_name {
+        bail!("release asset link does not point to the expected asset");
     }
     Ok(())
 }
@@ -231,6 +317,251 @@ pub fn open_release_page(raw: &str) -> Result<()> {
 pub fn open_privacy_policy() -> Result<()> {
     open::that(PRIVACY_POLICY_URL)
         .with_context(|| format!("open {PRIVACY_POLICY_URL} in default browser"))?;
+    Ok(())
+}
+
+fn installer_asset_name(version: &str) -> String {
+    format!("Screenshot-Uploader-Setup-{version}.exe")
+}
+
+fn parse_checksum(content: &str, file_name: &str) -> Result<String> {
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name != file_name {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("invalid SHA-256 checksum for {file_name}");
+        }
+        return Ok(hash.to_ascii_lowercase());
+    }
+    bail!("{CHECKSUM_ASSET_NAME} does not contain a checksum for {file_name}")
+}
+
+struct DownloadSource<'a> {
+    version: &'a str,
+    installer_name: &'a str,
+    download_url: &'a str,
+    checksum_url: &'a str,
+    expected_size: Option<u64>,
+}
+
+pub async fn download_update<P>(
+    http: &Client,
+    status: &UpdateStatus,
+    destination_dir: &Path,
+    progress: P,
+) -> Result<DownloadedUpdate>
+where
+    P: FnMut(UpdateDownloadProgress) + Send,
+{
+    if !status.update_available {
+        bail!("Screenshot Uploader is already up to date.");
+    }
+    let expected_name = installer_asset_name(&status.latest_version);
+    let installer_name = status.installer_name.as_deref().ok_or_else(|| {
+        anyhow!(
+            "Release v{} does not include a downloadable Windows installer.",
+            status.latest_version
+        )
+    })?;
+    if installer_name != expected_name {
+        bail!("Release installer name did not match the latest version.");
+    }
+    let download_url = status.download_url.as_deref().ok_or_else(|| {
+        anyhow!(
+            "Release v{} does not include an installer download.",
+            status.latest_version
+        )
+    })?;
+    validate_release_asset_url(download_url, installer_name)?;
+    let checksum_url = status.checksum_url.as_deref().ok_or_else(|| {
+        anyhow!(
+            "Release v{} does not include {CHECKSUM_ASSET_NAME}.",
+            status.latest_version
+        )
+    })?;
+    validate_release_asset_url(checksum_url, CHECKSUM_ASSET_NAME)?;
+    let source = DownloadSource {
+        version: &status.latest_version,
+        installer_name,
+        download_url,
+        checksum_url,
+        expected_size: status.download_size,
+    };
+    download_update_from_source(http, &source, destination_dir, progress).await
+}
+
+async fn download_update_from_source<P>(
+    http: &Client,
+    source: &DownloadSource<'_>,
+    destination_dir: &Path,
+    mut progress: P,
+) -> Result<DownloadedUpdate>
+where
+    P: FnMut(UpdateDownloadProgress) + Send,
+{
+    let checksum_response = http
+        .get(source.checksum_url)
+        .header(USER_AGENT, UPDATE_CHECK_USER_AGENT)
+        .timeout(CHECKSUM_TIMEOUT)
+        .send()
+        .await
+        .context("download release checksums")?;
+    let checksum_status = checksum_response.status();
+    if !checksum_status.is_success() {
+        bail!(
+            "GitHub returned HTTP {} for {CHECKSUM_ASSET_NAME}.",
+            checksum_status.as_u16()
+        );
+    }
+    if checksum_response
+        .content_length()
+        .is_some_and(|len| len > MAX_CHECKSUM_BYTES as u64)
+    {
+        bail!("{CHECKSUM_ASSET_NAME} is unexpectedly large.");
+    }
+    let checksum_bytes = checksum_response
+        .bytes()
+        .await
+        .context("read release checksums")?;
+    if checksum_bytes.len() > MAX_CHECKSUM_BYTES {
+        bail!("{CHECKSUM_ASSET_NAME} is unexpectedly large.");
+    }
+    let checksum_text =
+        std::str::from_utf8(&checksum_bytes).context("decode release checksums as UTF-8")?;
+    let expected_hash = parse_checksum(checksum_text, source.installer_name)?;
+
+    let response = http
+        .get(source.download_url)
+        .header(USER_AGENT, UPDATE_CHECK_USER_AGENT)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .context("start update download")?;
+    let response_status = response.status();
+    if !response_status.is_success() {
+        bail!(
+            "GitHub returned HTTP {} while downloading the update.",
+            response_status.as_u16()
+        );
+    }
+    let expected_size = source.expected_size.or_else(|| response.content_length());
+    if expected_size.is_some_and(|size| size > MAX_UPDATE_DOWNLOAD_BYTES) {
+        bail!("Update installer is too large to download safely.");
+    }
+
+    tokio::fs::create_dir_all(destination_dir)
+        .await
+        .with_context(|| format!("create download directory {}", destination_dir.display()))?;
+    let temp_name = format!(".{}.{}.part", source.installer_name, uuid::Uuid::new_v4());
+    let temp_path = destination_dir.join(temp_name);
+    progress(UpdateDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: expected_size,
+    });
+    let download_result: Result<(u64, String)> = async {
+        let mut file = tokio::fs::File::create(&temp_path)
+            .await
+            .context("create temporary update file")?;
+        let mut stream = response.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("read update installer")?;
+            downloaded += chunk.len() as u64;
+            if downloaded > MAX_UPDATE_DOWNLOAD_BYTES
+                || expected_size.is_some_and(|size| downloaded > size)
+            {
+                bail!("Update download exceeded its expected size.");
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .context("write update installer")?;
+            progress(UpdateDownloadProgress {
+                downloaded_bytes: downloaded,
+                total_bytes: expected_size,
+            });
+        }
+        file.flush().await.context("save update installer")?;
+        file.sync_all().await.context("save update installer")?;
+        Ok((downloaded, hex::encode(hasher.finalize())))
+    }
+    .await;
+    let (bytes, actual_hash) = match download_result {
+        Ok(result) => result,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(err);
+        }
+    };
+    if expected_hash != actual_hash {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        bail!("Downloaded update failed SHA-256 verification.");
+    }
+    if let Some(expected_size) = expected_size
+        && bytes != expected_size
+    {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        bail!("Update download was incomplete (received {bytes} of {expected_size} bytes).");
+    }
+    let final_path = unique_download_path(destination_dir, source.installer_name);
+    if let Err(err) = tokio::fs::rename(&temp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(anyhow::Error::new(err)
+            .context(format!("save update installer to {}", final_path.display())));
+    }
+    progress(UpdateDownloadProgress {
+        downloaded_bytes: bytes,
+        total_bytes: Some(bytes),
+    });
+    let file_name = final_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(source.installer_name)
+        .to_owned();
+    Ok(DownloadedUpdate {
+        version: source.version.to_owned(),
+        file_name,
+        path: final_path.to_string_lossy().into_owned(),
+        bytes,
+    })
+}
+
+fn unique_download_path(directory: &Path, file_name: &str) -> PathBuf {
+    let candidate = directory.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(file_name);
+    let extension = path.extension().and_then(|value| value.to_str());
+    for index in 1u32.. {
+        let name = match extension {
+            Some(extension) => format!("{stem} ({index}).{extension}"),
+            None => format!("{stem} ({index})"),
+        };
+        let candidate = directory.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("unique download path loop is unbounded");
+}
+
+pub fn open_update_folder(directory: &Path) -> Result<()> {
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("create download directory {}", directory.display()))?;
+    open::that(directory)
+        .with_context(|| format!("open {} in file manager", directory.display()))?;
     Ok(())
 }
 
@@ -549,6 +880,185 @@ mod tests {
         }
         assert_eq!(jittered_update_interval(42), jittered_update_interval(42));
         assert!(distinct.len() > 1);
+    }
+
+    #[test]
+    fn selects_and_validates_installer_and_checksum_assets() {
+        let release = serde_json::to_vec(&json!({
+            "tag_name": "v0.5.8",
+            "html_url": "https://github.com/dragneelfps/screenshot-uploader/releases/tag/v0.5.8",
+            "assets": [
+                {
+                    "name": "Screenshot-Uploader-Setup-0.5.8.exe",
+                    "browser_download_url": "https://github.com/dragneelfps/screenshot-uploader/releases/download/v0.5.8/Screenshot-Uploader-Setup-0.5.8.exe",
+                    "size": 42_000_000
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/dragneelfps/screenshot-uploader/releases/download/v0.5.8/SHA256SUMS.txt",
+                    "size": 120
+                }
+            ]
+        }))
+        .unwrap();
+        let status = parse_latest_release(&release, "0.5.7").unwrap();
+        assert_eq!(
+            status.installer_name.as_deref(),
+            Some("Screenshot-Uploader-Setup-0.5.8.exe")
+        );
+        assert_eq!(status.download_size, Some(42_000_000));
+        assert_eq!(
+            status.download_url.as_deref(),
+            Some(
+                "https://github.com/dragneelfps/screenshot-uploader/releases/download/v0.5.8/Screenshot-Uploader-Setup-0.5.8.exe"
+            )
+        );
+        assert!(status.checksum_url.is_some());
+
+        let malicious = serde_json::to_vec(&json!({
+            "tag_name": "v0.5.8",
+            "html_url": "https://github.com/dragneelfps/screenshot-uploader/releases/tag/v0.5.8",
+            "assets": [{
+                "name": "Screenshot-Uploader-Setup-0.5.8.exe",
+                "browser_download_url": "https://evil.example/Screenshot-Uploader-Setup-0.5.8.exe",
+                "size": 1
+            }]
+        }))
+        .unwrap();
+        assert!(parse_latest_release(&malicious, "0.5.7").is_err());
+
+        let wrong_asset = serde_json::to_vec(&json!({
+            "tag_name": "v0.5.8",
+            "html_url": "https://github.com/dragneelfps/screenshot-uploader/releases/tag/v0.5.8",
+            "assets": [{
+                "name": "Screenshot-Uploader-Setup-0.5.8.exe",
+                "browser_download_url": "https://github.com/dragneelfps/screenshot-uploader/releases/download/v0.5.8/SHA256SUMS.txt",
+                "size": 1
+            }]
+        }))
+        .unwrap();
+        assert!(parse_latest_release(&wrong_asset, "0.5.7").is_err());
+
+        let without_assets =
+            parse_latest_release(&release_json("v0.5.8", false, false), "0.5.7").unwrap();
+        assert!(without_assets.installer_name.is_none());
+        assert!(without_assets.download_url.is_none());
+    }
+
+    #[test]
+    fn parses_sha256_checksum_files() {
+        let hash = "a".repeat(64);
+        let contents = format!(
+            "{}  screenshot-uploader-0.5.8.exe\n{hash} *Screenshot-Uploader-Setup-0.5.8.exe\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            parse_checksum(&contents, "Screenshot-Uploader-Setup-0.5.8.exe").unwrap(),
+            hash
+        );
+        assert!(parse_checksum(&contents, "missing.exe").is_err());
+        assert!(
+            parse_checksum(
+                "not-a-hash  Screenshot-Uploader-Setup-0.5.8.exe",
+                "Screenshot-Uploader-Setup-0.5.8.exe"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn picks_a_unique_download_path_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Screenshot-Uploader-Setup-0.5.8.exe");
+        std::fs::write(&first, b"existing").unwrap();
+        let next = unique_download_path(dir.path(), "Screenshot-Uploader-Setup-0.5.8.exe");
+        assert_eq!(
+            next.file_name().and_then(|name| name.to_str()),
+            Some("Screenshot-Uploader-Setup-0.5.8 (1).exe")
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn downloads_update_after_verifying_sha256() {
+        let payload = b"pretend-update-installer-payload";
+        let hash = hex::encode(Sha256::digest(payload));
+        let checksum_body = format!(
+            "{hash}  Screenshot-Uploader-Setup-0.5.8.exe\n{hash}  screenshot-uploader-0.5.8.exe\n"
+        );
+        let checksum_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{checksum_body}",
+            checksum_body.len()
+        );
+        let (checksum_url, _, checksum_handle) = spawn_single_http_response(checksum_response);
+        let download_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            String::from_utf8_lossy(payload)
+        );
+        let (download_url, _, download_handle) = spawn_single_http_response(download_response);
+        let dir = tempfile::tempdir().unwrap();
+        let http = Client::new();
+        let source = DownloadSource {
+            version: "0.5.8",
+            installer_name: "Screenshot-Uploader-Setup-0.5.8.exe",
+            download_url: &download_url,
+            checksum_url: &checksum_url,
+            expected_size: Some(payload.len() as u64),
+        };
+        let mut progress = Vec::new();
+        let downloaded = download_update_from_source(&http, &source, dir.path(), |update| {
+            progress.push(update);
+        })
+        .await
+        .unwrap();
+        checksum_handle.join().unwrap();
+        download_handle.join().unwrap();
+
+        assert_eq!(downloaded.version, "0.5.8");
+        assert_eq!(downloaded.file_name, "Screenshot-Uploader-Setup-0.5.8.exe");
+        assert_eq!(downloaded.bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), payload);
+        assert_eq!(progress.first().unwrap().downloaded_bytes, 0);
+        assert_eq!(
+            progress.last().unwrap().downloaded_bytes,
+            payload.len() as u64
+        );
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 1, "temporary files should be cleaned up");
+    }
+
+    #[tokio::test]
+    async fn rejects_update_when_checksum_does_not_match() {
+        let payload = b"tampered-update-installer-payload";
+        let checksum_body = format!("{}  Screenshot-Uploader-Setup-0.5.8.exe\n", "0".repeat(64));
+        let checksum_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{checksum_body}",
+            checksum_body.len()
+        );
+        let (checksum_url, _, checksum_handle) = spawn_single_http_response(checksum_response);
+        let download_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            String::from_utf8_lossy(payload)
+        );
+        let (download_url, _, download_handle) = spawn_single_http_response(download_response);
+        let dir = tempfile::tempdir().unwrap();
+        let http = Client::new();
+        let source = DownloadSource {
+            version: "0.5.8",
+            installer_name: "Screenshot-Uploader-Setup-0.5.8.exe",
+            download_url: &download_url,
+            checksum_url: &checksum_url,
+            expected_size: Some(payload.len() as u64),
+        };
+        let error = download_update_from_source(&http, &source, dir.path(), |_| {})
+            .await
+            .unwrap_err();
+        checksum_handle.join().unwrap();
+        download_handle.join().unwrap();
+        assert!(error.to_string().contains("SHA-256"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

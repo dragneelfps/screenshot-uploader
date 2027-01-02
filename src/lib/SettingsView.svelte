@@ -1,5 +1,11 @@
 <script lang="ts">
-  import type { AccountView, AppStatus, UpdateStatus } from "./types";
+  import type {
+    AccountView,
+    AppStatus,
+    DownloadedUpdate,
+    UpdateDownloadProgress,
+    UpdateStatus,
+  } from "./types";
   import { accountName, accountStorage } from "./account";
   import Icon from "./Icon.svelte";
   import { accountInitials, countConnectedTargets, formatBytes } from "./ui";
@@ -11,6 +17,11 @@
     updateStatus,
     updateChecking,
     updateOpening,
+    updateDownloading,
+    updateDownloadProgress,
+    updateDownloadPercent,
+    downloadedUpdate,
+    openingUpdateFolder,
     autoUpdateBusy,
     steamLookupBusy,
     appVersion,
@@ -18,6 +29,8 @@
     onToggleAutoUpdateCheck,
     onToggleSteamLookupOnline,
     onCheckUpdates,
+    onDownloadUpdate,
+    onOpenUpdateFolder,
     onOpenRelease,
     onOpenPrivacyPolicy,
     onOpenLog,
@@ -33,6 +46,11 @@
     updateStatus: UpdateStatus | null;
     updateChecking: boolean;
     updateOpening: boolean;
+    updateDownloading: boolean;
+    updateDownloadProgress: UpdateDownloadProgress | null;
+    updateDownloadPercent: number;
+    downloadedUpdate: DownloadedUpdate | null;
+    openingUpdateFolder: boolean;
     autoUpdateBusy: boolean;
     steamLookupBusy: boolean;
     appVersion: string;
@@ -40,6 +58,8 @@
     onToggleAutoUpdateCheck: (enabled: boolean) => void;
     onToggleSteamLookupOnline: (enabled: boolean) => void;
     onCheckUpdates: () => void;
+    onDownloadUpdate: () => void;
+    onOpenUpdateFolder: () => void;
     onOpenRelease: () => void;
     onOpenPrivacyPolicy: () => void;
     onOpenLog: () => void;
@@ -230,14 +250,74 @@
             <span class="update-icon"><Icon name="download" size={20} /></span>
             <div class="update-copy">
               <strong>Screenshot Uploader {updateStatus.latestVersion} is available</strong>
-              <p>
-                You are using version {updateStatus.currentVersion}. Download the new installer from GitHub
-                Releases and install it manually.
-              </p>
+              {#if downloadedUpdate}
+                <p>
+                  Downloaded {downloadedUpdate.fileName} ({formatBytes(downloadedUpdate.bytes)}). Run the installer
+                  from your Downloads folder to finish updating.
+                </p>
+              {:else if updateDownloading}
+                <p>
+                  Downloading {updateStatus.installerName ?? "the installer"}…
+                  {#if updateDownloadProgress}
+                    {formatBytes(updateDownloadProgress.downloadedBytes)}{#if updateDownloadProgress.totalBytes}
+                      of {formatBytes(updateDownloadProgress.totalBytes)}{/if}
+                  {/if}
+                </p>
+              {:else}
+                <p>
+                  You are using version {updateStatus.currentVersion}. Download the verified installer from the app
+                  and run it to update.
+                </p>
+              {/if}
+              {#if updateDownloading}
+                <div
+                  class="update-progress"
+                  role="progressbar"
+                  aria-label="Update download progress"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow={Math.round(updateDownloadPercent)}
+                >
+                  <span style={`width:${updateDownloadPercent}%`}></span>
+                </div>
+              {/if}
             </div>
             <div class="update-actions">
+              {#if downloadedUpdate}
+                <button
+                  class="button primary small"
+                  type="button"
+                  onclick={onOpenUpdateFolder}
+                  disabled={openingUpdateFolder}
+                >
+                  {#if openingUpdateFolder}<span class="spinner small"></span>{:else}<Icon name="folder" size={14} />{/if}
+                  {openingUpdateFolder ? "Opening…" : "Open folder"}
+                </button>
+                <button
+                  class="button secondary small"
+                  type="button"
+                  onclick={onDownloadUpdate}
+                  disabled={updateDownloading}
+                >
+                  <Icon name="download" size={14} /> Download again
+                </button>
+              {:else}
+                <button
+                  class="button primary small"
+                  type="button"
+                  onclick={onDownloadUpdate}
+                  disabled={updateDownloading || !updateStatus.installerName}
+                  title={updateStatus.installerName ? undefined : "This release does not include a Windows installer"}
+                >
+                  {#if updateDownloading}
+                    <span class="spinner small"></span> Downloading…
+                  {:else}
+                    <Icon name="download" size={14} /> Download update
+                  {/if}
+                </button>
+              {/if}
               <button
-                class="button primary small"
+                class="button secondary small"
                 type="button"
                 onclick={onOpenRelease}
                 disabled={updateOpening}
@@ -285,12 +365,12 @@
           </label>
         </div>
         <div class="settings-action-row">
-          <span class="settings-action-note">Updates are downloaded manually from GitHub.</span>
+          <span class="settings-action-note">Update downloads only start when you click Download update and are verified with SHA-256.</span>
           <button
             class="button secondary small"
             type="button"
             onclick={onCheckUpdates}
-            disabled={updateChecking}
+            disabled={updateChecking || updateDownloading}
           >
             {#if updateChecking}
               <span class="spinner small"></span> Checking…
