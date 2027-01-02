@@ -6,6 +6,7 @@ import type {
   ConnectOutcome,
   FolderPreview,
   GalleryItem,
+  RevokeOutcome,
   UpdateStatus,
 } from "./types";
 
@@ -27,7 +28,7 @@ export const api = {
   retryConfig: (id: string) => invoke<void>("retry_config", { id }),
   connectConfig: (id: string) => invoke<ConnectOutcome>("connect_config", { id }),
   disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),
-  revokeAccount: (accountId: string) => invoke<void>("revoke_account", { accountId }),
+  revokeAccount: (accountId: string) => invoke<RevokeOutcome>("revoke_account", { accountId }),
   openDriveFolder: (id: string) => invoke<void>("open_drive_folder", { id }),
   setSteamAccount: (accountId: string | null) => invoke<void>("set_steam_account", { accountId }),
   setSteamEnabled: (enabled: boolean) => invoke<void>("set_steam_enabled", { enabled }),

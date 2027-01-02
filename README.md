@@ -11,7 +11,7 @@ A cross-platform desktop app that watches folders for new images and uploads the
 - Upload activity rows include live thumbnails of the local screenshot files.
 - Creates nested Drive folders, uploads with resumable sessions, and opens destinations in the browser.
 - One-click **Steam Screenshots** and **NVIDIA Screenshots** integrations with per-game Drive folders.
-- Multiple folder configurations, shared Google accounts with one credential per account, bundled OAuth client, per-user tokens in the OS keychain, tray operation, launch at login, and single-instance handling.
+- Multiple folder configurations, shared Google accounts with one credential per account, bundled OAuth client, per-user tokens in the OS keychain (with a protected local fallback when the keychain is unavailable), tray operation, launch at login, and single-instance handling.
 - Automatic GitHub release checks notify when a newer version is available and open its release page for manual download and installation.
 - Uses Google's non-sensitive `drive.file` scope. Folders are created inside an app-managed area of your Google Drive.
 
@@ -80,7 +80,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-For local development, `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` override compiled credentials at runtime:
+For local development, debug builds honor `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` as runtime overrides for compiled credentials. Release builds ignore runtime environment overrides and only use credentials compiled in at build time:
 
 ```powershell
 npm run build
@@ -98,13 +98,13 @@ Start hidden in the tray with `--background`.
 
 ## Data locations
 
-| Platform | Configuration | Database and logs |
+| Platform | Configuration | Database, logs, and token fallback |
 |---|---|---|
-| Windows | `%APPDATA%\screenshot-uploader\config.json` | `%LOCALAPPDATA%\screenshot-uploader\` |
-| macOS | `~/Library/Application Support/screenshot-uploader/config.json` | `~/Library/Caches/screenshot-uploader/` |
-| Linux | `${XDG_CONFIG_HOME:-~/.config}/screenshot-uploader/config.json` | `${XDG_CACHE_HOME:-~/.cache}/screenshot-uploader/` |
+| Windows | `%APPDATA%\screenshot-uploader\config.json` | `%LOCALAPPDATA%\screenshot-uploader\` (`tokens\` for fallback files) |
+| macOS | `~/Library/Application Support/screenshot-uploader/config.json` | `~/Library/Caches/screenshot-uploader/` (`tokens/` for fallback files) |
+| Linux | `${XDG_CONFIG_HOME:-~/.config}/screenshot-uploader/config.json` | `${XDG_CACHE_HOME:-~/.cache}/screenshot-uploader/` (`tokens/` for fallback files) |
 
-Tokens are stored under the service name `screenshot-uploader` in the OS keychain, with an owner-protected file fallback in `tokens/`. Logs rotate in `logs/app.log`.
+Tokens are stored under the service name `screenshot-uploader` in the OS keychain. If the keychain is unavailable, they fall back to `tokens/` in the local data directory (shown above): encrypted with current-user DPAPI on Windows, or owner-only file permissions on macOS and Linux. Legacy fallback files are migrated from the configuration directory at startup. Logs rotate in `logs/app.log`.
 
 ## Releases
 

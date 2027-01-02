@@ -2830,6 +2830,23 @@ select:focus-visible {
   font-size: 9px;
 }
 
+.privacy-card.warning {
+  border-color: rgba(244, 189, 112, 0.24);
+  background: rgba(244, 189, 112, 0.065);
+}
+
+.privacy-card.warning .privacy-icon {
+  color: var(--amber);
+}
+
+.privacy-card.warning strong {
+  color: #d9af75;
+}
+
+.privacy-card.warning p {
+  color: #a89175;
+}
+
 /* Status bar */
 .statusbar {
   display: flex;

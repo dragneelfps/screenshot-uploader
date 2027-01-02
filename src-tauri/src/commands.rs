@@ -5,7 +5,9 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::config::{Config, ConfigInput};
-use crate::service::{AppStatus, ConnectOutcome, FolderPreview, GalleryItem, Service};
+use crate::service::{
+    AppStatus, ConnectOutcome, FolderPreview, GalleryItem, RevokeOutcome, Service,
+};
 use crate::updates::UpdateStatus;
 
 #[derive(Default)]
@@ -122,7 +124,7 @@ pub async fn disconnect_config(service: State<'_, Arc<Service>>, id: String) -> 
 pub async fn revoke_account(
     service: State<'_, Arc<Service>>,
     account_id: String,
-) -> Result<(), String> {
+) -> Result<RevokeOutcome, String> {
     service
         .revoke_account(&account_id)
         .await

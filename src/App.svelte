@@ -431,8 +431,8 @@
       if (outcome.usedFallback) {
         notify(
           "warning",
-          "Connected, but the OS keychain was unavailable. The token was saved to a local file in the app configuration directory.",
-          11000,
+          "Connected, but the OS keychain was unavailable. The token was saved to a fallback file in the app’s local data directory (Windows DPAPI-encrypted for your user; owner-only permissions on macOS/Linux).",
+          14000,
         );
       } else {
         notify("success", `“${name}” is connected to Google Drive.`);
@@ -490,10 +490,14 @@
       confirmLabel: "Revoke access",
       danger: true,
       action: async () => {
-        await api.revokeAccount(account.permissionId);
+        const outcome = await api.revokeAccount(account.permissionId);
         confirmState = null;
         await refresh(true);
-        notify("info", `Revoked Google access for ${label}.`);
+        if (outcome.warning) {
+          notify("warning", outcome.warning, 16000);
+        } else {
+          notify("info", `Revoked Google access for ${label}.`);
+        }
       },
     };
   }

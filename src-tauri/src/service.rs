@@ -151,6 +151,7 @@ pub struct NvidiaView {
 pub struct AppStatus {
     pub running: bool,
     pub oauth_configured: bool,
+    pub credential_fallback: bool,
     pub configs: Vec<ConfigView>,
     pub steam: SteamView,
     pub nvidia: NvidiaView,
@@ -162,6 +163,13 @@ pub struct AppStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectOutcome {
     pub used_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeOutcome {
+    pub remote_revoked: bool,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -201,16 +209,28 @@ pub struct Service {
     connected: Mutex<HashSet<String>>,
     steam: Mutex<SteamRuntimeInfo>,
     nvidia: Mutex<NvidiaRuntimeInfo>,
+    revoke_endpoint: String,
 }
 
 impl Service {
     pub fn new(paths: AppPaths) -> Result<Arc<Self>> {
+        let credentials = Arc::new(CredentialStore::new_with_legacy(
+            &paths.token_dir,
+            Some(&paths.legacy_token_dir),
+        )?);
+        Self::new_with_credentials(paths, credentials, oauth::REVOKE_ENDPOINT.to_owned())
+    }
+
+    fn new_with_credentials(
+        paths: AppPaths,
+        credentials: Arc<CredentialStore>,
+        revoke_endpoint: String,
+    ) -> Result<Arc<Self>> {
         let config_store = ConfigStore::open(&paths.config_file)?;
         let uploads = Arc::new(UploadStore::open(&paths.database)?);
         uploads
             .recover_interrupted()
             .context("recover interrupted uploads at startup")?;
-        let credentials = Arc::new(CredentialStore::new(&paths.token_dir)?);
         let http = Client::builder()
             .user_agent(format!("ScreenshotUploader/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
@@ -236,6 +256,7 @@ impl Service {
             connected: Mutex::new(HashSet::new()),
             steam: Mutex::new(SteamRuntimeInfo::default()),
             nvidia: Mutex::new(NvidiaRuntimeInfo::default()),
+            revoke_endpoint,
         }))
     }
 
@@ -277,6 +298,10 @@ impl Service {
             {
                 connected.insert(config.id.clone());
             }
+        }
+        for account in self.uploads.list_accounts()? {
+            let key = account_credential_key(&account.permission_id);
+            let _ = self.credentials.load_async(&key).await;
         }
         if let Ok(mut cache) = self.connected.lock() {
             *cache = connected;
@@ -785,6 +810,7 @@ impl Service {
         Ok(AppStatus {
             running: snapshot.running,
             oauth_configured,
+            credential_fallback: self.credentials.fallback_in_use(),
             configs: views,
             steam: steam_view,
             nvidia: nvidia_view,
@@ -1517,7 +1543,7 @@ impl Service {
         self.reload().await
     }
 
-    pub async fn revoke_account(&self, account_id: &str) -> Result<()> {
+    pub async fn revoke_account(&self, account_id: &str) -> Result<RevokeOutcome> {
         let accounts = self.uploads.list_accounts()?;
         if !accounts
             .iter()
@@ -1526,44 +1552,98 @@ impl Service {
             bail!("Google account not found");
         }
         let key = account_credential_key(account_id);
-        if let Some(token) = self.credentials.load_async(&key).await? {
-            let token_to_revoke = if !token.refresh_token.is_empty() {
-                token.refresh_token.as_str()
-            } else {
-                token.access_token.as_str()
-            };
-            oauth::revoke_token(&self.http, token_to_revoke)
-                .await
-                .map_err(|err| anyhow!("{err}"))?;
+        let token_to_revoke = match self.credentials.load_async(&key).await {
+            Ok(Some(token)) => {
+                let value = if !token.refresh_token.is_empty() {
+                    token.refresh_token
+                } else {
+                    token.access_token
+                };
+                (!value.is_empty()).then_some(value)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "read stored Google token before revoke");
+                None
+            }
+        };
+        // Local-first: remove the stored credential, account, bindings, and
+        // destinations before contacting Google so offline revokes always
+        // complete locally.
+        let local_result = self.clear_local_account_state(account_id, &key).await;
+        let mut remote_revoked = false;
+        let warning = match token_to_revoke {
+            Some(token) => {
+                match oauth::revoke_token_at(&self.http, &token, &self.revoke_endpoint).await {
+                    Ok(()) => {
+                        remote_revoked = true;
+                        None
+                    }
+                    Err(err) => Some(revoke_warning(&err.to_string())),
+                }
+            }
+            None => Some(revoke_warning("no stored Google token was available")),
+        };
+        local_result?;
+        Ok(RevokeOutcome {
+            remote_revoked,
+            warning,
+        })
+    }
+
+    async fn clear_local_account_state(&self, account_id: &str, key: &str) -> Result<()> {
+        let mut errors = Vec::new();
+        if let Err(err) = self.credentials.delete_async(key).await {
+            errors.push(format!("remove credentials: {err}"));
         }
-        self.credentials.delete_async(&key).await?;
-        self.uploads.delete_account(account_id)?;
-        let configs_to_clear: Vec<Config> = {
-            let mut store = self
-                .configs
-                .lock()
-                .map_err(|_| anyhow!("configuration lock poisoned"))?;
-            let configs: Vec<Config> = store
-                .configs()
-                .into_iter()
-                .filter(|config| config.account_id.as_deref() == Some(account_id))
-                .collect();
-            for config in &configs {
-                store.set_account(&config.id, None)?;
+        if let Err(err) = self.uploads.delete_account(account_id) {
+            errors.push(format!("remove account: {err}"));
+        }
+        let configs_to_clear: Vec<Config> = match self.configs.lock() {
+            Ok(mut store) => {
+                let configs: Vec<Config> = store
+                    .configs()
+                    .into_iter()
+                    .filter(|config| config.account_id.as_deref() == Some(account_id))
+                    .collect();
+                for config in &configs {
+                    if let Err(err) = store.set_account(&config.id, None) {
+                        errors.push(format!("unbind {}: {err}", config.id));
+                    }
+                }
+                if store.steam_settings().account_id.as_deref() == Some(account_id)
+                    && let Err(err) = store.set_steam_account(None)
+                {
+                    errors.push(format!("unbind Steam screenshots: {err}"));
+                }
+                if store.nvidia_settings().account_id.as_deref() == Some(account_id)
+                    && let Err(err) = store.set_nvidia_account(None)
+                {
+                    errors.push(format!("unbind NVIDIA screenshots: {err}"));
+                }
+                configs
             }
-            if store.steam_settings().account_id.as_deref() == Some(account_id) {
-                store.set_steam_account(None)?;
+            Err(_) => {
+                errors.push("configuration lock poisoned".into());
+                Vec::new()
             }
-            if store.nvidia_settings().account_id.as_deref() == Some(account_id) {
-                store.set_nvidia_account(None)?;
-            }
-            configs
         };
         for config in configs_to_clear {
-            self.uploads
-                .reset_destination(&config.id, "", &config.remote_root)?;
+            if let Err(err) = self
+                .uploads
+                .reset_destination(&config.id, "", &config.remote_root)
+            {
+                errors.push(format!("reset destination {}: {err}", config.id));
+            }
         }
-        self.reload().await
+        if let Err(err) = self.reload().await {
+            errors.push(format!("reload: {err}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("remove local Google account state: {}", errors.join("; "))
+        }
     }
 
     pub async fn connect(&self, id: &str) -> Result<ConnectOutcome> {
@@ -1704,6 +1784,12 @@ impl Service {
     }
 }
 
+fn revoke_warning(reason: &str) -> String {
+    format!(
+        "Removed this Google account locally, but online access could not be revoked ({reason}). Revoke Screenshot Uploader's access manually at https://myaccount.google.com/permissions."
+    )
+}
+
 fn gallery_drive_url(remote_file_id: &str) -> Result<String> {
     let remote_file_id = remote_file_id.trim();
     if remote_file_id.is_empty() {
@@ -1732,13 +1818,30 @@ impl Drop for ConnectingGuard {
 mod tests {
     use super::*;
     use crate::config::ConfigInput;
-    use crate::credentials::OAuthToken;
+    use crate::credentials::{MockKeychain, OAuthToken};
     use tempfile::tempdir;
     use uuid::Uuid;
 
     fn test_service(root: &std::path::Path) -> Arc<Service> {
         let paths = AppPaths::from_roots(root.join("config"), root.join("data")).unwrap();
         Service::new(paths).unwrap()
+    }
+
+    fn test_service_with_keychain(
+        root: &std::path::Path,
+        keychain: Arc<MockKeychain>,
+        revoke_endpoint: String,
+    ) -> Arc<Service> {
+        let paths = AppPaths::from_roots(root.join("config"), root.join("data")).unwrap();
+        let credentials = Arc::new(
+            CredentialStore::with_test_keychain(
+                &paths.token_dir,
+                Some(&paths.legacy_token_dir),
+                keychain,
+            )
+            .unwrap(),
+        );
+        Service::new_with_credentials(paths, credentials, revoke_endpoint).unwrap()
     }
 
     #[tokio::test]
@@ -1889,7 +1992,14 @@ mod tests {
             expires_at: Utc::now(),
         };
         service.credentials.save(&account_key, &empty).unwrap();
-        service.revoke_account(&account_id).await.unwrap();
+        let outcome = service.revoke_account(&account_id).await.unwrap();
+        assert!(!outcome.remote_revoked);
+        assert!(
+            outcome
+                .warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("myaccount.google.com/permissions"))
+        );
         assert!(service.uploads.list_accounts().unwrap().is_empty());
         assert!(
             service
@@ -2352,6 +2462,212 @@ mod tests {
                 .all(|item| !item.relative_path.contains("/thumbnails/"))
         );
         assert!(items.iter().all(|item| item.file_name != "missing.png"));
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_reports_credential_fallback_and_clears_after_delete() {
+        let dir = tempdir().unwrap();
+        let service = test_service_with_keychain(
+            dir.path(),
+            Arc::new(MockKeychain::unavailable()),
+            oauth::REVOKE_ENDPOINT.to_owned(),
+        );
+        let account_id = format!("test-account-{}", Uuid::new_v4().simple());
+        let key = account_credential_key(&account_id);
+        let token = OAuthToken {
+            access_token: "access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        assert!(service.credentials.save(&key, &token).unwrap());
+        service
+            .uploads
+            .upsert_account(&AccountRecord {
+                permission_id: account_id.clone(),
+                email: "ada@example.com".into(),
+                display_name: "Ada".into(),
+                auth_status: "connected".into(),
+                storage_limit: Some(100),
+                storage_usage: Some(25),
+            })
+            .unwrap();
+        service.reload().await.unwrap();
+        assert!(service.status().unwrap().credential_fallback);
+        assert!(service.credentials.fallback_in_use());
+
+        service.credentials.delete(&key).unwrap();
+        service.reload().await.unwrap();
+        assert!(!service.status().unwrap().credential_fallback);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn revoke_account_removes_local_state_when_remote_revocation_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service_with_keychain(
+            dir.path(),
+            Arc::new(MockKeychain::unavailable()),
+            format!("http://{address}/revoke"),
+        );
+        let account_id = format!("test-account-{}", Uuid::new_v4().simple());
+        let key = account_credential_key(&account_id);
+        let token = OAuthToken {
+            access_token: "offline-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "offline-refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        assert!(service.credentials.save(&key, &token).unwrap());
+        service
+            .uploads
+            .upsert_account(&AccountRecord {
+                permission_id: account_id.clone(),
+                email: "ada@example.com".into(),
+                display_name: "Ada".into(),
+                auth_status: "connected".into(),
+                storage_limit: Some(100),
+                storage_usage: Some(25),
+            })
+            .unwrap();
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Folder".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: Some(account_id.clone()),
+                include_existing: None,
+            })
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                "/tmp/a.png",
+                "a.png",
+                "fp",
+                "md5",
+                &account_id,
+                "Screenshots",
+            )
+            .unwrap();
+        let job = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_success(&job, "drive-id").unwrap();
+        service.reload().await.unwrap();
+        assert!(service.status().unwrap().credential_fallback);
+
+        let outcome = service.revoke_account(&account_id).await.unwrap();
+        assert!(!outcome.remote_revoked);
+        let warning = outcome.warning.unwrap();
+        assert!(
+            warning.contains("Removed this Google account locally"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("myaccount.google.com/permissions"),
+            "{warning}"
+        );
+        server.await.unwrap();
+
+        assert!(service.uploads.list_accounts().unwrap().is_empty());
+        assert!(
+            service
+                .credentials
+                .load_async(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!service.credentials.fallback_in_use());
+        assert!(!service.status().unwrap().credential_fallback);
+        let updated = service.configs.lock().unwrap().get(&config.id).unwrap();
+        assert!(updated.account_id.is_none());
+        let stats = service.uploads.stats(&config.id).unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn revoke_account_reports_remote_revocation_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let dir = tempdir().unwrap();
+        let service = test_service_with_keychain(
+            dir.path(),
+            Arc::new(MockKeychain::unavailable()),
+            format!("http://{address}/revoke"),
+        );
+        let account_id = format!("test-account-{}", Uuid::new_v4().simple());
+        let key = account_credential_key(&account_id);
+        let token = OAuthToken {
+            access_token: "online-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "online-refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        service.credentials.save(&key, &token).unwrap();
+        service
+            .uploads
+            .upsert_account(&AccountRecord {
+                permission_id: account_id.clone(),
+                email: "ada@example.com".into(),
+                display_name: "Ada".into(),
+                auth_status: "connected".into(),
+                storage_limit: None,
+                storage_usage: None,
+            })
+            .unwrap();
+        let outcome = service.revoke_account(&account_id).await.unwrap();
+        assert!(outcome.remote_revoked);
+        assert!(outcome.warning.is_none());
+        server.await.unwrap();
+        assert!(service.uploads.list_accounts().unwrap().is_empty());
+        assert!(
+            service
+                .credentials
+                .load_async(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
         service.engine.shutdown().await;
     }
 }

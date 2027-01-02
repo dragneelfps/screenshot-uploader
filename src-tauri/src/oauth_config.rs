@@ -39,17 +39,44 @@ pub enum OAuthConfigError {
     IncompleteLegacy,
 }
 
-/// Runtime environment overrides are intended for development. Release builds
-/// use compile-time values, and legacy configuration remains a final fallback.
+#[cfg(debug_assertions)]
+fn runtime_env_overrides() -> (String, String) {
+    (
+        std::env::var(ENV_CLIENT_ID).unwrap_or_default(),
+        std::env::var(ENV_CLIENT_SECRET).unwrap_or_default(),
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn runtime_env_overrides() -> (String, String) {
+    (String::new(), String::new())
+}
+
+fn select_runtime_override<'a>(
+    debug_build: bool,
+    env_id: &'a str,
+    env_secret: &'a str,
+) -> (&'a str, &'a str) {
+    if debug_build {
+        (env_id, env_secret)
+    } else {
+        ("", "")
+    }
+}
+
+/// Runtime environment overrides are intended for development and are only
+/// honored by debug builds. Release builds use compile-time values, and legacy
+/// configuration remains a final fallback.
 pub fn resolve(
     legacy_client_id: &str,
     legacy_client_secret: &str,
 ) -> Result<ResolvedClient, OAuthConfigError> {
-    let env_id = std::env::var(ENV_CLIENT_ID).unwrap_or_default();
-    let env_secret = std::env::var(ENV_CLIENT_SECRET).unwrap_or_default();
+    let (env_id, env_secret) = runtime_env_overrides();
+    let (env_id, env_secret) =
+        select_runtime_override(cfg!(debug_assertions), env_id.trim(), env_secret.trim());
     choose(
-        env_id.trim(),
-        env_secret.trim(),
+        env_id,
+        env_secret,
         BUILT_CLIENT_ID.trim(),
         BUILT_CLIENT_SECRET.trim(),
         legacy_client_id.trim(),
@@ -137,6 +164,29 @@ mod tests {
 
         let client = choose("", "", "", "", "legacy-id", "legacy-secret").unwrap();
         assert_eq!(client.source, "legacy configuration");
+    }
+
+    #[test]
+    fn runtime_environment_overrides_apply_only_to_debug_builds() {
+        assert_eq!(
+            select_runtime_override(true, "env-id", "env-secret"),
+            ("env-id", "env-secret")
+        );
+        assert_eq!(
+            select_runtime_override(false, "env-id", "env-secret"),
+            ("", "")
+        );
+        let release_client = choose(
+            select_runtime_override(false, "env-id", "env-secret").0,
+            select_runtime_override(false, "env-id", "env-secret").1,
+            "build-id",
+            "build-secret",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(release_client.source, "build");
+        assert_eq!(release_client.client_id, "build-id");
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub log_dir: PathBuf,
     pub token_dir: PathBuf,
+    pub legacy_token_dir: PathBuf,
     pub config_file: PathBuf,
     pub database: PathBuf,
     pub log_file: PathBuf,
@@ -36,7 +37,8 @@ impl AppPaths {
         let config_dir = config_dir.as_ref().to_path_buf();
         let data_dir = data_dir.as_ref().to_path_buf();
         let log_dir = data_dir.join("logs");
-        let token_dir = config_dir.join("tokens");
+        let token_dir = data_dir.join("tokens");
+        let legacy_token_dir = config_dir.join("tokens");
         let paths = Self {
             config_file: config_dir.join("config.json"),
             database: data_dir.join("uploads.db"),
@@ -45,6 +47,7 @@ impl AppPaths {
             data_dir,
             log_dir,
             token_dir,
+            legacy_token_dir,
         };
         for dir in [
             &paths.config_dir,

@@ -145,6 +145,7 @@ export interface GalleryItem {
 export interface AppStatus {
   running: boolean;
   oauthConfigured: boolean;
+  credentialFallback: boolean;
   configs: ConfigView[];
   steam: SteamView;
   nvidia: NvidiaView;
@@ -154,6 +155,11 @@ export interface AppStatus {
 
 export interface ConnectOutcome {
   usedFallback: boolean;
+}
+
+export interface RevokeOutcome {
+  remoteRevoked: boolean;
+  warning: string | null;
 }
 
 export interface UpdateStatus {

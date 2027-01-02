@@ -16,7 +16,7 @@ use crate::oauth_config::ResolvedClient;
 pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-const REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
+pub(crate) const REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_HEADER_LIMIT: usize = 16 * 1024;
 
@@ -436,6 +436,7 @@ async fn parse_token_response(
     ))
 }
 
+#[allow(dead_code)]
 pub async fn revoke_token(http: &reqwest::Client, token: &str) -> Result<(), OAuthError> {
     revoke_token_at(http, token, REVOKE_ENDPOINT).await
 }

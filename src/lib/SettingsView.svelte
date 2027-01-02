@@ -274,16 +274,30 @@
             Quit app
           </button>
         </div>
-        <div class="privacy-card">
-          <span class="privacy-icon"><Icon name="shield" size={19} /></span>
-          <div>
-            <strong>Private by design</strong>
-            <p>
-              Screenshot Uploader uses Google’s non-sensitive <code>drive.file</code> scope and only accesses
-              files it creates. Sign-in tokens stay in your operating system’s keychain.
-            </p>
+        {#if status.credentialFallback}
+          <div class="privacy-card warning" role="status">
+            <span class="privacy-icon"><Icon name="alert" size={19} /></span>
+            <div>
+              <strong>Fallback token storage in use</strong>
+              <p>
+                Your operating system keychain is unavailable, so sign-in tokens are stored in a fallback file
+                in the app’s local data directory. On Windows the file is encrypted with Windows DPAPI for your
+                user account; on macOS and Linux it is protected by owner-only file permissions.
+              </p>
+            </div>
           </div>
-        </div>
+        {:else}
+          <div class="privacy-card">
+            <span class="privacy-icon"><Icon name="shield" size={19} /></span>
+            <div>
+              <strong>Private by design</strong>
+              <p>
+                Screenshot Uploader uses Google’s non-sensitive <code>drive.file</code> scope and only accesses
+                files it creates. Sign-in tokens are stored in your operating system’s keychain.
+              </p>
+            </div>
+          </div>
+        {/if}
       </div>
     </section>
   </div>
