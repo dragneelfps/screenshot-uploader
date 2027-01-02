@@ -155,6 +155,20 @@ pub fn clean_path(path: &Path) -> PathBuf {
 const IMAGE_HEADER_LEN: usize = 32;
 const JPEG_READ_BUFFER: usize = 4 * 1024;
 const JPEG_SCAN_CAP: u64 = 512 * 1024;
+pub(crate) const IMAGE_MAX_DIMENSION: u32 = 16_384;
+pub(crate) const IMAGE_MAX_ALLOC_BYTES: u64 = 384 * 1024 * 1024;
+
+/// Decoding limits shared by every server-side image decode or dimension
+/// probe. The dimension cap rejects absurd headers before decoding starts;
+/// the allocation cap keeps full-resolution decodes bounded while still
+/// allowing large multi-monitor screenshots.
+pub(crate) fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(IMAGE_MAX_DIMENSION);
+    limits.max_image_height = Some(IMAGE_MAX_DIMENSION);
+    limits.max_alloc = Some(IMAGE_MAX_ALLOC_BYTES);
+    limits
+}
 
 /// Reads just enough of an image header to determine its pixel dimensions.
 /// Supports PNG, JPEG, GIF, BMP, and WebP without decoding the full image.
@@ -177,10 +191,11 @@ pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     if crate::formats::format_for_path(path)
         .is_some_and(|format| format.content_type == "image/tiff")
     {
-        let reader = image::ImageReader::open(path)
+        let mut reader = image::ImageReader::open(path)
             .ok()?
             .with_guessed_format()
             .ok()?;
+        reader.limits(image_decode_limits());
         let (width, height) = reader.into_dimensions().ok()?;
         return (width > 0 && height > 0).then_some((width, height));
     }
@@ -670,6 +685,24 @@ mod tests {
         let invalid = root.path().join("invalid.png");
         fs::write(&invalid, b"not an image").unwrap();
         assert_eq!(image_dimensions(&invalid), None);
+    }
+
+    #[test]
+    fn decode_limits_bound_dimensions_and_allocation() {
+        let limits = image_decode_limits();
+        assert_eq!(limits.max_image_width, Some(IMAGE_MAX_DIMENSION));
+        assert_eq!(limits.max_image_height, Some(IMAGE_MAX_DIMENSION));
+        assert_eq!(limits.max_alloc, Some(IMAGE_MAX_ALLOC_BYTES));
+    }
+
+    #[test]
+    fn dimensions_reject_oversized_tiff() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("wide.tiff");
+        image::RgbImage::from_pixel(IMAGE_MAX_DIMENSION + 1, 1, image::Rgb([1, 2, 3]))
+            .save(&path)
+            .unwrap();
+        assert_eq!(image_dimensions(&path), None);
     }
 
     fn jpeg_with_padding_before_sof(padding: usize) -> Vec<u8> {

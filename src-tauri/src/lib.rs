@@ -116,8 +116,8 @@ pub fn run() {
             let service = ctx.app_handle().state::<Arc<Service>>().inner().clone();
             let uri = request.uri().clone();
             let headers = request.headers().clone();
-            std::thread::spawn(move || {
-                responder.respond(gallery::asset_response(&service, &uri, &headers));
+            gallery::spawn_asset_response(service, uri, headers, move |response| {
+                responder.respond(response);
             });
         })
         .manage(service.clone())

@@ -1,10 +1,13 @@
 //! Custom `gallery://` protocol used to display local screenshots in the
 //! Gallery. Files are served by their upload ID, never by an arbitrary path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -22,13 +25,265 @@ const APP_ORIGINS: [&str; 3] = [
 const DEV_ORIGINS: [&str; 2] = ["http://127.0.0.1:1420", "http://localhost:1420"];
 const THUMB_WIDTH: u32 = 640;
 const THUMB_HEIGHT: u32 = 400;
-const THUMB_MAX_DIMENSION: u32 = 16_384;
 const THUMB_CACHE_DIR: &str = "gallery_thumbs";
+const GALLERY_WORKER_THREADS: usize = 4;
 pub const THUMBNAIL_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const THUMBNAIL_CACHE_MAX_AGE_DAYS: u64 = 30;
 pub const THUMBNAIL_CACHE_MAX_AGE: Duration =
     Duration::from_secs(THUMBNAIL_CACHE_MAX_AGE_DAYS * 24 * 60 * 60);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    queue: VecDeque<PoolJob>,
+    closed: bool,
+}
+
+struct BoundedPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    available: Condvar,
+}
+
+impl BoundedPool {
+    fn new(workers: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            available: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let shared = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("gallery-worker-{index}"))
+                .spawn(move || worker_loop(shared))
+                .expect("spawn gallery worker thread");
+            handles.push(handle);
+        }
+        Self {
+            shared,
+            workers: handles,
+        }
+    }
+
+    fn execute<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        state.queue.push_back(Box::new(job));
+        drop(state);
+        self.shared.available.notify_one();
+    }
+}
+
+impl Drop for BoundedPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+        }
+        self.shared.available.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<PoolShared>) {
+    loop {
+        let job = {
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    break Some(job);
+                }
+                if state.closed {
+                    break None;
+                }
+                state = shared
+                    .available
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        let _ = catch_unwind(AssertUnwindSafe(job));
+    }
+}
+
+fn gallery_pool() -> &'static BoundedPool {
+    static POOL: OnceLock<BoundedPool> = OnceLock::new();
+    POOL.get_or_init(|| BoundedPool::new(GALLERY_WORKER_THREADS))
+}
+
+/// Runs the blocking gallery response on the bounded gallery worker pool
+/// instead of spawning an OS thread per request.
+pub fn spawn_asset_response<F>(service: Arc<Service>, uri: Uri, headers: HeaderMap, respond: F)
+where
+    F: FnOnce(Response<Vec<u8>>) + Send + 'static,
+{
+    gallery_pool().execute(move || {
+        respond(asset_response(&service, &uri, &headers));
+    });
+}
+
+struct FlightState {
+    done: bool,
+    result: Option<Vec<u8>>,
+}
+
+struct ThumbnailFlight {
+    state: Mutex<FlightState>,
+    ready: Condvar,
+    waiters: AtomicUsize,
+}
+
+impl ThumbnailFlight {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FlightState {
+                done: false,
+                result: None,
+            }),
+            ready: Condvar::new(),
+            waiters: AtomicUsize::new(0),
+        }
+    }
+
+    fn wait(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.result.clone()
+    }
+
+    fn complete(&self, result: Option<Vec<u8>>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.done {
+            return;
+        }
+        state.result = result;
+        state.done = true;
+        self.ready.notify_all();
+    }
+}
+
+static THUMBNAIL_FLIGHTS: OnceLock<Mutex<HashMap<PathBuf, Arc<ThumbnailFlight>>>> = OnceLock::new();
+
+fn thumbnail_flights() -> &'static Mutex<HashMap<PathBuf, Arc<ThumbnailFlight>>> {
+    THUMBNAIL_FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct LeaderGuard {
+    key: PathBuf,
+    flight: Arc<ThumbnailFlight>,
+    completed: bool,
+}
+
+impl LeaderGuard {
+    fn finish(mut self, result: Option<Vec<u8>>) {
+        remove_flight(&self.key, &self.flight);
+        self.flight.complete(result);
+        self.completed = true;
+    }
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            remove_flight(&self.key, &self.flight);
+            self.flight.complete(None);
+        }
+    }
+}
+
+enum FlightRole {
+    Leader(LeaderGuard),
+    Follower(Arc<ThumbnailFlight>),
+}
+
+fn remove_flight(key: &Path, flight: &Arc<ThumbnailFlight>) {
+    let mut flights = thumbnail_flights()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if flights
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, flight))
+    {
+        flights.remove(key);
+    }
+}
+
+fn single_flight_thumbnail<F>(cache_path: &Path, decode: F) -> Option<Vec<u8>>
+where
+    F: FnOnce() -> Option<Vec<u8>>,
+{
+    if let Ok(bytes) = fs::read(cache_path) {
+        return Some(bytes);
+    }
+    let role = {
+        let mut flights = thumbnail_flights()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match flights.get(cache_path) {
+            Some(flight) => {
+                flight.waiters.fetch_add(1, Ordering::Relaxed);
+                FlightRole::Follower(Arc::clone(flight))
+            }
+            None => {
+                let flight = Arc::new(ThumbnailFlight::new());
+                flights.insert(cache_path.to_path_buf(), Arc::clone(&flight));
+                FlightRole::Leader(LeaderGuard {
+                    key: cache_path.to_path_buf(),
+                    flight,
+                    completed: false,
+                })
+            }
+        }
+    };
+    match role {
+        FlightRole::Follower(flight) => {
+            let result = flight.wait();
+            flight.waiters.fetch_sub(1, Ordering::Relaxed);
+            result
+        }
+        FlightRole::Leader(guard) => {
+            if let Ok(bytes) = fs::read(&guard.key) {
+                guard.finish(Some(bytes.clone()));
+                return Some(bytes);
+            }
+            let result = decode();
+            guard.finish(result.clone());
+            result
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ThumbnailPruneStats {
@@ -154,19 +409,19 @@ fn thumbnail_bytes(service: &Service, id: i64, path: &Path) -> Option<Vec<u8>> {
         .unwrap_or(0);
     let cache_dir = thumbnail_cache_dir(&service.paths.data_dir);
     let cache_path = cache_dir.join(format!("{id}-{modified_ms}-{}.jpg", metadata.len()));
-    if let Ok(bytes) = fs::read(&cache_path) {
-        return Some(bytes);
-    }
+    single_flight_thumbnail(&cache_path, || {
+        let bytes = decode_thumbnail(path)?;
+        write_thumbnail_cache(&cache_dir, id, &cache_path, &bytes);
+        Some(bytes)
+    })
+}
 
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(THUMB_MAX_DIMENSION);
-    limits.max_image_height = Some(THUMB_MAX_DIMENSION);
-    let reader = image::ImageReader::open(path)
+fn decode_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?;
-    let mut reader = reader;
-    reader.limits(limits);
+    reader.limits(files::image_decode_limits());
     let image = reader.decode().ok()?;
     // JPEG encoding requires RGB data; alpha/16-bit decoded formats (GIF, WebP,
     // TIFF, PNG with alpha) must be flattened first.
@@ -181,21 +436,23 @@ fn thumbnail_bytes(service: &Service, id: i64, path: &Path) -> Option<Vec<u8>> {
         image::ColorType::Rgb8.into(),
     )
     .ok()?;
+    Some(bytes)
+}
 
-    if fs::create_dir_all(&cache_dir).is_ok() {
+fn write_thumbnail_cache(cache_dir: &Path, id: i64, cache_path: &Path, bytes: &[u8]) {
+    if fs::create_dir_all(cache_dir).is_ok() {
         let temp = cache_dir.join(format!(
             ".{id}-{}.tmp",
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = fs::write(&temp, &bytes).is_ok();
-        let renamed = written && fs::rename(&temp, &cache_path).is_ok();
+        let written = fs::write(&temp, bytes).is_ok();
+        let renamed = written && fs::rename(&temp, cache_path).is_ok();
         if !renamed {
             let _ = fs::remove_file(&temp);
         } else {
-            remove_superseded_thumbnails(&cache_dir, id, &cache_path);
+            remove_superseded_thumbnails(cache_dir, id, cache_path);
         }
     }
-    Some(bytes)
 }
 
 pub fn thumbnail_cache_dir(data_dir: &Path) -> PathBuf {
@@ -381,6 +638,163 @@ mod tests {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_times(fs::FileTimes::new().set_modified(modified))
             .unwrap();
+    }
+
+    fn wait_for_waiter(cache_path: &Path, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let waiters = thumbnail_flights()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(cache_path)
+                .map(|flight| flight.waiters.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            if waiters >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} thumbnail flight waiter(s)"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn bounded_pool_limits_concurrency_and_drains_queue() {
+        let pool = BoundedPool::new(2);
+        const JOBS: usize = 8;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        for _ in 0..JOBS {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let started = Arc::clone(&started);
+            let gate = Arc::clone(&gate);
+            let done_tx = done_tx.clone();
+            pool.execute(move || {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                started.fetch_add(1, Ordering::SeqCst);
+                let (lock, ready) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = ready.wait(released).unwrap();
+                }
+                drop(released);
+                active.fetch_sub(1, Ordering::SeqCst);
+                done_tx.send(()).unwrap();
+            });
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workers did not start"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
+
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        for _ in 0..JOBS {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("pooled job should complete");
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
+        assert_eq!(started.load(Ordering::SeqCst), JOBS);
+        assert!(done_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn thumbnail_single_flight_shares_one_decode() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("1-10-5.jpg");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let leader_path = cache_path.clone();
+        let leader_calls = Arc::clone(&calls);
+        let leader = std::thread::spawn(move || {
+            single_flight_thumbnail(&leader_path, || {
+                leader_calls.fetch_add(1, Ordering::SeqCst);
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Some(b"thumb".to_vec())
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let follower_path = cache_path.clone();
+        let follower_calls = Arc::clone(&calls);
+        let follower = std::thread::spawn(move || {
+            single_flight_thumbnail(&follower_path, || {
+                follower_calls.fetch_add(1, Ordering::SeqCst);
+                Some(b"other".to_vec())
+            })
+        });
+        wait_for_waiter(&cache_path, 1);
+        release_tx.send(()).unwrap();
+
+        assert_eq!(leader.join().unwrap(), Some(b"thumb".to_vec()));
+        assert_eq!(follower.join().unwrap(), Some(b"thumb".to_vec()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn thumbnail_single_flight_failure_is_shared_and_retryable() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("2-10-5.jpg");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let leader_path = cache_path.clone();
+        let leader_calls = Arc::clone(&calls);
+        let leader = std::thread::spawn(move || {
+            single_flight_thumbnail(&leader_path, || {
+                leader_calls.fetch_add(1, Ordering::SeqCst);
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                None
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let follower_path = cache_path.clone();
+        let follower_calls = Arc::clone(&calls);
+        let follower = std::thread::spawn(move || {
+            single_flight_thumbnail(&follower_path, || {
+                follower_calls.fetch_add(1, Ordering::SeqCst);
+                Some(b"wrong".to_vec())
+            })
+        });
+        wait_for_waiter(&cache_path, 1);
+        release_tx.send(()).unwrap();
+
+        assert_eq!(leader.join().unwrap(), None);
+        assert_eq!(follower.join().unwrap(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let retry_calls = Arc::clone(&calls);
+        let retried = single_flight_thumbnail(&cache_path, || {
+            retry_calls.fetch_add(1, Ordering::SeqCst);
+            Some(b"recovered".to_vec())
+        });
+        assert_eq!(retried, Some(b"recovered".to_vec()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -605,7 +1019,7 @@ mod tests {
         assert_eq!(response.body(), b"image preview could not be decoded");
 
         let oversized = dir.path().join("wide.png");
-        image::RgbImage::from_pixel(THUMB_MAX_DIMENSION + 1, 1, image::Rgb([1, 2, 3]))
+        image::RgbImage::from_pixel(files::IMAGE_MAX_DIMENSION + 1, 1, image::Rgb([1, 2, 3]))
             .save(&oversized)
             .unwrap();
         service
