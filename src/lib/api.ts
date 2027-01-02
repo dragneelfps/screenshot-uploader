@@ -31,6 +31,7 @@ export const api = {
   clearThumbnailCache: () => invoke<ClearThumbnailsOutcome>("clear_thumbnail_cache"),
   clearUploadHistory: () => invoke<ClearHistoryOutcome>("clear_upload_history"),
   retryConfig: (id: string) => invoke<void>("retry_config", { id }),
+  retryJob: (jobId: number) => invoke<void>("retry_job", { jobId }),
   connectConfig: (id: string) => invoke<ConnectOutcome>("connect_config", { id }),
   disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),
   revokeAccount: (accountId: string) => invoke<RevokeOutcome>("revoke_account", { accountId }),

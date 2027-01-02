@@ -55,7 +55,7 @@
     if (q.uploaded > 0) return `${q.uploaded} uploaded`;
     return view.config.enabled ? "No uploads yet" : "Paused";
   });
-  let canRetry = $derived(view.queue.failed > 0 || view.queue.retryWait > 0 || view.queue.canceled > 0);
+  let canRetry = $derived(view.queue.failed > 0 || view.queue.retryWait > 0);
 
   function stateFor(configView: ConfigView): { label: string; tone: StateTone } {
     if (!configView.config.enabled) return { label: "Paused", tone: "paused" };

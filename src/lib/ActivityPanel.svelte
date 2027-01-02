@@ -14,6 +14,9 @@
     emptyTitle = "No uploads yet",
     emptyDetail = "New images will appear here as soon as they are picked up.",
     showFooter = true,
+    onRetry = undefined,
+    onOpenFile = undefined,
+    busyJobs = {},
   }: {
     items: UploadActivity[];
     totalCount: number;
@@ -25,6 +28,9 @@
     emptyTitle?: string;
     emptyDetail?: string;
     showFooter?: boolean;
+    onRetry?: ((item: UploadActivity) => void) | undefined;
+    onOpenFile?: ((item: UploadActivity) => void) | undefined;
+    busyJobs?: Record<number, boolean>;
   } = $props();
 
   function rowStatus(item: UploadActivity): string {
@@ -141,6 +147,35 @@
             <span class="activity-state {item.tone}"><span class="status-dot"></span>{item.statusText}</span>
             <span class="activity-time" title={item.detailText}>{item.detailText}</span>
           </div>
+          {#if (onOpenFile && !item.sourceMissing) || (onRetry && item.canRetry)}
+            <div class="activity-actions">
+              {#if onRetry && item.canRetry}
+                <button
+                  class="text-link activity-action"
+                  type="button"
+                  onclick={() => onRetry?.(item)}
+                  disabled={busyJobs[item.jobId] ?? false}
+                  title={`Retry ${item.fileName}`}
+                >
+                  {#if busyJobs[item.jobId]}
+                    <span class="spinner small"></span> Retrying…
+                  {:else}
+                    <Icon name="refresh" size={12} /> Retry
+                  {/if}
+                </button>
+              {/if}
+              {#if onOpenFile && !item.sourceMissing}
+                <button
+                  class="text-link activity-action"
+                  type="button"
+                  onclick={() => onOpenFile?.(item)}
+                  title={`Open ${item.fileName}`}
+                >
+                  <Icon name="file" size={12} /> Open file
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/each}
     </div>

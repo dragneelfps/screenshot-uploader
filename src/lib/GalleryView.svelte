@@ -42,7 +42,7 @@
   type GalleryFilter = "all" | "steam" | "nvidia" | "folder";
   type SortOrder = "newest" | "oldest";
   type StateTone = "green" | "blue" | "amber" | "red" | "neutral";
-  type DayStatus = { ok: boolean; label: string; icon: "check" | "clock" | "alert" };
+  type DayStatus = { ok: boolean; label: string; icon: "check" | "clock" | "alert" | "x" };
   type TimelineGroup = {
     key: string;
     kicker: string;
@@ -270,11 +270,14 @@
     if (groupItems.every((item) => item.state === "uploaded")) {
       return { ok: true, label: "All backed up", icon: "check" };
     }
-    if (groupItems.some((item) => item.state === "failed" || item.state === "canceled")) {
+    if (groupItems.some((item) => item.state === "failed")) {
       return { ok: false, label: "Needs attention", icon: "alert" };
     }
     if (groupItems.some((item) => item.state === "uploading")) {
       return { ok: false, label: "Uploading…", icon: "clock" };
+    }
+    if (groupItems.some((item) => item.state === "canceled")) {
+      return { ok: false, label: "Canceled", icon: "x" };
     }
     return { ok: false, label: "Pending upload", icon: "clock" };
   }

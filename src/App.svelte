@@ -14,6 +14,7 @@
     Toast,
     UpdateDownloadProgress,
     UpdateStatus,
+    UploadActivity,
   } from "./lib/types";
   import { accountName } from "./lib/account";
   import Icon from "./lib/Icon.svelte";
@@ -76,6 +77,7 @@
   let steamBusy = $state(false);
   let nvidiaBusy = $state(false);
   let pending = $state<Record<string, boolean>>({});
+  let jobPending = $state<Record<number, boolean>>({});
   let openingDrive = $state<Record<string, boolean>>({});
   let updateStatus = $state<UpdateStatus | null>(null);
   let updateChecking = $state(false);
@@ -625,6 +627,38 @@
       notify("error", `Could not retry “${name}”: ${errorMessage(err)}`, 8000);
     } finally {
       setPending(id, false);
+    }
+  }
+
+  function setJobPending(id: number, value: boolean) {
+    if (value) jobPending = { ...jobPending, [id]: true };
+    else {
+      const next = { ...jobPending };
+      delete next[id];
+      jobPending = next;
+    }
+  }
+
+  async function retryJob(item: UploadActivity) {
+    if (jobPending[item.jobId]) return;
+    setJobPending(item.jobId, true);
+    try {
+      await api.retryJob(item.jobId);
+      await refresh(true);
+      notify("info", `Retrying “${item.fileName}”.`);
+    } catch (err) {
+      notify("error", `Could not retry “${item.fileName}”: ${errorMessage(err)}`, 8000);
+      await refresh(true);
+    } finally {
+      setJobPending(item.jobId, false);
+    }
+  }
+
+  async function openActivityFile(item: UploadActivity) {
+    try {
+      await api.openGalleryFile(item.jobId);
+    } catch (err) {
+      notify("error", `Could not open “${item.fileName}”: ${errorMessage(err)}`, 9000);
     }
   }
 
@@ -1261,7 +1295,12 @@
               />
             {/if}
           {:else if view === "activity"}
-            <ActivityView {status} />
+            <ActivityView
+              {status}
+              onRetryJob={(item) => void retryJob(item)}
+              onOpenFile={(item) => void openActivityFile(item)}
+              busyJobs={jobPending}
+            />
           {:else if view === "sources"}
             <SourcesView
               {status}

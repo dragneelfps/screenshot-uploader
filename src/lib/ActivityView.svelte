@@ -2,11 +2,21 @@
   import type { AppStatus, UploadActivity } from "./types";
   import ActivityPanel from "./ActivityPanel.svelte";
   import Icon from "./Icon.svelte";
-  import { sortActivity, stateInfo, summarizeQueues } from "./ui";
+  import { sortActivity, stateInfo } from "./ui";
 
-  let { status }: { status: AppStatus } = $props();
+  let {
+    status,
+    onRetryJob = undefined,
+    onOpenFile = undefined,
+    busyJobs = {},
+  }: {
+    status: AppStatus;
+    onRetryJob?: ((item: UploadActivity) => void) | undefined;
+    onOpenFile?: ((item: UploadActivity) => void) | undefined;
+    busyJobs?: Record<number, boolean>;
+  } = $props();
 
-  type Filter = "all" | "active" | "uploaded" | "attention";
+  type Filter = "all" | "active" | "uploaded" | "failed" | "canceled";
 
   let filter = $state<Filter>("all");
   let query = $state("");
@@ -15,12 +25,13 @@
     all: "All uploads",
     active: "Active",
     uploaded: "Uploaded",
-    attention: "Needs attention",
+    failed: "Failed",
+    canceled: "Canceled",
   };
 
-  let queue = $derived(summarizeQueues(status));
+  let summary = $derived(status.activityCounts);
   let sorted = $derived(sortActivity(status.activity));
-  let hasLive = $derived(sorted.some((item) => item.state === "uploading" || item.state === "retry_wait"));
+  let hasLive = $derived(summary.uploading > 0 || summary.retryWait > 0);
 
   function matchesFilter(item: UploadActivity, activeFilter: Filter): boolean {
     switch (activeFilter) {
@@ -28,23 +39,23 @@
         return item.state === "uploading" || item.state === "queued" || item.state === "retry_wait";
       case "uploaded":
         return item.state === "uploaded";
-      case "attention":
-        return item.state === "failed" || item.state === "canceled";
+      case "failed":
+        return item.state === "failed";
+      case "canceled":
+        return item.state === "canceled";
       case "all":
       default:
         return true;
     }
   }
 
-  let counts = $derived.by(() => {
-    const result = { all: sorted.length, active: 0, uploaded: 0, attention: 0 };
-    for (const item of sorted) {
-      if (matchesFilter(item, "active")) result.active += 1;
-      if (matchesFilter(item, "uploaded")) result.uploaded += 1;
-      if (matchesFilter(item, "attention")) result.attention += 1;
-    }
-    return result;
-  });
+  let counts = $derived.by(() => ({
+    all: summary.total,
+    active: summary.uploading + summary.queued + summary.retryWait,
+    uploaded: summary.uploaded,
+    failed: summary.failed,
+    canceled: summary.canceled,
+  }));
 
   let filtered = $derived.by(() => {
     const search = query.trim().toLowerCase();
@@ -56,30 +67,38 @@
     });
   });
 
-  let filteredResult = $derived(query.trim().length > 0 || filter !== "all");
-  let panelSubtitle = $derived(
-    filteredResult
-      ? `Showing ${filtered.length} of ${sorted.length} recent uploads`
-      : "Live progress and recent status for individual files.",
-  );
+  let panelSubtitle = $derived.by(() => {
+    if (query.trim().length > 0) {
+      return `Showing ${filtered.length} of ${sorted.length} loaded uploads.`;
+    }
+    if (filter === "all") {
+      return counts.all > sorted.length
+        ? `Showing the latest ${sorted.length} of ${counts.all} uploads.`
+        : "Live progress and recent status for individual files.";
+    }
+    return `Showing ${filtered.length} of ${counts[filter]} ${FILTER_LABELS[filter].toLowerCase()} uploads.`;
+  });
 </script>
 
 <section class="summary-strip activity-summary" aria-label="Activity overview">
   <div class="summary-lead">
-    <span class="summary-check {queue.failed > 0 ? 'warn' : ''}">
-      <Icon name={queue.failed > 0 ? "alert" : "check-circle"} size={20} />
+    <span class="summary-check {summary.failed > 0 ? 'warn' : ''}">
+      <Icon name={summary.failed > 0 ? "alert" : "check-circle"} size={20} />
     </span>
     <div>
-      <strong>{status.activity.length} {status.activity.length === 1 ? "upload" : "uploads"} in recent history</strong>
-      <span>Live progress from every source.</span>
+      <strong>{summary.total} {summary.total === 1 ? "upload" : "uploads"} in history</strong>
+      <span>Live progress and outcomes across every source.</span>
     </div>
   </div>
-  <div class="summary-item"><Icon name="queue" size={15} />{queue.uploading} uploading</div>
-  <div class="summary-item"><Icon name="clock" size={15} />{queue.waiting} waiting</div>
-  {#if queue.failed > 0}
-    <div class="summary-item attention"><Icon name="alert" size={15} />{queue.failed} failed</div>
+  <div class="summary-item"><Icon name="queue" size={15} />{summary.uploading} uploading</div>
+  <div class="summary-item"><Icon name="clock" size={15} />{summary.queued + summary.retryWait} waiting</div>
+  {#if summary.failed > 0}
+    <div class="summary-item attention"><Icon name="alert" size={15} />{summary.failed} failed</div>
   {/if}
-  <div class="summary-item"><Icon name="check-circle" size={15} />{queue.uploaded} uploaded</div>
+  {#if summary.canceled > 0}
+    <div class="summary-item"><Icon name="x" size={15} />{summary.canceled} canceled</div>
+  {/if}
+  <div class="summary-item"><Icon name="check-circle" size={15} />{summary.uploaded} uploaded</div>
 </section>
 
 <div class="activity-toolbar">
@@ -114,13 +133,16 @@
 
 <ActivityPanel
   items={filtered}
-  totalCount={sorted.length}
+  totalCount={counts[filter]}
   live={hasLive}
   showFooter={false}
-  title={filter === "all" ? "All uploads" : FILTER_LABELS[filter]}
+  title={FILTER_LABELS[filter]}
   subtitle={panelSubtitle}
-  emptyTitle={sorted.length === 0 ? "No uploads yet" : "No uploads match these filters"}
-  emptyDetail={sorted.length === 0
+  emptyTitle={summary.total === 0 ? "No uploads yet" : "No uploads match these filters"}
+  emptyDetail={summary.total === 0
     ? "New images from your folders and game captures will show up here."
     : "Try another search or choose a different filter."}
+  onRetry={onRetryJob}
+  {onOpenFile}
+  {busyJobs}
 />

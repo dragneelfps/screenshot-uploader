@@ -47,6 +47,18 @@ pub struct QueueStats {
     pub last_success: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCounts {
+    pub total: i64,
+    pub queued: i64,
+    pub uploading: i64,
+    pub uploaded: i64,
+    pub retry_wait: i64,
+    pub failed: i64,
+    pub canceled: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadRecord {
@@ -58,6 +70,7 @@ pub struct UploadRecord {
     pub last_error: Option<String>,
     pub updated_at: DateTime<Utc>,
     pub bytes_total: u64,
+    pub source_missing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -932,8 +945,10 @@ impl UploadStore {
     pub fn retry_config(&self, config_id: &str) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
-            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', updated_at = ?2 \
-             WHERE config_id = ?3 AND state IN (?4, ?5)",
+            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', \
+             pregenerated_id = '', session_uri = '', session_size = 0, session_remote_id = '', \
+             updated_at = ?2 \
+             WHERE config_id = ?3 AND state IN (?4, ?5) AND source_missing = 0",
             params![
                 STATE_QUEUED,
                 Utc::now().timestamp(),
@@ -943,6 +958,39 @@ impl UploadStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Re-queues one failed or retry-wait row for an immediate attempt and
+    /// returns the row's configuration ID when it was eligible. Canceled rows
+    /// are intentionally excluded: they represent missing sources or disabled
+    /// configurations and are reconciled by rescans, not blind requeues.
+    pub fn retry_job(&self, id: i64) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let config_id = conn
+            .query_row(
+                "SELECT config_id FROM uploads \
+                 WHERE id = ?1 AND state IN (?2, ?3) AND source_missing = 0",
+                params![id, STATE_RETRY_WAIT, STATE_FAILED],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(config_id) = config_id else {
+            return Ok(None);
+        };
+        let changed = conn.execute(
+            "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', \
+             pregenerated_id = '', session_uri = '', session_size = 0, session_remote_id = '', \
+             updated_at = ?2 \
+             WHERE id = ?3 AND state IN (?4, ?5) AND source_missing = 0",
+            params![
+                STATE_QUEUED,
+                Utc::now().timestamp(),
+                id,
+                STATE_RETRY_WAIT,
+                STATE_FAILED
+            ],
+        )?;
+        Ok((changed > 0).then_some(config_id))
     }
 
     pub fn reset_destination(
@@ -1142,7 +1190,8 @@ impl UploadStore {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, config_id, relative_path, state, attempts, last_error, updated_at, bytes_total
+            SELECT id, config_id, relative_path, state, attempts, last_error, updated_at, bytes_total,
+                   source_missing
             FROM uploads
             WHERE history_hidden = 0
             ORDER BY CASE state
@@ -1169,6 +1218,7 @@ impl UploadStore {
                 updated_at: DateTime::from_timestamp(updated, 0)
                     .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
                 bytes_total: row.get::<_, i64>(7)?.max(0) as u64,
+                source_missing: row.get::<_, i64>(8)? != 0,
             })
         })?;
         let mut records = Vec::new();
@@ -1311,6 +1361,34 @@ impl UploadStore {
         )
         .optional()
         .context("look up gallery target")
+    }
+
+    /// Returns DB-wide state totals for Activity, independent of the most
+    /// recent rows returned by `recent_activity`. Hidden history is excluded
+    /// exactly as it is from activity queries and per-configuration stats.
+    pub fn activity_counts(&self) -> Result<ActivityCounts> {
+        let conn = self.lock()?;
+        let mut counts = ActivityCounts::default();
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*) FROM uploads WHERE history_hidden = 0 GROUP BY state",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (state, count) = row?;
+            counts.total += count;
+            match state.as_str() {
+                STATE_QUEUED => counts.queued += count,
+                STATE_UPLOADING => counts.uploading += count,
+                STATE_UPLOADED => counts.uploaded += count,
+                STATE_RETRY_WAIT => counts.retry_wait += count,
+                STATE_FAILED => counts.failed += count,
+                STATE_CANCELED => counts.canceled += count,
+                _ => {}
+            }
+        }
+        Ok(counts)
     }
 
     pub fn stats(&self, config_id: &str) -> Result<QueueStats> {
@@ -1666,6 +1744,167 @@ mod tests {
         let stats = s.stats("cfg").unwrap();
         assert_eq!(stats.queued, 1);
         assert_eq!(stats.canceled, 0);
+    }
+
+    #[test]
+    fn retry_job_and_config_requeue_only_eligible_rows() {
+        let s = store();
+        let enqueue = |name: &str, fp: &str| {
+            s.enqueue(
+                "cfg",
+                &format!("/tmp/{name}"),
+                name,
+                fp,
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        };
+
+        enqueue("failed.png", "fp-failed");
+        let failed = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_failed(&failed, "boom").unwrap();
+
+        enqueue("retry.png", "fp-retry");
+        let retry = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert!(
+            s.set_pregenerated_id(retry.id, retry.lease_id, "pregen")
+                .unwrap()
+        );
+        assert!(
+            s.set_session(retry.id, retry.lease_id, "session", 42, "session-remote")
+                .unwrap()
+        );
+        s.mark_retry(&retry, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+
+        enqueue("canceled.png", "fp-canceled");
+        let canceled = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&canceled, "disabled").unwrap();
+
+        enqueue("missing-failed.png", "fp-missing-failed");
+        let missing_failed = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_failed(&missing_failed, "boom").unwrap();
+        s.mark_sources_missing("cfg", &["missing-failed.png".into()])
+            .unwrap();
+
+        let activity = s.recent_activity(20).unwrap();
+        let missing_record = activity
+            .iter()
+            .find(|record| record.relative_path == "missing-failed.png")
+            .unwrap();
+        assert!(missing_record.source_missing);
+
+        // Canceled rows and rows with missing sources are not blindly requeued.
+        assert!(s.retry_job(canceled.id).unwrap().is_none());
+        assert!(s.retry_job(missing_failed.id).unwrap().is_none());
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.canceled, 1);
+        assert_eq!(stats.failed, 2);
+        assert_eq!(stats.queued, 0);
+
+        // Per-file retry resets failure/retry metadata and session state, and
+        // makes the job immediately claimable despite the old retry delay.
+        assert_eq!(s.retry_job(failed.id).unwrap().as_deref(), Some("cfg"));
+        assert_eq!(s.retry_job(retry.id).unwrap().as_deref(), Some("cfg"));
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.queued, 2);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.retry_wait, 0);
+        assert_eq!(stats.canceled, 1);
+        let claimed = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(claimed.id, failed.id);
+        assert_eq!(claimed.attempts, 1);
+        assert!(claimed.pregenerated_id.is_empty());
+        assert!(claimed.session_uri.is_empty());
+        s.mark_failed(&claimed, "again").unwrap();
+        let claimed = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(claimed.id, retry.id);
+        assert_eq!(claimed.attempts, 1);
+        assert_eq!(claimed.session_size, 0);
+        assert!(claimed.pregenerated_id.is_empty());
+        assert!(claimed.session_uri.is_empty());
+        assert!(claimed.session_remote_id.is_empty());
+        s.mark_failed(&claimed, "again").unwrap();
+
+        // Whole-config retry shares the same eligibility rules.
+        s.retry_config("cfg").unwrap();
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.queued, 2);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.canceled, 1);
+        assert_eq!(stats.retry_wait, 0);
+        let activity = s.recent_activity(20).unwrap();
+        let canceled_record = activity
+            .iter()
+            .find(|record| record.relative_path == "canceled.png")
+            .unwrap();
+        assert_eq!(canceled_record.state, "canceled");
+        let missing_record = activity
+            .iter()
+            .find(|record| record.relative_path == "missing-failed.png")
+            .unwrap();
+        assert_eq!(missing_record.state, "failed");
+    }
+
+    #[test]
+    fn activity_counts_cover_all_visible_rows_beyond_recent_limit() {
+        let s = store();
+        let enqueue = |name: &str| {
+            s.enqueue(
+                "cfg",
+                &format!("/tmp/{name}"),
+                name,
+                &format!("fp-{name}"),
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        };
+
+        for name in ["uploaded-a.png", "uploaded-b.png"] {
+            enqueue(name);
+            let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+            s.mark_success(&job, "remote").unwrap();
+        }
+        for name in ["failed-a.png", "failed-b.png"] {
+            enqueue(name);
+            let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+            s.mark_failed(&job, "boom").unwrap();
+        }
+        enqueue("canceled.png");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&job, "missing").unwrap();
+        enqueue("retry.png");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_retry(&job, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+        enqueue("uploading.png");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(job.relative_path, "uploading.png");
+        enqueue("queued.png");
+
+        assert_eq!(s.recent_activity(2).unwrap().len(), 2);
+        let counts = s.activity_counts().unwrap();
+        assert_eq!(counts.total, 8);
+        assert_eq!(counts.uploaded, 2);
+        assert_eq!(counts.failed, 2);
+        assert_eq!(counts.canceled, 1);
+        assert_eq!(counts.retry_wait, 1);
+        assert_eq!(counts.queued, 1);
+        assert_eq!(counts.uploading, 1);
+
+        s.clear_completed_history().unwrap();
+        let counts = s.activity_counts().unwrap();
+        assert_eq!(counts.total, 3);
+        assert_eq!(counts.uploaded, 0);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(counts.canceled, 0);
+        assert_eq!(counts.retry_wait, 1);
+        assert_eq!(counts.queued, 1);
+        assert_eq!(counts.uploading, 1);
     }
 
     #[test]

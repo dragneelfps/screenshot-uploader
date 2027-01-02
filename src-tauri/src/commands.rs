@@ -134,6 +134,11 @@ pub async fn retry_config(service: State<'_, Arc<Service>>, id: String) -> Resul
 }
 
 #[tauri::command]
+pub async fn retry_job(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
+    service.retry_job(job_id).await.map_err(text_error)
+}
+
+#[tauri::command]
 pub async fn connect_config(
     service: State<'_, Arc<Service>>,
     id: String,

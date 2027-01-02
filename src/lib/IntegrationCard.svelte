@@ -213,9 +213,7 @@
         ? "Ready to upload"
         : "No uploads yet",
   );
-  let canRetry = $derived(
-    value.queue.failed > 0 || value.queue.retryWait > 0 || value.queue.canceled > 0,
-  );
+  let canRetry = $derived(value.queue.failed > 0 || value.queue.retryWait > 0);
 
   function accountLabel(account: SteamAccount): string {
     return account.personaName || account.accountName || `Steam user ${account.id}`;

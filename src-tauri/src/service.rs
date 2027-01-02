@@ -26,7 +26,7 @@ use crate::oauth::{self, AuthorizeOptions};
 use crate::oauth_config;
 use crate::paths::AppPaths;
 use crate::steam::{self, AccountSelection, SteamAccount, SteamInstallation};
-use crate::store::{AccountRecord, GalleryMetadataUpdate, QueueStats, UploadStore};
+use crate::store::{AccountRecord, ActivityCounts, GalleryMetadataUpdate, QueueStats, UploadStore};
 use crate::updates::{self, DownloadedUpdate, UpdateDownloadProgress, UpdateStatus};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -81,6 +81,8 @@ pub struct UploadActivity {
     pub attempts: i64,
     pub error: Option<String>,
     pub updated_at: chrono::DateTime<Utc>,
+    pub source_missing: bool,
+    pub can_retry: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,6 +162,7 @@ pub struct AppStatus {
     pub steam: SteamView,
     pub nvidia: NvidiaView,
     pub activity: Vec<UploadActivity>,
+    pub activity_counts: ActivityCounts,
     pub accounts: Vec<AccountView>,
 }
 
@@ -806,6 +809,7 @@ impl Service {
             );
         }
 
+        let activity_counts = self.uploads.activity_counts()?;
         let live_progress = self.engine.upload_progress();
         let records = self.uploads.recent_activity(100)?;
         let mut activity = Vec::with_capacity(records.len());
@@ -844,6 +848,8 @@ impl Service {
                 .next()
                 .unwrap_or(&record.relative_path)
                 .to_owned();
+            let can_retry =
+                !record.source_missing && matches!(record.state.as_str(), "failed" | "retry_wait");
             activity.push(UploadActivity {
                 job_id: record.id,
                 config_id: record.config_id,
@@ -858,6 +864,8 @@ impl Service {
                 attempts: record.attempts,
                 error: record.last_error,
                 updated_at: record.updated_at,
+                source_missing: record.source_missing,
+                can_retry,
             });
         }
 
@@ -872,6 +880,7 @@ impl Service {
             steam: steam_view,
             nvidia: nvidia_view,
             activity,
+            activity_counts,
             accounts,
         })
     }
@@ -1314,6 +1323,15 @@ impl Service {
     pub async fn retry_config(&self, id: &str) -> Result<()> {
         self.uploads.retry_config(id)?;
         self.engine.clear_cooldown(id);
+        Ok(())
+    }
+
+    pub async fn retry_job(&self, job_id: i64) -> Result<()> {
+        let config_id = self
+            .uploads
+            .retry_job(job_id)?
+            .ok_or_else(|| anyhow!("This upload cannot be retried."))?;
+        self.engine.clear_cooldown(&config_id);
         Ok(())
     }
 
@@ -3163,6 +3181,95 @@ mod tests {
         let stats = service.uploads.stats(&config.id).unwrap();
         assert_eq!(stats.uploaded, 0);
         assert_eq!(stats.queued, 1);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_activity_counts_and_per_file_retry_match_backend_semantics() {
+        let dir = tempdir().unwrap();
+        let service = test_service(dir.path());
+        let enqueue = |name: &str| {
+            service
+                .uploads
+                .enqueue(
+                    "cfg",
+                    &format!("/tmp/{name}"),
+                    name,
+                    &format!("fp-{name}"),
+                    "md5",
+                    "account",
+                    "Screenshots",
+                )
+                .unwrap();
+        };
+
+        enqueue("failed.png");
+        let failed = service
+            .uploads
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_failed(&failed, "boom").unwrap();
+
+        enqueue("retry.png");
+        let retry = service
+            .uploads
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        service
+            .uploads
+            .mark_retry(&retry, "offline", Utc::now() + chrono::Duration::hours(1))
+            .unwrap();
+
+        enqueue("canceled.png");
+        let canceled = service
+            .uploads
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_canceled(&canceled, "missing").unwrap();
+
+        let status = service.status().unwrap();
+        assert_eq!(status.activity.len(), 3);
+        assert_eq!(status.activity_counts.total, 3);
+        assert_eq!(status.activity_counts.failed, 1);
+        assert_eq!(status.activity_counts.retry_wait, 1);
+        assert_eq!(status.activity_counts.canceled, 1);
+        let by_name = |name: &str| {
+            status
+                .activity
+                .iter()
+                .find(|item| item.file_name == name)
+                .unwrap()
+        };
+        assert!(by_name("failed.png").can_retry);
+        assert!(by_name("retry.png").can_retry);
+        assert!(!by_name("canceled.png").can_retry);
+
+        assert!(service.retry_job(canceled.id).await.is_err());
+        assert_eq!(
+            service
+                .uploads
+                .recent_activity(10)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == canceled.id)
+                .unwrap()
+                .state,
+            "canceled"
+        );
+        service.retry_job(failed.id).await.unwrap();
+        let status = service.status().unwrap();
+        assert_eq!(status.activity_counts.queued, 1);
+        assert_eq!(status.activity_counts.failed, 0);
+        let claimed = service
+            .uploads
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, failed.id);
+
         service.engine.shutdown().await;
     }
 

@@ -51,6 +51,16 @@ export interface QueueStats {
   lastSuccess: string | null;
 }
 
+export interface ActivityCounts {
+  total: number;
+  queued: number;
+  uploading: number;
+  uploaded: number;
+  retryWait: number;
+  failed: number;
+  canceled: number;
+}
+
 export interface ConfigView {
   config: Config;
   connected: boolean;
@@ -119,6 +129,8 @@ export interface UploadActivity {
   attempts: number;
   error: string | null;
   updatedAt: string;
+  sourceMissing: boolean;
+  canRetry: boolean;
 }
 
 export interface GalleryItem {
@@ -153,6 +165,7 @@ export interface AppStatus {
   steam: SteamView;
   nvidia: NvidiaView;
   activity: UploadActivity[];
+  activityCounts: ActivityCounts;
   accounts: AccountView[];
 }
 

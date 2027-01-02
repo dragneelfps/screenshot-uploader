@@ -226,7 +226,7 @@
 <div class="dashboard-grid">
   <ActivityPanel
     items={recent}
-    totalCount={status.activity.length}
+    totalCount={status.activityCounts.total}
     compact
     live={hasLive}
     onViewAll={() => onNavigate("activity")}
