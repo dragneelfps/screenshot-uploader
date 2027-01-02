@@ -3,23 +3,26 @@
 //!
 //! `<Steam>/userdata/<AccountID>/760/remote/<AppID>/screenshots/<file>`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const SCREENSHOTS_APP_ID: &str = "760";
 const STORE_API_ENDPOINT: &str = "https://store.steampowered.com/api/appdetails";
 const STORE_API_TIMEOUT: Duration = Duration::from_secs(10);
 const STORE_RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// How long an upload worker waits for an online Store name before using the
+/// deterministic fallback folder. The lookup keeps running in the background.
+const UPLOAD_NAME_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -490,6 +493,85 @@ fn parse_vdf(input: &str) -> Result<VdfObject> {
     parser.parse_object(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VdfFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedVdf {
+    fingerprint: VdfFingerprint,
+    document: VdfObject,
+}
+
+/// Caches parsed VDF documents by path and file stamp (mtime + size) so steady
+/// scans/resolutions do not re-read and re-parse unchanged Steam manifests.
+/// The mutex is only held for map lookups/updates, never for file IO or parsing.
+#[derive(Default)]
+struct VdfCache {
+    entries: Mutex<HashMap<PathBuf, CachedVdf>>,
+}
+
+impl VdfCache {
+    fn load_document(&self, path: &Path) -> Option<VdfObject> {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                self.remove(path);
+                return None;
+            }
+        };
+        let fingerprint = VdfFingerprint {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        };
+        {
+            let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(cached) = entries.get(path)
+                && cached.fingerprint == fingerprint
+            {
+                return Some(cached.document.clone());
+            }
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            self.remove(path);
+            return None;
+        };
+        let Ok(document) = parse_vdf(&text) else {
+            self.remove(path);
+            return None;
+        };
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        entries.insert(
+            path.to_path_buf(),
+            CachedVdf {
+                fingerprint,
+                document: document.clone(),
+            },
+        );
+        Some(document)
+    }
+
+    fn remove(&self, path: &Path) {
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        entries.remove(path);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+}
+
+fn global_vdf_cache() -> &'static VdfCache {
+    static CACHE: OnceLock<VdfCache> = OnceLock::new();
+    CACHE.get_or_init(VdfCache::default)
+}
+
 #[derive(Debug, Clone, Default)]
 struct LoginUser {
     account_name: String,
@@ -514,8 +596,16 @@ fn steam_account_id(raw_id: &str) -> String {
 
 fn parse_login_users(steam_root: &Path) -> Result<HashMap<String, LoginUser>> {
     let path = steam_root.join("config").join("loginusers.vdf");
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let document = parse_vdf(&text)?;
+    let document = match global_vdf_cache().load_document(&path) {
+        Some(document) => document,
+        None => {
+            // Re-run the read/parse once to preserve the original error context
+            // for unreadable or malformed loginusers.vdf files.
+            let text =
+                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            parse_vdf(&text)?
+        }
+    };
     let users = document
         .get_object("users")
         .ok_or_else(|| anyhow!("loginusers.vdf has no users object"))?;
@@ -562,10 +652,17 @@ pub fn installed_game_name(app_id: u32) -> Option<String> {
 }
 
 pub fn installed_game_name_in(steam_root: &Path, app_id: u32) -> Option<String> {
+    installed_game_name_with_cache(global_vdf_cache(), steam_root, app_id)
+}
+
+fn installed_game_name_with_cache(
+    cache: &VdfCache,
+    steam_root: &Path,
+    app_id: u32,
+) -> Option<String> {
     let mut libraries = vec![steam_root.to_path_buf()];
     let library_folders = steam_root.join("steamapps").join("libraryfolders.vdf");
-    if let Ok(text) = fs::read_to_string(&library_folders)
-        && let Ok(document) = parse_vdf(&text)
+    if let Some(document) = cache.load_document(&library_folders)
         && let Some(folders) = document.get_object("libraryfolders")
     {
         for (_, value) in &folders.entries {
@@ -581,10 +678,7 @@ pub fn installed_game_name_in(steam_root: &Path, app_id: u32) -> Option<String> 
         let manifest = library
             .join("steamapps")
             .join(format!("appmanifest_{app_id}.acf"));
-        let Ok(text) = fs::read_to_string(&manifest) else {
-            continue;
-        };
-        let Ok(document) = parse_vdf(&text) else {
+        let Some(document) = cache.load_document(&manifest) else {
             continue;
         };
         if let Some(name) = document
@@ -633,18 +727,34 @@ impl Default for CacheFile {
     }
 }
 
-/// Resolves and caches game names across restarts. Installed manifests win over
-/// cached names. The public Store API is contacted only when the user opts in
-/// to online lookups; otherwise local manifests/cache are used and callers fall
-/// back to `Steam App <AppID>`.
-pub struct GameNameResolver {
+#[derive(Debug, Clone)]
+enum LookupState {
+    Pending,
+    Done(Option<String>),
+}
+
+struct ResolverInner {
     http: Client,
     cache_path: PathBuf,
     store_api_endpoint: String,
     online_lookup: AtomicBool,
     cache: Mutex<HashMap<u32, CachedGame>>,
     failed_attempts: Mutex<HashMap<u32, Instant>>,
-    lookup_lock: AsyncMutex<()>,
+    /// One watch receiver per AppID currently resolving through the Store API.
+    /// Distinct AppIDs run concurrently; duplicate callers share one lookup.
+    in_flight: Mutex<HashMap<u32, watch::Receiver<LookupState>>>,
+    prefetching: Mutex<HashSet<u32>>,
+    /// Serializes cache-file replacement without holding the in-memory cache
+    /// lock or blocking Tokio runtime threads.
+    write_lock: AsyncMutex<()>,
+}
+
+/// Resolves and caches game names across restarts. Installed manifests win over
+/// cached names. The public Store API is contacted only when the user opts in
+/// to online lookups; otherwise local manifests/cache are used and callers fall
+/// back to `Steam App <AppID>`.
+pub struct GameNameResolver {
+    inner: Arc<ResolverInner>,
 }
 
 impl GameNameResolver {
@@ -652,63 +762,226 @@ impl GameNameResolver {
         Self::with_store_endpoint(http, cache_path, STORE_API_ENDPOINT.to_owned())
     }
 
-    fn with_store_endpoint(http: Client, cache_path: PathBuf, store_api_endpoint: String) -> Self {
+    pub(crate) fn with_store_endpoint(
+        http: Client,
+        cache_path: PathBuf,
+        store_api_endpoint: String,
+    ) -> Self {
         let cache = load_cache(&cache_path);
         Self {
-            http,
-            cache_path,
-            store_api_endpoint,
-            online_lookup: AtomicBool::new(false),
-            cache: Mutex::new(cache),
-            failed_attempts: Mutex::new(HashMap::new()),
-            lookup_lock: AsyncMutex::new(()),
+            inner: Arc::new(ResolverInner {
+                http,
+                cache_path,
+                store_api_endpoint,
+                online_lookup: AtomicBool::new(false),
+                cache: Mutex::new(cache),
+                failed_attempts: Mutex::new(HashMap::new()),
+                in_flight: Mutex::new(HashMap::new()),
+                prefetching: Mutex::new(HashSet::new()),
+                write_lock: AsyncMutex::new(()),
+            }),
         }
     }
 
     pub fn set_online_lookup(&self, enabled: bool) {
-        self.online_lookup.store(enabled, Ordering::SeqCst);
+        self.inner.online_lookup.store(enabled, Ordering::SeqCst);
     }
 
     pub fn online_lookup_enabled(&self) -> bool {
-        self.online_lookup.load(Ordering::SeqCst)
+        self.inner.online_lookup.load(Ordering::SeqCst)
     }
 
     pub fn cached_name(&self, app_id: u32) -> Option<String> {
-        self.cached(app_id).map(|cached| cached.name)
+        self.inner.cached(app_id).map(|cached| cached.name)
+    }
+
+    /// Starts a background resolution (manifest/cache and, when opted in, the
+    /// Store API) without blocking the discovery path. Duplicate prefetches for
+    /// the same AppID collapse into one task.
+    pub fn prefetch(&self, app_id: u32) {
+        if self.cached_name(app_id).is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut active = self
+                .inner
+                .prefetching
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if !active.insert(app_id) {
+                return;
+            }
+        }
+        let inner = Arc::clone(&self.inner);
+        handle.spawn(async move {
+            let resolver = GameNameResolver {
+                inner: Arc::clone(&inner),
+            };
+            let _ = resolver.resolve(app_id).await;
+            let mut active = inner
+                .prefetching
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            active.remove(&app_id);
+        });
     }
 
     pub async fn resolve(&self, app_id: u32) -> Option<String> {
-        let _guard = self.lookup_lock.lock().await;
+        resolve_inner(Arc::clone(&self.inner), app_id).await
+    }
 
-        if let Some(name) = installed_game_name(app_id) {
-            let unchanged = self
-                .cached(app_id)
-                .is_some_and(|cached| cached.source == "manifest" && cached.name == name);
-            if !unchanged {
-                self.store_cache(app_id, name.clone(), "manifest");
-            }
+    /// Resolves a name for an upload without waiting for a slow Store lookup.
+    /// Local manifests/cache are always used; online resolution is given a
+    /// short per-AppID deadline and continues in the background after timeout
+    /// so later uploads and Gallery labels can use the resolved name.
+    pub async fn resolve_for_upload(&self, app_id: u32) -> Option<String> {
+        let inner = Arc::clone(&self.inner);
+        if let Some(name) = resolve_local(&inner, app_id).await {
             return Some(name);
-        }
-        if let Some(cached) = self.cached(app_id) {
-            return Some(cached.name);
         }
         if !self.online_lookup_enabled() {
             return None;
         }
-        if let Ok(failed) = self.failed_attempts.lock()
-            && failed
-                .get(&app_id)
-                .is_some_and(|attempt| attempt.elapsed() < STORE_RETRY_BACKOFF)
+        let receiver = start_or_join_lookup(&inner, app_id);
+        tokio::time::timeout(UPLOAD_NAME_WAIT, wait_lookup(receiver))
+            .await
+            .unwrap_or_default()
+    }
+}
+
+async fn resolve_inner(inner: Arc<ResolverInner>, app_id: u32) -> Option<String> {
+    if let Some(name) = resolve_local(&inner, app_id).await {
+        return Some(name);
+    }
+    if !inner.online_lookup_enabled() {
+        return None;
+    }
+    let receiver = start_or_join_lookup(&inner, app_id);
+    wait_lookup(receiver).await
+}
+
+async fn resolve_local(inner: &Arc<ResolverInner>, app_id: u32) -> Option<String> {
+    let manifest_name = tokio::task::spawn_blocking(move || installed_game_name(app_id))
+        .await
+        .ok()
+        .flatten();
+    if let Some(name) = manifest_name {
+        let unchanged = inner
+            .cached(app_id)
+            .is_some_and(|cached| cached.source == "manifest" && cached.name == name);
+        if !unchanged {
+            inner.store_cache(app_id, name.clone(), "manifest").await;
+        }
+        return Some(name);
+    }
+    inner.cached(app_id).map(|cached| cached.name)
+}
+
+fn start_or_join_lookup(inner: &Arc<ResolverInner>, app_id: u32) -> watch::Receiver<LookupState> {
+    let mut in_flight = inner
+        .in_flight
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(receiver) = in_flight.get(&app_id) {
+        return receiver.clone();
+    }
+    let (sender, receiver) = watch::channel(LookupState::Pending);
+    in_flight.insert(app_id, receiver.clone());
+    drop(in_flight);
+    let task_inner = Arc::clone(inner);
+    tokio::spawn(async move {
+        let outcome = task_inner.perform_store_lookup(app_id).await;
+        let mut in_flight = task_inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        in_flight.remove(&app_id);
+        sender.send_replace(LookupState::Done(outcome));
+    });
+    receiver
+}
+
+async fn wait_lookup(mut receiver: watch::Receiver<LookupState>) -> Option<String> {
+    match receiver
+        .wait_for(|state| matches!(state, LookupState::Done(_)))
+        .await
+    {
+        Ok(state) => match &*state {
+            LookupState::Done(name) => name.clone(),
+            LookupState::Pending => None,
+        },
+        Err(_) => None,
+    }
+}
+
+impl ResolverInner {
+    fn online_lookup_enabled(&self) -> bool {
+        self.online_lookup.load(Ordering::SeqCst)
+    }
+
+    fn cached(&self, app_id: u32) -> Option<CachedGame> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&app_id)
+            .cloned()
+    }
+
+    async fn store_cache(&self, app_id: u32, name: String, source: &str) {
         {
+            let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            cache.insert(
+                app_id,
+                CachedGame {
+                    name,
+                    source: source.to_owned(),
+                    resolved_at: Utc::now(),
+                },
+            );
+        }
+        let _write_guard = self.write_lock.lock().await;
+        let file = {
+            let cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            CacheFile {
+                version: cache_version(),
+                games: cache
+                    .iter()
+                    .map(|(id, game)| (id.to_string(), game.clone()))
+                    .collect(),
+            }
+        };
+        let path = self.cache_path.clone();
+        match tokio::task::spawn_blocking(move || write_cache(&path, &file)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "save Steam game-name cache"),
+            Err(err) => tracing::warn!(error = %err, "save Steam game-name cache task failed"),
+        }
+    }
+
+    async fn perform_store_lookup(&self, app_id: u32) -> Option<String> {
+        if !self.online_lookup_enabled() {
             return None;
         }
-        if let Ok(mut failed) = self.failed_attempts.lock() {
+        {
+            let mut failed = self
+                .failed_attempts
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if failed
+                .get(&app_id)
+                .is_some_and(|attempt| attempt.elapsed() < STORE_RETRY_BACKOFF)
+            {
+                return None;
+            }
             failed.insert(app_id, Instant::now());
         }
 
         match self.fetch_store_name(app_id).await {
             Ok(Some(name)) => {
-                self.store_cache(app_id, name.clone(), "store");
+                self.store_cache(app_id, name.clone(), "store").await;
                 Some(name)
             }
             Ok(None) => None,
@@ -719,35 +992,10 @@ impl GameNameResolver {
         }
     }
 
-    fn cached(&self, app_id: u32) -> Option<CachedGame> {
-        self.cache.lock().ok()?.get(&app_id).cloned()
-    }
-
-    fn store_cache(&self, app_id: u32, name: String, source: &str) {
-        let Ok(mut cache) = self.cache.lock() else {
-            return;
-        };
-        cache.insert(
-            app_id,
-            CachedGame {
-                name,
-                source: source.to_owned(),
-                resolved_at: Utc::now(),
-            },
-        );
-        let file = CacheFile {
-            version: cache_version(),
-            games: cache
-                .iter()
-                .map(|(id, game)| (id.to_string(), game.clone()))
-                .collect(),
-        };
-        if let Err(err) = write_cache(&self.cache_path, &file) {
-            tracing::warn!(error = %err, "save Steam game-name cache");
-        }
-    }
-
     async fn fetch_store_name(&self, app_id: u32) -> Result<Option<String>> {
+        if !self.online_lookup_enabled() {
+            return Ok(None);
+        }
         let url = format!("{}?appids={app_id}&l=english", self.store_api_endpoint);
         let response = self
             .http
@@ -1066,5 +1314,288 @@ mod tests {
             Some("Test Game")
         );
         assert!(dir.path().join("steam_games.json").is_file());
+    }
+
+    fn set_modified(path: &Path, modified: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    fn write_manifest(path: &Path, name: &str) {
+        write(
+            path,
+            &format!("\"AppState\"\n{{\n  \"name\" \"{name}\"\n}}\n"),
+        );
+    }
+
+    #[test]
+    fn vdf_cache_invalidates_on_mtime_change_and_missing_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("appmanifest_1.acf");
+        let base = SystemTime::now() - Duration::from_secs(10);
+        write_manifest(&path, "Game One");
+        set_modified(&path, base);
+
+        let cache = VdfCache::default();
+        let name = |document: VdfObject| {
+            document
+                .get_object("AppState")
+                .and_then(|state| state.get_str("name"))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            name(cache.load_document(&path).unwrap()).as_deref(),
+            Some("Game One")
+        );
+        assert_eq!(cache.len(), 1);
+
+        // Rewriting with an identical size and mtime stays a cache hit.
+        write_manifest(&path, "Game Two");
+        set_modified(&path, base);
+        assert_eq!(
+            name(cache.load_document(&path).unwrap()).as_deref(),
+            Some("Game One")
+        );
+
+        // A new mtime invalidates the cached document and reparses it.
+        set_modified(&path, base + Duration::from_secs(2));
+        assert_eq!(
+            name(cache.load_document(&path).unwrap()).as_deref(),
+            Some("Game Two")
+        );
+
+        // Removing the file evicts its cache entry, so a later recreation is
+        // reparsed even when it lands at the old timestamp.
+        fs::remove_file(&path).unwrap();
+        assert!(cache.load_document(&path).is_none());
+        assert_eq!(cache.len(), 0);
+        write_manifest(&path, "Game Three");
+        set_modified(&path, base);
+        assert_eq!(
+            name(cache.load_document(&path).unwrap()).as_deref(),
+            Some("Game Three")
+        );
+    }
+
+    fn read_store_request_app_id(stream: &mut std::net::TcpStream) -> u32 {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+        }
+        let request = String::from_utf8_lossy(&request);
+        let line = request.lines().next().unwrap_or("");
+        line.split("appids=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|id| id.parse().ok())
+            .expect("appid in Steam Store request")
+    }
+
+    fn write_store_response(stream: &mut std::net::TcpStream, app_id: u32, name: &str) {
+        use std::io::Write;
+        let body = format!(r#"{{"{app_id}":{{"success":true,"data":{{"name":"{name}"}}}}}}"#);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resolver_runs_distinct_app_ids_concurrently() {
+        use std::sync::Condvar;
+
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new((Mutex::new(HashSet::new()), Condvar::new()));
+        let serialized = Arc::new(AtomicBool::new(false));
+        let server = {
+            let seen = Arc::clone(&seen);
+            let serialized = Arc::clone(&serialized);
+            std::thread::spawn(move || {
+                let mut handlers = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let seen = Arc::clone(&seen);
+                    let serialized = Arc::clone(&serialized);
+                    handlers.push(std::thread::spawn(move || {
+                        let app_id = read_store_request_app_id(&mut stream);
+                        let (lock, condvar) = &*seen;
+                        let mut guard = lock.lock().unwrap();
+                        guard.insert(app_id);
+                        condvar.notify_all();
+                        if app_id == 111 {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !guard.contains(&222) {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    serialized.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                                let (next, timeout) =
+                                    condvar.wait_timeout(guard, remaining).unwrap();
+                                guard = next;
+                                if timeout.timed_out() && !guard.contains(&222) {
+                                    serialized.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                        }
+                        drop(guard);
+                        write_store_response(&mut stream, app_id, &format!("Game {app_id}"));
+                    }));
+                }
+                for handler in handlers {
+                    handler.join().unwrap();
+                }
+            })
+        };
+        let resolver = GameNameResolver::with_store_endpoint(
+            Client::new(),
+            dir.path().join("steam_games.json"),
+            format!("http://{address}/api/appdetails"),
+        );
+        resolver.set_online_lookup(true);
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(resolver.resolve(111), resolver.resolve(222))
+        })
+        .await
+        .expect("distinct AppIDs must not serialize behind one global lock");
+        server.join().unwrap();
+        assert_eq!(first.as_deref(), Some("Game 111"));
+        assert_eq!(second.as_deref(), Some("Game 222"));
+        assert!(!serialized.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resolver_deduplicates_concurrent_same_app_id_lookups() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let requests = Arc::clone(&requests);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut handlers = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let requests = Arc::clone(&requests);
+                            handlers.push(std::thread::spawn(move || {
+                                let app_id = read_store_request_app_id(&mut stream);
+                                requests.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(250));
+                                write_store_response(&mut stream, app_id, "Dedup Game");
+                            }));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for handler in handlers {
+                    handler.join().unwrap();
+                }
+            })
+        };
+        let resolver = Arc::new(GameNameResolver::with_store_endpoint(
+            Client::new(),
+            dir.path().join("steam_games.json"),
+            format!("http://{address}/api/appdetails"),
+        ));
+        resolver.set_online_lookup(true);
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let resolver = Arc::clone(&resolver);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                resolver.resolve(444).await
+            }));
+        }
+        let results = futures_util::future::join_all(tasks).await;
+        for result in results {
+            assert_eq!(result.unwrap().as_deref(), Some("Dedup Game"));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_for_upload_falls_back_and_background_lookup_completes() {
+        use std::sync::mpsc;
+
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let app_id = read_store_request_app_id(&mut stream);
+            started_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(Duration::from_secs(5));
+            write_store_response(&mut stream, app_id, "Slow Game");
+        });
+        let resolver = GameNameResolver::with_store_endpoint(
+            Client::new(),
+            dir.path().join("steam_games.json"),
+            format!("http://{address}/api/appdetails"),
+        );
+        resolver.set_online_lookup(true);
+        let name = tokio::time::timeout(Duration::from_secs(2), resolver.resolve_for_upload(555))
+            .await
+            .expect("upload resolution must not wait for the full Store timeout");
+        assert_eq!(name, None);
+        tokio::task::spawn_blocking(move || started_receiver.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .expect("background Store lookup should have started");
+        release_sender.send(()).unwrap();
+        let resolved = tokio::time::timeout(Duration::from_secs(3), resolver.resolve(555))
+            .await
+            .expect("background lookup should complete");
+        assert_eq!(resolved.as_deref(), Some("Slow Game"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_for_upload_never_contacts_store_when_disabled() {
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let resolver = GameNameResolver::with_store_endpoint(
+            Client::new(),
+            dir.path().join("steam_games.json"),
+            format!("http://{address}/api/appdetails"),
+        );
+        assert!(!resolver.online_lookup_enabled());
+        assert_eq!(resolver.resolve_for_upload(3_999_999_998).await, None);
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("disabled online lookup should not connect: {other:?}"),
+        }
     }
 }

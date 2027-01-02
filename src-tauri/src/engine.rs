@@ -848,6 +848,7 @@ impl Engine {
                     cancel.clone(),
                     Arc::clone(&self.fs_workers),
                     Arc::clone(&reconcile),
+                    self.steam_games.clone(),
                 ),
                 spawn_watcher_supervisor(
                     cfg.clone(),
@@ -856,6 +857,7 @@ impl Engine {
                     cancel.clone(),
                     Arc::clone(&self.fs_workers),
                     reconcile,
+                    self.steam_games.clone(),
                 ),
             ];
             watchers.insert(
@@ -962,6 +964,7 @@ fn spawn_scanner(
     cancel: CancellationToken,
     workers: Arc<FsWorkers>,
     reconcile: Arc<ReconcileSignal>,
+    steam_games: Arc<GameNameResolver>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -979,9 +982,10 @@ fn spawn_scanner(
             let st = store.clone();
             let sh = shared.clone();
             let token = cancel.clone();
+            let steam = steam_games.clone();
             let scan = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                scan_once(&cfg, &st, &sh, &token)
+                scan_once_inner(&cfg, &st, &sh, &token, Some(&steam))
             });
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -1007,11 +1011,22 @@ fn spawn_scanner(
     })
 }
 
+#[cfg(test)]
 fn scan_once(
     config: &Config,
     store: &UploadStore,
     shared: &Shared,
     cancel: &CancellationToken,
+) -> Result<usize> {
+    scan_once_inner(config, store, shared, cancel, None)
+}
+
+fn scan_once_inner(
+    config: &Config,
+    store: &UploadStore,
+    shared: &Shared,
+    cancel: &CancellationToken,
+    steam_games: Option<&GameNameResolver>,
 ) -> Result<usize> {
     let filter = FileFilter::new(config);
     let baseline = store.load_baseline(&config.id).unwrap_or_default();
@@ -1019,6 +1034,7 @@ fn scan_once(
     let stop = AtomicBool::new(false);
     let mut updates: Vec<ScanUpdate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut steam_app_ids: HashSet<u32> = HashSet::new();
     let result = files::walk_files(
         Path::new(&config.local_root),
         &filter,
@@ -1048,6 +1064,11 @@ fn scan_once(
             {
                 return;
             }
+            if config.integration == Some(IntegrationKind::Steam)
+                && let Some((app_id, _)) = steam::parse_screenshot_path(&rel)
+            {
+                steam_app_ids.insert(app_id);
+            }
             match files::fingerprint_if_stable(&path, Duration::from_secs(2)) {
                 Ok(Some(hashes)) => {
                     updates.push(ScanUpdate {
@@ -1069,6 +1090,11 @@ fn scan_once(
             }
         },
     );
+    if let Some(steam_games) = steam_games {
+        for app_id in &steam_app_ids {
+            steam_games.prefetch(*app_id);
+        }
+    }
     let mut count = updates.len();
     if !updates.is_empty() {
         match store.apply_scan_updates(
@@ -1139,6 +1165,7 @@ fn spawn_watcher_supervisor(
     cancel: CancellationToken,
     workers: Arc<FsWorkers>,
     reconcile: Arc<ReconcileSignal>,
+    steam_games: Arc<GameNameResolver>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -1146,7 +1173,17 @@ fn spawn_watcher_supervisor(
                 break;
             }
             shared.set_watcher_active(&config.id, false);
-            match watch_root(&config, &store, &shared, &cancel, &workers, &reconcile).await {
+            match watch_root(
+                &config,
+                &store,
+                &shared,
+                &cancel,
+                &workers,
+                &reconcile,
+                &steam_games,
+            )
+            .await
+            {
                 Ok(()) if cancel.is_cancelled() => break,
                 Ok(()) => {}
                 Err(err) if !cancel.is_cancelled() => {
@@ -1172,6 +1209,7 @@ async fn watch_root(
     cancel: &CancellationToken,
     workers: &Arc<FsWorkers>,
     reconcile: &Arc<ReconcileSignal>,
+    steam_games: &Arc<GameNameResolver>,
 ) -> Result<()> {
     let root = files::canonical_root(Path::new(&config.local_root))?;
     let (event_queue, mut rx) = BoundedEventQueue::new(WATCH_EVENT_CAPACITY);
@@ -1215,6 +1253,7 @@ async fn watch_root(
                 Arc::clone(shared),
                 cancel.clone(),
                 Arc::clone(workers),
+                Arc::clone(steam_games),
             ));
         }
 
@@ -1357,6 +1396,7 @@ fn handle_notify_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_and_enqueue(
     path: PathBuf,
     root: PathBuf,
@@ -1365,6 +1405,7 @@ async fn verify_and_enqueue(
     shared: Arc<Shared>,
     cancel: CancellationToken,
     workers: Arc<FsWorkers>,
+    steam_games: Arc<GameNameResolver>,
 ) {
     let Some(relative) = files::safe_relative_path(&root, &path) else {
         return;
@@ -1381,6 +1422,11 @@ async fn verify_and_enqueue(
     };
     if !initial.is_file() {
         return;
+    }
+    if config.integration == Some(IntegrationKind::Steam)
+        && let Some((app_id, _)) = steam::parse_screenshot_path(&relative)
+    {
+        steam_games.prefetch(app_id);
     }
     tokio::select! {
         _ = cancel.cancelled() => return,
@@ -1585,8 +1631,11 @@ async fn process_job(
                 tracing::error!(path = %job.relative_path, error = %message, "upload failed permanently");
                 return false;
             };
-            // Name resolution is cached and never blocks the watcher or other workers.
-            let game_name = steam_games.resolve(app_id).await;
+            // Local manifest/cache names resolve immediately; an online Store
+            // lookup is bounded per AppID so a slow network call cannot hold up
+            // upload start. The lookup continues in the background for later
+            // uploads and Gallery display; this job keeps its chosen folder.
+            let game_name = steam_games.resolve_for_upload(app_id).await;
             match steam::remote_relative_path(game_name.as_deref(), app_id, &job.relative_path) {
                 Some(path) => path,
                 None => {
@@ -3029,6 +3078,10 @@ mod tests {
         let shared = Arc::new(Shared::new());
         let config = scan_test_config(root.path());
         let workers = Arc::new(FsWorkers::new());
+        let steam = Arc::new(GameNameResolver::new(
+            Client::new(),
+            state.path().join("steam.json"),
+        ));
         verify_and_enqueue(
             link,
             canonical_root.clone(),
@@ -3037,6 +3090,7 @@ mod tests {
             shared.clone(),
             CancellationToken::new(),
             Arc::clone(&workers),
+            Arc::clone(&steam),
         )
         .await;
         assert_eq!(store.stats("cfg").unwrap().queued, 0);
@@ -3055,6 +3109,7 @@ mod tests {
                 shared,
                 CancellationToken::new(),
                 workers,
+                steam,
             )
             .await;
             assert_eq!(store.stats("cfg").unwrap().queued, 0);
@@ -3177,5 +3232,178 @@ mod tests {
         }
         assert_eq!(completed.load(Ordering::Relaxed), 12);
         assert_eq!(peak.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn process_job_starts_upload_before_slow_steam_store_lookup() {
+        use crate::credentials::{OAuthToken, account_credential_key};
+        use crate::oauth_config::ResolvedClient;
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+
+        let app_id = 3_999_999_997u32;
+        let (base, requests) = spawn_http_mock(|method, target| {
+            if method == "GET" && target.contains("files/generateIds") {
+                return (200, r#"{"ids":["file-1"]}"#.into());
+            }
+            if method == "POST" && target.starts_with("/upload/drive/v3/files") {
+                return (
+                    200,
+                    r#"{"id":"file-1","size":"5","md5Checksum":"5d41402abc4b2a76b9719d911017c592","mimeType":"image/png"}"#.into(),
+                );
+            }
+            (404, r#"{"error":{"message":"not found"}}"#.into())
+        });
+        let store_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let store_address = store_listener.local_addr().unwrap();
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let store_server = std::thread::spawn(move || {
+            let (mut stream, _) = store_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            started_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(Duration::from_secs(5));
+            let body =
+                format!(r#"{{"{app_id}":{{"success":true,"data":{{"name":"Slow Steam Game"}}}}}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let account_id = "perm-1";
+        let key = account_credential_key(account_id);
+        let now = Utc::now();
+        let config = Config {
+            id: "steam-1".into(),
+            name: "Steam".into(),
+            local_root: root.path().to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: true,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: Some(account_id.into()),
+            include_existing: true,
+            created_at: now,
+            updated_at: now,
+            integration: Some(IntegrationKind::Steam),
+        };
+        // Only the deterministic fallback folder is cached: a successful
+        // upload proves the worker did not wait for the Store-derived name.
+        store
+            .folder_cache_put(&key, "root", "Screenshots", "folder-root")
+            .unwrap();
+        store
+            .folder_cache_put(
+                &key,
+                "folder-root",
+                &format!("Steam App {app_id}"),
+                "folder-game",
+            )
+            .unwrap();
+        let relative = format!("{app_id}/screenshots/shot.png");
+        let file = root.path().join(&relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        store
+            .enqueue(
+                &config.id,
+                &file.to_string_lossy(),
+                &relative,
+                "fp",
+                "5d41402abc4b2a76b9719d911017c592",
+                account_id,
+                "Screenshots",
+            )
+            .unwrap();
+        let job = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        let provider = DriveClient::new(
+            Client::new(),
+            ResolvedClient {
+                client_id: "client-id".into(),
+                client_secret: "client-secret".into(),
+                source: "test",
+            },
+            OAuthToken {
+                access_token: "access".into(),
+                token_type: "Bearer".into(),
+                refresh_token: "refresh".into(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            },
+            key.clone(),
+            credentials,
+        )
+        .with_store(store.clone())
+        .with_endpoints(
+            format!("{base}/drive/v3"),
+            format!("{base}/upload/drive/v3"),
+            format!("{base}/token"),
+        );
+        let resolver = GameNameResolver::with_store_endpoint(
+            Client::new(),
+            state.path().join("steam.json"),
+            format!("http://{store_address}/api/appdetails"),
+        );
+        resolver.set_online_lookup(true);
+        let shared = Arc::new(Shared::new());
+        let mut scopes = HashMap::new();
+        scopes.insert(config.id.clone(), key);
+        shared.set_config_scopes(scopes, [config.id.clone()].into_iter().collect());
+        shared
+            .info
+            .lock()
+            .unwrap()
+            .auth_ready
+            .insert(config.id.clone());
+        let cancel = CancellationToken::new();
+        let keep_worker = tokio::time::timeout(
+            Duration::from_secs(3),
+            process_job(
+                &store, &provider, &config, &shared, &cancel, &resolver, &job,
+            ),
+        )
+        .await
+        .expect("upload start must not wait for the slow Steam Store lookup");
+        assert!(!keep_worker);
+        assert_eq!(store.stats(&config.id).unwrap().uploaded, 1);
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| { request.starts_with("POST /upload/drive/v3/files") })
+        );
+
+        tokio::task::spawn_blocking(move || started_receiver.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .expect("background Store lookup should have started");
+        release_sender.send(()).unwrap();
+        let resolved = tokio::time::timeout(Duration::from_secs(3), resolver.resolve(app_id))
+            .await
+            .expect("background Store lookup should complete");
+        assert_eq!(resolved.as_deref(), Some("Slow Steam Game"));
+        store_server.join().unwrap();
     }
 }
