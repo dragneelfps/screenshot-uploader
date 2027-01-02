@@ -1,25 +1,34 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import type { AppStatus, GalleryItem } from "./types";
   import Icon from "./Icon.svelte";
+  import PreviewImage from "./PreviewImage.svelte";
   import {
     countConnectedTargets,
     formatBytes,
     fullDateTime,
+    galleryFullImageUrl,
     galleryImageUrl,
+    gallerySupportsFullResolution,
     relativeTime,
     summarizeQueues,
     summarizeSources,
   } from "./ui";
 
+  type RetryPreview = () => void;
+
   let {
     status,
     items,
+    totalCount = 0,
     loading,
+    loadingMore = false,
     error,
     onRefresh,
+    onLoadMore = undefined,
     onOpenDrive,
     onOpenFile,
+    onRevealFile,
     onCopyLink,
     onAddSource,
     onNavigateSources,
@@ -27,11 +36,15 @@
   }: {
     status: AppStatus;
     items: GalleryItem[] | null;
+    totalCount?: number;
     loading: boolean;
+    loadingMore?: boolean;
     error: string | null;
     onRefresh: () => void;
+    onLoadMore?: (() => void) | undefined;
     onOpenDrive: (item: GalleryItem) => void;
     onOpenFile: (item: GalleryItem) => void;
+    onRevealFile: (item: GalleryItem) => void;
     onCopyLink: (item: GalleryItem) => void;
     onAddSource: () => void;
     onNavigateSources: () => void;
@@ -80,7 +93,11 @@
   let sortOrder = $state<SortOrder>("newest");
   let visibleLimit = $state(PAGE_SIZE);
   let selectedId = $state<number | null>(null);
-  let failedImages = $state<Record<number, boolean>>({});
+  let lightboxOpen = $state(false);
+  let lightboxFallback = $state(false);
+  let lightboxFailed = $state(false);
+  let lightboxCloseButton = $state<HTMLButtonElement>();
+  let lightboxReturnFocus: HTMLElement | null = null;
 
   let allItems = $derived(items ?? []);
   let queue = $derived(summarizeQueues(status));
@@ -381,11 +398,89 @@
   }
 
   function loadMore() {
+    const needsServerPage =
+      allItems.length < totalCount &&
+      (visibleLimit + PAGE_SIZE >= allItems.length || visibleItems.length >= filtered.length);
     visibleLimit += PAGE_SIZE;
+    if (needsServerPage) onLoadMore?.();
   }
 
-  function markImageFailed(jobId: number) {
-    failedImages = { ...failedImages, [jobId]: true };
+  function previewVersion(item: GalleryItem): string {
+    return item.imageModifiedAt ?? item.imageCreatedAt;
+  }
+
+  function resetLightboxImage() {
+    lightboxFallback = false;
+    lightboxFailed = false;
+  }
+
+  async function openLightbox() {
+    if (!selectedItem) return;
+    lightboxReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    resetLightboxImage();
+    lightboxOpen = true;
+    await tick();
+    lightboxCloseButton?.focus();
+  }
+
+  function closeLightbox() {
+    if (!lightboxOpen) return;
+    lightboxOpen = false;
+    resetLightboxImage();
+    const target = lightboxReturnFocus;
+    lightboxReturnFocus = null;
+    target?.focus();
+  }
+
+  function lightboxImageSrc(item: GalleryItem): string {
+    if (lightboxFailed) return "";
+    if (lightboxFallback || !gallerySupportsFullResolution(item)) {
+      return galleryImageUrl(item);
+    }
+    return galleryFullImageUrl(item);
+  }
+
+  function handleLightboxImageError(item: GalleryItem) {
+    if (!lightboxFallback && gallerySupportsFullResolution(item)) {
+      lightboxFallback = true;
+      return;
+    }
+    lightboxFailed = true;
+  }
+
+  function navigateLightbox(direction: -1 | 1) {
+    if (!selectedItem || filtered.length < 2) return;
+    const index = filtered.findIndex((item) => item.jobId === selectedItem?.jobId);
+    if (index < 0) return;
+    const next = filtered[(index + direction + filtered.length) % filtered.length];
+    if (!next) return;
+    selectedId = next.jobId;
+    resetLightboxImage();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (!lightboxOpen) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeLightbox();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      navigateLightbox(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      navigateLightbox(1);
+    }
+  }
+
+  function lightboxCaption(item: GalleryItem): string {
+    if (!gallerySupportsFullResolution(item)) {
+      return `Showing the generated JPEG preview for ${formatLabel(item.fileName)}.`;
+    }
+    if (lightboxFallback) {
+      return "Showing the thumbnail because the full-size image could not be loaded.";
+    }
+    return `Full-size preview · ${dimensions(item) || formatLabel(item.fileName)}`;
   }
 
   function sourceIcon(item: GalleryItem): string {
@@ -472,23 +567,35 @@
   }
 </script>
 
-{#snippet media(item: GalleryItem)}
-  {#if failedImages[item.jobId]}
-    <span class="gallery-image-fallback {sourceKind(item)}">
-      <Icon name={sourceIcon(item)} size={28} />
-      <span>Preview unavailable</span>
-    </span>
-  {:else}
-    <img
-      src={galleryImageUrl(item)}
-      alt={`${item.title} — ${item.fileName}`}
-      loading="lazy"
-      decoding="async"
-      draggable="false"
-      onerror={() => markImageFailed(item.jobId)}
-    />
-  {/if}
+{#snippet media(item: GalleryItem, allowRetry: boolean)}
+  <PreviewImage
+    src={galleryImageUrl(item)}
+    version={previewVersion(item)}
+    alt={`${item.title} — ${item.fileName}`}
+    loading="lazy"
+  >
+    {#snippet fallback(retry: RetryPreview)}
+      <span class="gallery-image-fallback {sourceKind(item)}">
+        <Icon name={sourceIcon(item)} size={28} />
+        <span>Preview unavailable</span>
+        {#if allowRetry}
+          <button
+            class="text-link gallery-preview-retry"
+            type="button"
+            onclick={(event) => {
+              event.stopPropagation();
+              retry();
+            }}
+          >
+            Retry preview
+          </button>
+        {/if}
+      </span>
+    {/snippet}
+  </PreviewImage>
 {/snippet}
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 {#if loading && items === null}
   <section class="panel gallery-state" aria-live="polite">
@@ -646,7 +753,7 @@
                     title={group.featured.fileName}
                     onclick={() => selectItem(group.featured!.jobId)}
                   >
-                    {@render media(group.featured)}
+                    {@render media(group.featured, false)}
                     <span class="source-pill {sourceKind(group.featured)}">
                       <Icon name={sourceIcon(group.featured)} size={11} />{sourceTag(group.featured)}
                     </span>
@@ -676,7 +783,7 @@
                     title={item.fileName}
                     onclick={() => selectItem(item.jobId)}
                   >
-                    {@render media(item)}
+                    {@render media(item, false)}
                     <span class="source-pill {sourceKind(item)}">
                       <Icon name={sourceIcon(item)} size={11} />{sourceTag(item)}
                     </span>
@@ -694,10 +801,17 @@
           {/each}
         {/if}
         <div class="timeline-footnote">
-          <span>Showing {visibleItems.length} of {filtered.length} {filtered.length === 1 ? "screenshot" : "screenshots"} · Sorted by capture time</span>
-          {#if filtered.length > visibleItems.length}
-            <button class="text-link" type="button" onclick={loadMore}>
-              Load {Math.min(PAGE_SIZE, filtered.length - visibleItems.length)} more
+          <span>
+            Showing {visibleItems.length} of {filtered.length} {filtered.length === 1 ? "screenshot" : "screenshots"}{#if totalCount > allItems.length}
+              (loaded {allItems.length} of {totalCount} total){/if} · Sorted by capture time
+          </span>
+          {#if filtered.length > visibleItems.length || allItems.length < totalCount}
+            <button class="text-link" type="button" onclick={loadMore} disabled={loadingMore}>
+              {#if loadingMore}
+                <span class="spinner tiny"></span> Loading…
+              {:else}
+                Load {Math.min(PAGE_SIZE, Math.max(filtered.length - visibleItems.length, PAGE_SIZE))} more
+              {/if}
             </button>
           {/if}
         </div>
@@ -719,7 +833,7 @@
                 title={item.fileName}
                 onclick={() => selectItem(item.jobId)}
               >
-                {@render media(item)}
+                {@render media(item, false)}
                 <span class="source-pill {sourceKind(item)}">
                   <Icon name={sourceIcon(item)} size={11} />{sourceTag(item)}
                 </span>
@@ -738,10 +852,17 @@
           </div>
         {/if}
         <div class="timeline-footnote">
-          <span>Showing {visibleItems.length} of {filtered.length} {filtered.length === 1 ? "screenshot" : "screenshots"} · Sorted by capture time</span>
-          {#if filtered.length > visibleItems.length}
-            <button class="text-link" type="button" onclick={loadMore}>
-              Load {Math.min(PAGE_SIZE, filtered.length - visibleItems.length)} more
+          <span>
+            Showing {visibleItems.length} of {filtered.length} {filtered.length === 1 ? "screenshot" : "screenshots"}{#if totalCount > allItems.length}
+              (loaded {allItems.length} of {totalCount} total){/if} · Sorted by capture time
+          </span>
+          {#if filtered.length > visibleItems.length || allItems.length < totalCount}
+            <button class="text-link" type="button" onclick={loadMore} disabled={loadingMore}>
+              {#if loadingMore}
+                <span class="spinner tiny"></span> Loading…
+              {:else}
+                Load {Math.min(PAGE_SIZE, Math.max(filtered.length - visibleItems.length, PAGE_SIZE))} more
+              {/if}
             </button>
           {/if}
         </div>
@@ -751,11 +872,20 @@
     {#if selectedItem}
       <aside class="inspector" aria-label="Screenshot details">
         <div class="inspector-media">
-          {@render media(selectedItem)}
+          {@render media(selectedItem, true)}
           <span class="source-pill {sourceKind(selectedItem)}">
             <Icon name={sourceIcon(selectedItem)} size={11} />{sourceTag(selectedItem)}
           </span>
           <span class="inspector-index">{selectedPosition} of {filtered.length}</span>
+          <button
+            class="inspector-zoom"
+            type="button"
+            aria-label={`View ${selectedItem.fileName} full size`}
+            title="View full size"
+            onclick={() => void openLightbox()}
+          >
+            <Icon name="expand" size={13} />
+          </button>
         </div>
         <div class="inspector-body">
           <div class="inspector-title-row">
@@ -836,8 +966,14 @@
             >
               <Icon name="link" size={12} /> Copy link
             </button>
-            <button class="button secondary tiny-action" type="button" onclick={() => onOpenFile(selectedItem)}>
+            <button class="button secondary tiny-action" type="button" onclick={() => onRevealFile(selectedItem)}>
               <Icon name="folder" size={12} /> Show file
+            </button>
+            <button class="button secondary tiny-action" type="button" onclick={() => void openLightbox()}>
+              <Icon name="expand" size={12} /> View full size
+            </button>
+            <button class="button secondary tiny-action" type="button" onclick={() => onOpenFile(selectedItem)}>
+              <Icon name="image" size={12} /> Open file
             </button>
           </div>
         </div>
@@ -849,5 +985,84 @@
         <p>Choose a screenshot to inspect its capture time, size, and Drive location.</p>
       </aside>
     {/if}
+  </div>
+{/if}
+
+{#if lightboxOpen && selectedItem}
+  <div
+    class="lightbox-backdrop"
+    role="presentation"
+    onclick={(event) => {
+      if (event.target === event.currentTarget) closeLightbox();
+    }}
+  >
+    <div
+      class="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Full-size preview of ${selectedItem.fileName}`}
+      tabindex="-1"
+    >
+      <div class="lightbox-head">
+        <div class="lightbox-title">
+          <strong>{selectedItem.fileName}</strong>
+          <span>{selectedItem.title} · {selectedItem.configName}</span>
+        </div>
+        <div class="lightbox-controls">
+          <button
+            class="icon-btn"
+            type="button"
+            aria-label="Previous screenshot"
+            title="Previous screenshot (←)"
+            onclick={() => navigateLightbox(-1)}
+            disabled={filtered.length < 2}
+          >
+            <Icon name="chevron-left" size={16} />
+          </button>
+          <button
+            class="icon-btn"
+            type="button"
+            aria-label="Next screenshot"
+            title="Next screenshot (→)"
+            onclick={() => navigateLightbox(1)}
+            disabled={filtered.length < 2}
+          >
+            <Icon name="chevron-right" size={16} />
+          </button>
+          <button
+            class="icon-btn lightbox-close"
+            type="button"
+            aria-label="Close full-size preview"
+            title="Close (Esc)"
+            onclick={closeLightbox}
+            bind:this={lightboxCloseButton}
+          >
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        {#if lightboxFailed}
+          <div class="lightbox-fallback" role="status">
+            <Icon name="image" size={28} />
+            <strong>Full-size preview unavailable</strong>
+            <span>The local screenshot could not be loaded. It may have been moved or deleted.</span>
+          </div>
+        {:else}
+          <img
+            class="lightbox-image"
+            src={lightboxImageSrc(selectedItem)}
+            alt={`${selectedItem.title} — ${selectedItem.fileName}, full size`}
+            decoding="async"
+            draggable="false"
+            onerror={() => handleLightboxImageError(selectedItem)}
+          />
+        {/if}
+      </div>
+      <div class="lightbox-foot">
+        <span>{lightboxCaption(selectedItem)}</span>
+        <span>{selectedPosition} of {filtered.length}</span>
+      </div>
+    </div>
   </div>
 {/if}

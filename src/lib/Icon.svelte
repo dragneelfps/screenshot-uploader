@@ -115,6 +115,12 @@
   {:else if name === "search"}
     <circle cx="10.8" cy="10.8" r="6.3" />
     <path d="m15.5 15.5 4.5 4.5" />
+  {:else if name === "expand"}
+    <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3" />
+  {:else if name === "chevron-left"}
+    <path d="m14 6-6 6 6 6" />
+  {:else if name === "chevron-right"}
+    <path d="m10 6 6 6-6 6" />
   {:else}
     <circle cx="12" cy="12" r="9" />
   {/if}

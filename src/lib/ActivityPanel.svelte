@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { UploadActivity } from "./types";
   import Icon from "./Icon.svelte";
+  import PreviewImage from "./PreviewImage.svelte";
   import { activityImageUrl, folderHint, formatBytes, isIndeterminate, progressPercent, progressText, relativeTime, stateInfo, thumbnailStyle } from "./ui";
 
   let {
@@ -15,7 +16,7 @@
     emptyDetail = "New images will appear here as soon as they are picked up.",
     showFooter = true,
     onRetry = undefined,
-    onOpenFile = undefined,
+    onShowFile = undefined,
     busyJobs = {},
   }: {
     items: UploadActivity[];
@@ -29,7 +30,7 @@
     emptyDetail?: string;
     showFooter?: boolean;
     onRetry?: ((item: UploadActivity) => void) | undefined;
-    onOpenFile?: ((item: UploadActivity) => void) | undefined;
+    onShowFile?: ((item: UploadActivity) => void) | undefined;
     busyJobs?: Record<number, boolean>;
   } = $props();
 
@@ -52,12 +53,6 @@
   function hasProgressBar(item: UploadActivity): boolean {
     if (item.state === "uploading" || item.state === "retry_wait") return true;
     return item.state === "failed" && item.bytesTotal > 0 && item.bytesUploaded > 0;
-  }
-
-  let failedImages = $state<Record<number, boolean>>({});
-
-  function markImageFailed(jobId: number) {
-    failedImages = { ...failedImages, [jobId]: true };
   }
 
   let viewItems = $derived(
@@ -102,19 +97,20 @@
     <div class="activity-list">
       {#each viewItems as item (item.jobId)}
         <div class="activity-row">
-          {#if failedImages[item.jobId]}
+          {#if item.sourceMissing}
             <span class="thumb" style={thumbnailStyle(item)} aria-hidden="true"></span>
           {:else}
-            <span class="thumb actual" aria-hidden="true">
-              <img
-                src={activityImageUrl(item)}
-                alt=""
-                loading="lazy"
-                decoding="async"
-                draggable="false"
-                onerror={() => markImageFailed(item.jobId)}
-              />
-            </span>
+            <PreviewImage
+              src={activityImageUrl(item)}
+              version={item.updatedAt}
+              alt=""
+              loading="lazy"
+              wrapperClass="thumb actual"
+            >
+              {#snippet fallback(_retry: () => void)}
+                <span class="thumb" style={thumbnailStyle(item)} aria-hidden="true"></span>
+              {/snippet}
+            </PreviewImage>
           {/if}
           <div class="activity-main">
             <span class="file-name" title={item.relativePath}>{item.fileName}</span>
@@ -147,7 +143,7 @@
             <span class="activity-state {item.tone}"><span class="status-dot"></span>{item.statusText}</span>
             <span class="activity-time" title={item.detailText}>{item.detailText}</span>
           </div>
-          {#if (onOpenFile && !item.sourceMissing) || (onRetry && item.canRetry)}
+          {#if (onShowFile && !item.sourceMissing) || (onRetry && item.canRetry)}
             <div class="activity-actions">
               {#if onRetry && item.canRetry}
                 <button
@@ -164,14 +160,14 @@
                   {/if}
                 </button>
               {/if}
-              {#if onOpenFile && !item.sourceMissing}
+              {#if onShowFile && !item.sourceMissing}
                 <button
                   class="text-link activity-action"
                   type="button"
-                  onclick={() => onOpenFile?.(item)}
-                  title={`Open ${item.fileName}`}
+                  onclick={() => onShowFile?.(item)}
+                  title={`Show ${item.fileName} in file manager`}
                 >
-                  <Icon name="file" size={12} /> Open file
+                  <Icon name="folder" size={12} /> Show file
                 </button>
               {/if}
             </div>

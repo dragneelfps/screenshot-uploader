@@ -369,6 +369,13 @@ impl UploadStore {
              ON uploads(history_hidden, image_created_at, id)",
             [],
         );
+        // Gallery pages order by capture time, not row ID, across the whole
+        // visible dataset. Cover the filters and sort key in one index.
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uploads_gallery_order \
+             ON uploads(history_hidden, source_missing, image_created_at DESC, id DESC)",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             folder_locks: Mutex::new(HashMap::new()),
@@ -1231,18 +1238,44 @@ impl UploadStore {
     /// Returns tracked files for the gallery, ordered by persisted capture
     /// time (newest first) and then row ID. Rows whose media metadata has not
     /// been cached yet sort last.
+    #[cfg(test)]
     pub fn gallery_records(&self, limit: usize) -> Result<Vec<GalleryRecord>> {
+        Ok(self.gallery_records_page(0, limit)?.0)
+    }
+
+    /// Returns a capture-time-ordered page of gallery rows plus the total
+    /// number of visible gallery rows. Ordering and pagination happen in SQL
+    /// across the full dataset, so higher row IDs from bulk imports cannot push
+    /// newer captures out of the result.
+    pub fn gallery_records_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<GalleryRecord>, u64)> {
         let conn = self.lock()?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM uploads \
+             WHERE history_hidden = 0 AND source_missing = 0 \
+               AND NOT (substr(config_id, 1, 6) = 'steam-' \
+                 AND (replace(relative_path, '\\', '/') LIKE 'thumbnails/%' \
+                   OR replace(relative_path, '\\', '/') LIKE '%/thumbnails/%'))",
+            [],
+            |row| row.get(0),
+        )?;
+        let total = u64::try_from(total).unwrap_or(0);
         let mut stmt = conn.prepare(
             "SELECT id, config_id, relative_path, state, bytes_total, last_error, \
                     remote_file_id, remote_root, updated_at, \
                     width, height, image_created_at, file_modified_at, file_size \
              FROM uploads \
              WHERE history_hidden = 0 AND source_missing = 0 \
+               AND NOT (substr(config_id, 1, 6) = 'steam-' \
+                 AND (replace(relative_path, '\\', '/') LIKE 'thumbnails/%' \
+                   OR replace(relative_path, '\\', '/') LIKE '%/thumbnails/%')) \
              ORDER BY image_created_at IS NULL, image_created_at DESC, id DESC \
-             LIMIT ?1",
+             LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
             let error: String = row.get(5)?;
             let updated: i64 = row.get(8)?;
             Ok(GalleryRecord {
@@ -1280,7 +1313,7 @@ impl UploadStore {
         for row in rows {
             records.push(row?);
         }
-        Ok(records)
+        Ok((records, total))
     }
 
     /// Returns visible gallery rows whose media metadata has not been cached
@@ -1291,6 +1324,9 @@ impl UploadStore {
             "SELECT id, local_path, fingerprint, created_at \
              FROM uploads \
              WHERE history_hidden = 0 AND source_missing = 0 AND image_created_at IS NULL \
+               AND NOT (substr(config_id, 1, 6) = 'steam-' \
+                 AND (replace(relative_path, '\\', '/') LIKE 'thumbnails/%' \
+                   OR replace(relative_path, '\\', '/') LIKE '%/thumbnails/%')) \
              ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2118,6 +2154,96 @@ mod tests {
         assert!(a.file_modified_at.is_none());
         assert!(a.file_size.is_none());
         assert_eq!(a.remote_file_id, "remote-a");
+    }
+
+    #[test]
+    fn gallery_pages_order_by_capture_time_across_the_full_dataset() {
+        let s = store();
+        let mut ids = Vec::new();
+        for index in 0..6 {
+            let relative = format!("shot-{index}.png");
+            s.enqueue(
+                "cfg",
+                &format!("/tmp/{relative}"),
+                &relative,
+                &format!("fp-{index}"),
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+            let id = s
+                .gallery_records(100)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.relative_path == relative)
+                .unwrap()
+                .id;
+            ids.push(id);
+        }
+        // Give the newest capture the oldest row ID, while later bulk rows
+        // carry older capture timestamps.
+        let capture_times = [600_i64, 500, 400, 300, 200, 100];
+        let updates: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| GalleryMetadataUpdate {
+                id: *id,
+                fingerprint: format!("fp-{index}"),
+                width: Some(640),
+                height: Some(360),
+                image_created_at: capture_times[index],
+                file_modified_at: Some(capture_times[index]),
+                file_size: 100,
+            })
+            .collect();
+        s.update_gallery_metadata(&updates).unwrap();
+
+        let (first_page, total) = s.gallery_records_page(0, 2).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(first_page.len(), 2);
+        assert_eq!(first_page[0].relative_path, "shot-0.png");
+        assert_eq!(first_page[1].relative_path, "shot-1.png");
+        assert!(first_page[0].id < first_page[1].id);
+
+        let (second_page, total) = s.gallery_records_page(2, 2).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(second_page.len(), 2);
+        assert_eq!(second_page[0].relative_path, "shot-2.png");
+        assert_eq!(second_page[1].relative_path, "shot-3.png");
+
+        let (last_page, _) = s.gallery_records_page(4, 2).unwrap();
+        assert_eq!(last_page.len(), 2);
+        assert_eq!(last_page[0].relative_path, "shot-4.png");
+        assert_eq!(last_page[1].relative_path, "shot-5.png");
+        assert!(s.gallery_records_page(6, 2).unwrap().0.is_empty());
+
+        // Ties fall back to row ID descending within the same capture instant.
+        s.update_gallery_metadata(&[
+            GalleryMetadataUpdate {
+                id: ids[2],
+                fingerprint: "fp-2".into(),
+                width: Some(640),
+                height: Some(360),
+                image_created_at: capture_times[1],
+                file_modified_at: Some(capture_times[1]),
+                file_size: 100,
+            },
+            GalleryMetadataUpdate {
+                id: ids[3],
+                fingerprint: "fp-3".into(),
+                width: Some(640),
+                height: Some(360),
+                image_created_at: capture_times[1],
+                file_modified_at: Some(capture_times[1]),
+                file_size: 100,
+            },
+        ])
+        .unwrap();
+        let (tie_page, _) = s.gallery_records_page(1, 3).unwrap();
+        assert_eq!(tie_page[0].relative_path, "shot-3.png");
+        assert_eq!(tie_page[1].relative_path, "shot-2.png");
+        assert_eq!(tie_page[2].relative_path, "shot-1.png");
     }
 
     #[test]

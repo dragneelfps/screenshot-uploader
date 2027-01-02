@@ -8,15 +8,17 @@ import type {
   ConnectOutcome,
   DownloadedUpdate,
   FolderPreview,
-  GalleryItem,
+  GalleryPage,
   RevokeOutcome,
   UpdateStatus,
 } from "./types";
 
 export const api = {
   getStatus: () => invoke<AppStatus>("get_status"),
-  getGallery: () => invoke<GalleryItem[]>("get_gallery"),
+  getGallery: (offset = 0, limit = 500) =>
+    invoke<GalleryPage>("get_gallery", { offset, limit }),
   openGalleryFile: (jobId: number) => invoke<void>("open_gallery_file", { jobId }),
+  revealGalleryFile: (jobId: number) => invoke<void>("reveal_gallery_file", { jobId }),
   openGalleryInDrive: (jobId: number) => invoke<void>("open_gallery_in_drive", { jobId }),
   copyGalleryLink: (jobId: number) => invoke<void>("copy_gallery_link", { jobId }),
   addConfig: (input: ConfigInput) => invoke<Config>("add_config", { input }),

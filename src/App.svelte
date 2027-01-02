@@ -91,7 +91,9 @@
   let steamLookupBusy = $state(false);
   let toasts = $state<Toast[]>([]);
   let galleryItems = $state<GalleryItem[] | null>(null);
+  let galleryTotal = $state(0);
   let galleryLoading = $state(false);
+  let galleryLoadingMore = $state(false);
   let galleryError = $state<string | null>(null);
 
   let mounted = false;
@@ -111,6 +113,8 @@
 
   const STATUS_POLL_INTERVAL_MS = 3_000;
   const GALLERY_POLL_INTERVAL_MS = 20_000;
+  const GALLERY_PAGE_SIZE = 500;
+  const GALLERY_MAX_PAGE_SIZE = 5000;
   const UPDATE_NOTIFICATION_STORAGE_KEY = "screenshot-uploader.last-update-notification-day";
 
   let queue = $derived(status ? summarizeQueues(status) : null);
@@ -230,10 +234,14 @@
   }
 
   async function loadGallery(reportError = false) {
-    if (galleryLoading) return;
+    if (galleryLoading || galleryLoadingMore) return;
     galleryLoading = true;
     try {
-      galleryItems = await api.getGallery();
+      const loaded = galleryItems?.length ?? 0;
+      const limit = Math.min(Math.max(loaded, GALLERY_PAGE_SIZE), GALLERY_MAX_PAGE_SIZE);
+      const page = await api.getGallery(0, limit);
+      galleryItems = page.items;
+      galleryTotal = page.total;
       galleryError = null;
     } catch (err) {
       const message = errorMessage(err);
@@ -243,6 +251,27 @@
       }
     } finally {
       galleryLoading = false;
+    }
+  }
+
+  async function loadMoreGallery() {
+    if (galleryLoading || galleryLoadingMore) return;
+    const loaded = galleryItems?.length ?? 0;
+    if (loaded >= galleryTotal) return;
+    galleryLoadingMore = true;
+    try {
+      const page = await api.getGallery(loaded, GALLERY_PAGE_SIZE);
+      const existing = new Set((galleryItems ?? []).map((item) => item.jobId));
+      const appended = page.items.filter((item) => !existing.has(item.jobId));
+      galleryItems = [...(galleryItems ?? []), ...appended];
+      galleryTotal = page.total;
+      galleryError = null;
+    } catch (err) {
+      const message = errorMessage(err);
+      galleryError = message;
+      notify("error", `Could not load more screenshots: ${message}`, 8000);
+    } finally {
+      galleryLoadingMore = false;
     }
   }
 
@@ -587,6 +616,14 @@
     }
   }
 
+  async function revealGalleryFile(item: GalleryItem) {
+    try {
+      await api.revealGalleryFile(item.jobId);
+    } catch (err) {
+      notify("error", `Could not show the screenshot in the file manager: ${errorMessage(err)}`, 9000);
+    }
+  }
+
   async function copyGalleryLink(item: GalleryItem) {
     if (!item.remoteFileId) return;
     try {
@@ -654,11 +691,11 @@
     }
   }
 
-  async function openActivityFile(item: UploadActivity) {
+  async function showActivityFile(item: UploadActivity) {
     try {
-      await api.openGalleryFile(item.jobId);
+      await api.revealGalleryFile(item.jobId);
     } catch (err) {
-      notify("error", `Could not open “${item.fileName}”: ${errorMessage(err)}`, 9000);
+      notify("error", `Could not show “${item.fileName}” in the file manager: ${errorMessage(err)}`, 9000);
     }
   }
 
@@ -1283,11 +1320,15 @@
               <GalleryView
                 {status}
                 items={galleryItems}
+                totalCount={galleryTotal}
                 loading={galleryLoading}
+                loadingMore={galleryLoadingMore}
                 error={galleryError}
                 onRefresh={() => void loadGallery(false)}
+                onLoadMore={() => void loadMoreGallery()}
                 onOpenDrive={(item) => void openGalleryDrive(item)}
                 onOpenFile={(item) => void openGalleryFile(item)}
+                onRevealFile={(item) => void revealGalleryFile(item)}
                 onCopyLink={(item) => void copyGalleryLink(item)}
                 onAddSource={() => openConfig(null)}
                 onNavigateSources={() => navigate("sources")}
@@ -1298,7 +1339,7 @@
             <ActivityView
               {status}
               onRetryJob={(item) => void retryJob(item)}
-              onOpenFile={(item) => void openActivityFile(item)}
+              onShowFile={(item) => void showActivityFile(item)}
               busyJobs={jobPending}
             />
           {:else if view === "sources"}

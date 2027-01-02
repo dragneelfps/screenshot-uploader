@@ -154,6 +154,13 @@ export interface GalleryItem {
   error: string | null;
 }
 
+export interface GalleryPage {
+  items: GalleryItem[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
 export interface AppStatus {
   running: boolean;
   oauthConfigured: boolean;

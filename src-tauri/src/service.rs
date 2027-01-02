@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -106,6 +106,18 @@ pub struct GalleryItem {
     pub destination: String,
     pub remote_file_id: Option<String>,
     pub error: Option<String>,
+}
+
+pub const DEFAULT_GALLERY_PAGE_LIMIT: usize = 500;
+pub const MAX_GALLERY_PAGE_LIMIT: usize = 5000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryPage {
+    pub items: Vec<GalleryItem>,
+    pub total: u64,
+    pub offset: usize,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -927,13 +939,27 @@ impl Service {
     /// reused without touching local files; ordering follows the image file's
     /// persisted capture time (creation time, falling back to modification
     /// time), never the upload/enqueue timestamp.
+    #[cfg(test)]
     pub fn gallery(&self) -> Result<Vec<GalleryItem>> {
-        const MAX_GALLERY_ITEMS: usize = 5000;
+        Ok(self.gallery_page(0, MAX_GALLERY_PAGE_LIMIT)?.items)
+    }
+
+    /// Returns one capture-time-ordered gallery page and the total number of
+    /// visible gallery rows. Ordering and pagination happen in SQL across the
+    /// full dataset, so old rows or bulk-import row IDs cannot hide newer
+    /// captures.
+    pub fn gallery_page(&self, offset: usize, limit: usize) -> Result<GalleryPage> {
+        let limit = limit.clamp(1, MAX_GALLERY_PAGE_LIMIT);
 
         self.populate_missing_gallery_metadata()?;
-        let records = self.uploads.gallery_records(MAX_GALLERY_ITEMS)?;
+        let (records, total) = self.uploads.gallery_records_page(offset, limit)?;
         if records.is_empty() {
-            return Ok(Vec::new());
+            return Ok(GalleryPage {
+                items: Vec::new(),
+                total,
+                offset,
+                limit,
+            });
         }
 
         let mut config_meta: HashMap<String, (String, String, Option<IntegrationKind>)> = {
@@ -1105,7 +1131,12 @@ impl Service {
             });
         }
 
-        Ok(items)
+        Ok(GalleryPage {
+            items,
+            total,
+            offset,
+            limit,
+        })
     }
 
     pub fn preview_folder(
@@ -1585,7 +1616,7 @@ impl Service {
         Ok(())
     }
 
-    pub fn open_gallery_file(&self, job_id: i64) -> Result<()> {
+    fn gallery_local_file(&self, job_id: i64) -> Result<PathBuf> {
         let (local_path, _) = self
             .uploads
             .gallery_target(job_id)?
@@ -1594,8 +1625,28 @@ impl Service {
         if !path.is_file() {
             bail!("The local screenshot file is no longer available.");
         }
+        Ok(path)
+    }
+
+    /// Opens the local screenshot in the operating system's default image
+    /// viewer.
+    pub fn open_gallery_file(&self, job_id: i64) -> Result<()> {
+        let path = self.gallery_local_file(job_id)?;
         open::that(&path).with_context(|| format!("open {}", path.display()))?;
         Ok(())
+    }
+
+    /// Reveals the local screenshot selected in the operating system's file
+    /// manager instead of opening it in an image viewer.
+    pub fn reveal_gallery_file(&self, job_id: i64) -> Result<()> {
+        let path = self.gallery_local_file(job_id)?;
+        let canonical =
+            fs::canonicalize(&path).with_context(|| format!("resolve {}", path.display()))?;
+        let canonical = files::clean_path(&canonical);
+        if !canonical.is_file() {
+            bail!("The local screenshot file is no longer available.");
+        }
+        reveal_in_file_manager(&canonical)
     }
 
     pub fn open_gallery_in_drive(&self, job_id: i64) -> Result<()> {
@@ -2031,6 +2082,65 @@ fn revoke_warning(reason: &str) -> String {
     format!(
         "Removed this Google account locally, but online access could not be revoked ({reason}). Revoke Screenshot Uploader's access manually at https://myaccount.google.com/permissions."
     )
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new("explorer.exe");
+    // Windows paths cannot contain double quotes, so quoting the canonical
+    // path is unambiguous and avoids shell parsing entirely.
+    command.raw_arg(format!("/select,\"{}\"", path.display()));
+    command
+        .spawn()
+        .with_context(|| format!("reveal {} in File Explorer", path.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("reveal {} in Finder", path.display()))?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    if let Ok(uri) = url::Url::from_file_path(path) {
+        let item = format!("array:string:{uri}");
+        let status = std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--dest=org.freedesktop.FileManager1",
+                "--type=method_call",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &item,
+                "string:",
+            ])
+            .status();
+        if status.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("The local screenshot has no parent folder."))?;
+    open::that(parent).with_context(|| format!("open {} in file manager", parent.display()))?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("The local screenshot has no parent folder."))?;
+    open::that(parent).with_context(|| format!("open {} in file manager", parent.display()))?;
+    Ok(())
 }
 
 fn gallery_drive_url(remote_file_id: &str) -> Result<String> {
@@ -3031,6 +3141,133 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].file_name, "newer.png");
         assert_eq!(items[1].file_name, "older.png");
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gallery_page_orders_by_capture_time_and_reports_total() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Shots".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: None,
+                include_existing: None,
+            })
+            .unwrap();
+        for (index, name) in ["oldest.png", "middle.png", "newest.png"]
+            .iter()
+            .enumerate()
+        {
+            let path = folder.join(name);
+            std::fs::write(&path, png_with_dimensions(320, 200)).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            service
+                .uploads
+                .enqueue(
+                    &config.id,
+                    path.to_string_lossy().as_ref(),
+                    name,
+                    &format!("fp-{index}"),
+                    "md5",
+                    "",
+                    "Screenshots",
+                )
+                .unwrap();
+        }
+
+        let page = service.gallery_page(0, 2).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].file_name, "newest.png");
+        assert_eq!(page.items[1].file_name, "middle.png");
+
+        let page = service.gallery_page(2, 2).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].file_name, "oldest.png");
+        assert!(service.gallery_page(10, 2).unwrap().items.is_empty());
+
+        service
+            .uploads
+            .enqueue(
+                "steam-1",
+                dir.path()
+                    .join("steam-thumb.jpg")
+                    .to_string_lossy()
+                    .as_ref(),
+                "3513350/screenshots/thumbnails/thumb.jpg",
+                "fp-steam",
+                "md5",
+                "",
+                "Steam Screenshots",
+            )
+            .unwrap();
+        let page = service.gallery_page(0, 10).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.items.len(), 3);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reveal_gallery_file_rejects_missing_rows_and_files() {
+        let dir = tempdir().unwrap();
+        let service = test_service(dir.path());
+
+        let err = service.reveal_gallery_file(999).unwrap_err();
+        assert!(err.to_string().contains("not found"));
+
+        let missing = dir.path().join("deleted.png");
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                missing.to_string_lossy().as_ref(),
+                "deleted.png",
+                "fp",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job_id = service.uploads.gallery_records(1).unwrap()[0].id;
+        let err = service.reveal_gallery_file(job_id).unwrap_err();
+        assert!(err.to_string().contains("no longer available"));
+
+        let directory = dir.path().join("folder-not-file");
+        std::fs::create_dir_all(&directory).unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                directory.to_string_lossy().as_ref(),
+                "folder-not-file",
+                "fp-2",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job_id = service
+            .uploads
+            .gallery_records(10)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.relative_path == "folder-not-file")
+            .unwrap()
+            .id;
+        let err = service.reveal_gallery_file(job_id).unwrap_err();
+        assert!(err.to_string().contains("no longer available"));
         service.engine.shutdown().await;
     }
 

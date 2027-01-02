@@ -28,10 +28,10 @@ use crate::commands::{
     connect_config, copy_gallery_link, delete_config, disconnect_config, download_update,
     get_autostart, get_gallery, get_status, open_drive_folder, open_gallery_file,
     open_gallery_in_drive, open_log, open_privacy_policy, open_release_page, open_update_folder,
-    pick_folder, preview_folder, quit_app, retry_config, retry_job, revoke_account,
-    set_auto_update_check, set_autostart, set_enabled, set_nvidia_account, set_nvidia_enabled,
-    set_nvidia_gallery_root, set_steam_account, set_steam_enabled, set_steam_lookup_online,
-    set_steam_user, show_main_window, update_config,
+    pick_folder, preview_folder, quit_app, retry_config, retry_job, reveal_gallery_file,
+    revoke_account, set_auto_update_check, set_autostart, set_enabled, set_nvidia_account,
+    set_nvidia_enabled, set_nvidia_gallery_root, set_steam_account, set_steam_enabled,
+    set_steam_lookup_online, set_steam_user, show_main_window, update_config,
 };
 use crate::paths::AppPaths;
 use crate::service::Service;
@@ -126,6 +126,7 @@ pub fn run() {
             get_status,
             get_gallery,
             open_gallery_file,
+            reveal_gallery_file,
             open_gallery_in_drive,
             copy_gallery_link,
             add_config,

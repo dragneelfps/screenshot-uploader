@@ -7,12 +7,12 @@
   let {
     status,
     onRetryJob = undefined,
-    onOpenFile = undefined,
+    onShowFile = undefined,
     busyJobs = {},
   }: {
     status: AppStatus;
     onRetryJob?: ((item: UploadActivity) => void) | undefined;
-    onOpenFile?: ((item: UploadActivity) => void) | undefined;
+    onShowFile?: ((item: UploadActivity) => void) | undefined;
     busyJobs?: Record<number, boolean>;
   } = $props();
 
@@ -143,6 +143,6 @@
     ? "New images from your folders and game captures will show up here."
     : "Try another search or choose a different filter."}
   onRetry={onRetryJob}
-  {onOpenFile}
+  {onShowFile}
   {busyJobs}
 />

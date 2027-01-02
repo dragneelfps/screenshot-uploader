@@ -636,6 +636,53 @@ mod tests {
     }
 
     #[test]
+    fn failed_thumbnails_are_not_cached_and_can_be_retried_after_write() {
+        let dir = tempdir().unwrap();
+        let service = Service::new(
+            AppPaths::from_roots(dir.path().join("config"), dir.path().join("data")).unwrap(),
+        )
+        .unwrap();
+        let source = dir.path().join("partial.png");
+        fs::write(&source, b"still-being-written").unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                source.to_string_lossy().as_ref(),
+                "partial.png",
+                "partial",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job_id = service.uploads.gallery_records(1).unwrap()[0].id;
+        let cache_dir = thumbnail_cache_dir(&service.paths.data_dir);
+        let uri = format!("http://gallery.localhost/{job_id}?thumb=1")
+            .parse::<Uri>()
+            .unwrap();
+
+        let first = asset_response(&service, &uri, &HeaderMap::new());
+        assert_eq!(first.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            !cache_dir.exists() || fs::read_dir(&cache_dir).unwrap().next().is_none(),
+            "failed thumbnails must not create cache entries"
+        );
+
+        // Once the file is complete, the same job ID succeeds because failures
+        // were never cached in the first place.
+        image::RgbImage::from_fn(640, 360, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 42])
+        })
+        .save(&source)
+        .unwrap();
+        let retried = asset_response(&service, &uri, &HeaderMap::new());
+        assert_eq!(retried.status(), StatusCode::OK);
+        assert!(retried.body().starts_with(&[0xFF, 0xD8]));
+        assert!(cache_dir.read_dir().unwrap().next().is_some());
+    }
+
+    #[test]
     fn gallery_requests_validate_origin_and_referer() {
         let dir = tempdir().unwrap();
         let service = Service::new(

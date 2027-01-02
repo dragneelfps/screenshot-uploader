@@ -251,6 +251,17 @@ export function galleryImageUrl(item: GalleryItem): string {
   return `${base}?thumb=1&v=${version}`;
 }
 
+export function gallerySupportsFullResolution(item: Pick<GalleryItem, "fileName">): boolean {
+  const extension = /\.([a-z0-9]+)$/i.exec(item.fileName)?.[1]?.toLowerCase() ?? "";
+  return extension !== "tif" && extension !== "tiff";
+}
+
+export function galleryFullImageUrl(item: GalleryItem): string {
+  const base = convertFileSrc(String(item.jobId), "gallery");
+  const version = encodeURIComponent(item.imageModifiedAt ?? item.imageCreatedAt);
+  return `${base}?v=${version}`;
+}
+
 export function activityImageUrl(item: Pick<UploadActivity, "jobId" | "updatedAt">): string {
   const base = convertFileSrc(String(item.jobId), "gallery");
   const version = encodeURIComponent(item.updatedAt);

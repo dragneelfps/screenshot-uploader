@@ -8,8 +8,8 @@ use tauri_plugin_autostart::ManagerExt;
 use crate::config::{Config, ConfigInput};
 use crate::logging;
 use crate::service::{
-    AppStatus, ClearHistoryOutcome, ClearThumbnailsOutcome, ConnectOutcome, FolderPreview,
-    GalleryItem, RevokeOutcome, Service,
+    AppStatus, ClearHistoryOutcome, ClearThumbnailsOutcome, ConnectOutcome,
+    DEFAULT_GALLERY_PAGE_LIMIT, FolderPreview, GalleryPage, RevokeOutcome, Service,
 };
 use crate::updates::{DownloadedUpdate, UpdateStatus};
 
@@ -38,9 +38,15 @@ pub fn get_status(service: State<'_, Arc<Service>>) -> Result<AppStatus, String>
 }
 
 #[tauri::command]
-pub async fn get_gallery(service: State<'_, Arc<Service>>) -> Result<Vec<GalleryItem>, String> {
+pub async fn get_gallery(
+    service: State<'_, Arc<Service>>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<GalleryPage, String> {
     let service = service.inner().clone();
-    tokio::task::spawn_blocking(move || service.gallery())
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(DEFAULT_GALLERY_PAGE_LIMIT);
+    tokio::task::spawn_blocking(move || service.gallery_page(offset, limit))
         .await
         .map_err(text_error)?
         .map_err(text_error)
@@ -49,6 +55,11 @@ pub async fn get_gallery(service: State<'_, Arc<Service>>) -> Result<Vec<Gallery
 #[tauri::command]
 pub fn open_gallery_file(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
     service.open_gallery_file(job_id).map_err(text_error)
+}
+
+#[tauri::command]
+pub fn reveal_gallery_file(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
+    service.reveal_gallery_file(job_id).map_err(text_error)
 }
 
 #[tauri::command]
