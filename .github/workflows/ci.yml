@@ -25,10 +25,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -43,12 +43,13 @@ jobs:
         run: npm run build
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.101.0
           components: rustfmt, clippy
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
           shared-key: windows-ci
@@ -64,8 +65,25 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Build Windows installer
+        id: build_installer
         shell: pwsh
+        env:
+          # Repository secrets are only passed to non-fork builds. Fork PRs always
+          # build a no-OAuth test installer, and missing secrets produce the same
+          # no-OAuth test installer instead of an incomplete embedded client.
+          SU_GOOGLE_CLIENT_ID: "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.SU_GOOGLE_CLIENT_ID || '' }}"
+          SU_GOOGLE_CLIENT_SECRET: "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.SU_GOOGLE_CLIENT_SECRET || '' }}"
         run: |
+          $oauthConfigured = -not [string]::IsNullOrWhiteSpace($env:SU_GOOGLE_CLIENT_ID) -and -not [string]::IsNullOrWhiteSpace($env:SU_GOOGLE_CLIENT_SECRET)
+          if (-not $oauthConfigured) {
+            Write-Host "::notice::Building the CI test installer without bundled Google OAuth credentials (fork PR or repository secrets not configured). Connect Google Drive will be disabled in this build."
+            $env:SU_GOOGLE_CLIENT_ID = ""
+            $env:SU_GOOGLE_CLIENT_SECRET = ""
+          } else {
+            Write-Host "Building the CI installer with repository Google OAuth credentials."
+          }
+          "oauth_configured=$($oauthConfigured.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
           function Get-ShortPath([string]$value) {
             if (-not (Test-Path -LiteralPath $value)) { return $value }
             try {
@@ -110,6 +128,8 @@ jobs:
       - name: Prepare CI artifacts
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         shell: pwsh
+        env:
+          OAUTH_CONFIGURED: ${{ steps.build_installer.outputs.oauth_configured }}
         run: |
           $installerDir = "src-tauri/target/release/bundle/nsis"
           $installer = Get-ChildItem $installerDir -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue |
@@ -128,16 +148,45 @@ jobs:
           Copy-Item $portable "artifact/screenshot-uploader.exe" -Force
           $hash = (Get-FileHash "artifact/Screenshot-Uploader-Setup.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  Screenshot-Uploader-Setup.exe" | Set-Content "artifact/SHA256SUMS.txt" -Encoding ascii
+          $oauthLabel = if ($env:OAUTH_CONFIGURED -eq 'true') {
+            'yes (repository OAuth credentials bundled; CI test build only)'
+          } else {
+            'no (Connect Google Drive disabled; fork PR or repository OAuth secrets not configured)'
+          }
+          @(
+            "Screenshot Uploader CI test installer"
+            "Commit: $env:GITHUB_SHA"
+            "Google OAuth client bundled: $oauthLabel"
+            "Short-lived CI test artifact, not a published release."
+          ) | Set-Content "artifact/BUILD-INFO.txt" -Encoding utf8
 
           Write-Host "Installer: $($installer.Name) ($($installer.Length) bytes)"
           Write-Host "Installer SHA-256: $hash"
+          Write-Host "Google OAuth client bundled: $oauthLabel"
           Get-ChildItem artifact | Format-Table Name, Length
 
       - name: Upload CI artifacts
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: screenshot-uploader-windows-ci
           path: artifact/
           retention-days: 7
           if-no-files-found: error
+
+  rust-audit:
+    name: Rust dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Audit Rust dependencies
+        run: cargo audit --file src-tauri/Cargo.lock

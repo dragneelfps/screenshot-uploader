@@ -128,6 +128,10 @@ Screenshot Uploader has no telemetry, analytics, ads, or crash uploads. Privacy-
 
 See [PRIVACY.md](PRIVACY.md) for what is uploaded to Google Drive, which external endpoints are contacted, what is stored locally, and how to delete it.
 
+## Security
+
+Report vulnerabilities privately through GitHub's private vulnerability reporting as described in [SECURITY.md](SECURITY.md). Do not include exploit details, tokens, or private data in public issues.
+
 ## Data locations
 
 | Platform | Configuration | Database, logs, tokens, and caches | WebView profile |
@@ -144,7 +148,11 @@ On Windows, uninstalling removes the launch-at-login registry entry. In interact
 
 ## Releases
 
-CI runs checks, tests, Clippy, and fmt on Windows. Pushing a version tag such as `v0.5.0` (matching `package.json`, `Cargo.toml`, and `tauri.conf.json`) runs the release workflow, which requires repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` and publishes the installer, portable executable, and `SHA256SUMS.txt`.
+CI runs frontend checks/build, Rust formatting, tests, Clippy, and `cargo audit` on every push to `main`, pull request, and manual dispatch. On Windows it also builds the installer to verify bundling and scans the built executable for embedded build paths.
+
+PR and manual-dispatch CI artifacts are short-lived test builds. They bundle the Google OAuth client only when repository-level `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` secrets are available to the build. Fork pull requests never receive repository secrets, so their installer is built without OAuth credentials and has Google Drive sign-in disabled; the artifact's `BUILD-INFO.txt` records whether OAuth was bundled. Never commit credentials to the repository.
+
+Pushing a version tag such as `v0.5.0` (matching `package.json`, `Cargo.toml`, and `tauri.conf.json`) runs the release workflow, which requires a successful CI run for the tagged commit, runs frontend checks/build plus Rust formatting, tests, and Clippy before bundling, requires repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`, and publishes the installer, portable executable, and `SHA256SUMS.txt`.
 
 To validate and publish a release, use the `publish-release` skill (see [SKILL.md](.opencode/skills/publish-release/SKILL.md)):
 

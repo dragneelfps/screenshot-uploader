@@ -114,6 +114,7 @@ The workflow:
 - Runs a secretless gate job that checks out full Git history and tags (`fetch-depth: 0`), validates tag format and version consistency, verifies the tagged commit is reachable from `origin/main`, and confirms the release workflow/scripts on the tag match `origin/main`.
 - Confirms a successful Windows CI run exists for the exact tagged commit before the build job can enter the protected `production` environment. Releases only deploy from `v*` tags and require maintainer approval of the `production` environment deployment.
 - Verifies release secrets are configured.
+- Runs frontend and Rust validation before bundling: `npm run check`, `npm run build`, `cargo fmt --all -- --check`, `cargo test --locked`, and `cargo clippy --all-targets --locked -- -D warnings`.
 - Builds the NSIS installer with production OAuth credentials.
 - Passes the workflow token to `generate-release-notes.ps1` so it can identify the previous published GitHub Release and write `release-notes.md`.
 - Publishes `Screenshot-Uploader-Setup-<version>.exe`, `screenshot-uploader-<version>.exe`, and `SHA256SUMS.txt`.
