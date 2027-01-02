@@ -4,18 +4,31 @@
 //! default browser; it never downloads or executes an installer.
 
 use std::fmt;
-use std::time::Duration;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use reqwest::header::ACCEPT;
+use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use url::Url;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/dragneelfps/screenshot-uploader/releases/latest";
 const RELEASE_PATH_PREFIX: &str = "/dragneelfps/screenshot-uploader/releases/";
+const PRIVACY_POLICY_URL: &str =
+    "https://github.com/dragneelfps/screenshot-uploader/blob/main/PRIVACY.md";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Generic User-Agent for release checks so background pings do not disclose
+/// the installed application version.
+pub const UPDATE_CHECK_USER_AGENT: &str = "ScreenshotUploader-UpdateCheck";
+pub const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(5);
+pub const UPDATE_TOGGLE_DELAY: Duration = Duration::from_secs(1);
+pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const UPDATE_CHECK_JITTER: Duration = Duration::from_secs(2 * 60 * 60);
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -79,22 +92,81 @@ struct ReleaseResponse {
     prerelease: bool,
 }
 
-pub async fn check_for_updates(http: &Client, current_version: &str) -> Result<UpdateStatus> {
-    let response = http
-        .get(LATEST_RELEASE_API)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckResponse {
+    /// `None` when GitHub answered `304 Not Modified`; callers reuse the cached status.
+    pub status: Option<UpdateStatus>,
+    pub etag: Option<String>,
+    pub not_modified: bool,
+}
+
+pub async fn check_for_updates(
+    http: &Client,
+    current_version: &str,
+    etag: Option<&str>,
+) -> Result<UpdateCheckResponse> {
+    check_for_updates_at(http, LATEST_RELEASE_API, current_version, etag).await
+}
+
+async fn check_for_updates_at(
+    http: &Client,
+    url: &str,
+    current_version: &str,
+    etag: Option<&str>,
+) -> Result<UpdateCheckResponse> {
+    let mut request = http
+        .get(url)
         .header(ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(CHECK_TIMEOUT)
+        .header(USER_AGENT, UPDATE_CHECK_USER_AGENT)
+        .timeout(CHECK_TIMEOUT);
+    if let Some(etag) = etag.map(str::trim).filter(|value| !value.is_empty()) {
+        request = request.header(IF_NONE_MATCH, etag);
+    }
+    let response = request
         .send()
         .await
         .context("contact GitHub for the latest release")?;
     let status = response.status();
+    let response_etag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    // GitHub does not count conditional 304 responses against the API rate
+    // limit, so avoid reading or decoding a body for them.
+    if status == StatusCode::NOT_MODIFIED {
+        return interpret_response(status, response_etag, &[], current_version, etag);
+    }
     let bytes = response
         .bytes()
         .await
         .context("read GitHub release response")?;
+    interpret_response(status, response_etag, &bytes, current_version, etag)
+}
+
+fn interpret_response(
+    status: StatusCode,
+    response_etag: Option<String>,
+    body: &[u8],
+    current_version: &str,
+    requested_etag: Option<&str>,
+) -> Result<UpdateCheckResponse> {
+    if status == StatusCode::NOT_MODIFIED {
+        let etag = response_etag.or_else(|| requested_etag.map(str::to_owned));
+        return Ok(UpdateCheckResponse {
+            status: None,
+            etag,
+            not_modified: true,
+        });
+    }
     if status.is_success() {
-        return parse_latest_release(&bytes, current_version);
+        let status = parse_latest_release(body, current_version)?;
+        return Ok(UpdateCheckResponse {
+            status: Some(status),
+            etag: response_etag,
+            not_modified: false,
+        });
     }
     if status == StatusCode::NOT_FOUND {
         bail!(
@@ -154,6 +226,85 @@ pub fn open_release_page(raw: &str) -> Result<()> {
     validate_release_url(raw)?;
     open::that(raw).with_context(|| format!("open {raw} in default browser"))?;
     Ok(())
+}
+
+pub fn open_privacy_policy() -> Result<()> {
+    open::that(PRIVACY_POLICY_URL)
+        .with_context(|| format!("open {PRIVACY_POLICY_URL} in default browser"))?;
+    Ok(())
+}
+
+/// Returns a check interval near 24 hours with up to two hours of jitter on
+/// either side. The seed keeps the calculation deterministic for tests.
+pub fn jittered_update_interval(seed: u64) -> Duration {
+    let base_secs = UPDATE_CHECK_INTERVAL.as_secs() as i64;
+    let jitter_secs = UPDATE_CHECK_JITTER.as_secs() as i64;
+    let span = (jitter_secs * 2 + 1) as u64;
+    let offset = (splitmix64(seed) % span) as i64 - jitter_secs;
+    Duration::from_secs((base_secs + offset) as u64)
+}
+
+pub fn scheduler_jitter_seed() -> u64 {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    time ^ (u64::from(std::process::id()).rotate_left(32))
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Runs the background automatic update-check loop. The loop waits for the
+/// short startup delay when enabled, then rechecks around once a day. Toggling
+/// the setting wakes it immediately: off pauses automatic checks while keeping
+/// manual checks available, and on triggers a prompt check.
+pub async fn run_update_scheduler<E, I, C, Fut>(
+    wake: Arc<Notify>,
+    startup_delay: Duration,
+    toggle_delay: Duration,
+    mut enabled: E,
+    mut next_interval: I,
+    mut check: C,
+) where
+    E: FnMut() -> bool,
+    I: FnMut() -> Duration,
+    C: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut initial = true;
+    let mut prompted = false;
+    loop {
+        if !enabled() {
+            initial = false;
+            wake.notified().await;
+            prompted = true;
+            continue;
+        }
+        let delay = if initial {
+            initial = false;
+            startup_delay
+        } else if prompted {
+            prompted = false;
+            toggle_delay
+        } else {
+            next_interval()
+        };
+        tokio::select! {
+            _ = wake.notified() => {
+                prompted = true;
+            }
+            _ = tokio::time::sleep(delay) => {
+                if enabled() {
+                    check().await;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -244,5 +395,234 @@ mod tests {
         ] {
             assert!(validate_release_url(url).is_err(), "URL should fail: {url}");
         }
+    }
+
+    #[test]
+    fn conditional_response_parsing_handles_etag_and_not_modified() {
+        let not_modified = interpret_response(
+            StatusCode::NOT_MODIFIED,
+            Some("\"etag-2\"".into()),
+            &[],
+            "0.4.1",
+            Some("\"etag-1\""),
+        )
+        .unwrap();
+        assert!(not_modified.not_modified);
+        assert!(not_modified.status.is_none());
+        assert_eq!(not_modified.etag.as_deref(), Some("\"etag-2\""));
+
+        let fallback_etag = interpret_response(
+            StatusCode::NOT_MODIFIED,
+            None,
+            &[],
+            "0.4.1",
+            Some("\"etag-1\""),
+        )
+        .unwrap();
+        assert_eq!(fallback_etag.etag.as_deref(), Some("\"etag-1\""));
+
+        let fresh = interpret_response(
+            StatusCode::OK,
+            Some("\"etag-3\"".into()),
+            &release_json("v0.5.0", false, false),
+            "0.4.1",
+            Some("\"etag-2\""),
+        )
+        .unwrap();
+        assert!(!fresh.not_modified);
+        assert_eq!(fresh.etag.as_deref(), Some("\"etag-3\""));
+        assert!(
+            fresh
+                .status
+                .as_ref()
+                .is_some_and(|status| status.update_available)
+        );
+
+        assert!(interpret_response(StatusCode::NOT_FOUND, None, &[], "0.4.1", None).is_err());
+        assert!(
+            interpret_response(StatusCode::TOO_MANY_REQUESTS, None, &[], "0.4.1", None).is_err()
+        );
+    }
+
+    fn spawn_single_http_response(
+        response: String,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (
+            format!("http://{address}/releases/latest"),
+            receiver,
+            handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn check_for_updates_sends_conditional_generic_request_and_parses_etag() {
+        let body = String::from_utf8(release_json("v9.9.9", false, false)).unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"etag-new\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (url, requests, handle) = spawn_single_http_response(response);
+        let http = Client::builder()
+            .user_agent(format!("ScreenshotUploader/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap();
+        let result = check_for_updates_at(&http, &url, "0.5.7", Some("\"etag-old\""))
+            .await
+            .unwrap();
+        assert!(!result.not_modified);
+        assert_eq!(result.etag.as_deref(), Some("\"etag-new\""));
+        let status = result.status.unwrap();
+        assert_eq!(status.latest_version, "9.9.9");
+        assert!(status.update_available);
+
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(request.contains("if-none-match: \"etag-old\""));
+        assert!(request.contains(&format!(
+            "user-agent: {}",
+            UPDATE_CHECK_USER_AGENT.to_ascii_lowercase()
+        )));
+        assert!(!request.contains(env!("CARGO_PKG_VERSION")));
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_for_updates_treats_not_modified_as_success() {
+        let response =
+            "HTTP/1.1 304 Not Modified\r\nETag: \"etag-same\"\r\nConnection: close\r\n\r\n";
+        let (url, requests, handle) = spawn_single_http_response(response.to_owned());
+        let http = Client::new();
+        let result = check_for_updates_at(&http, &url, "0.5.7", Some("\"etag-same\""))
+            .await
+            .unwrap();
+        assert!(result.not_modified);
+        assert!(result.status.is_none());
+        assert_eq!(result.etag.as_deref(), Some("\"etag-same\""));
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(request.contains("if-none-match: \"etag-same\""));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn jittered_update_interval_stays_within_two_hours_of_a_day() {
+        let base = UPDATE_CHECK_INTERVAL.as_secs();
+        let jitter = UPDATE_CHECK_JITTER.as_secs();
+        let mut distinct = std::collections::HashSet::new();
+        for seed in 0..2000u64 {
+            let seconds = jittered_update_interval(seed).as_secs();
+            assert!(
+                (base - jitter..=base + jitter).contains(&seconds),
+                "seed {seed} produced {seconds}s"
+            );
+            distinct.insert(seconds);
+        }
+        assert_eq!(jittered_update_interval(42), jittered_update_interval(42));
+        assert!(distinct.len() > 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_respects_enabled_setting_and_promptly_wakes_on_toggle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let wake = Arc::new(Notify::new());
+        let enabled = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let scheduler = {
+            let wake = Arc::clone(&wake);
+            let enabled = Arc::clone(&enabled);
+            let checks = Arc::clone(&checks);
+            tokio::spawn(async move {
+                run_update_scheduler(
+                    wake,
+                    Duration::from_millis(15),
+                    Duration::from_millis(5),
+                    move || enabled.load(Ordering::SeqCst),
+                    || Duration::from_millis(20),
+                    move || {
+                        let checks = Arc::clone(&checks);
+                        async move {
+                            checks.fetch_add(1, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await;
+            })
+        };
+
+        // Disabled from startup: no automatic checks, even past the startup delay.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+
+        // Enabling wakes the scheduler promptly without waiting for the daily interval.
+        enabled.store(true, Ordering::SeqCst);
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while checks.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("enabled scheduler should check promptly");
+
+        // The periodic interval runs while enabled.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while checks.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("enabled scheduler should keep checking on its interval");
+
+        // Disabling pauses automatic checks.
+        enabled.store(false, Ordering::SeqCst);
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let stopped_at = checks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(checks.load(Ordering::SeqCst), stopped_at);
+
+        // Enabling again triggers another prompt check.
+        enabled.store(true, Ordering::SeqCst);
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while checks.load(Ordering::SeqCst) <= stopped_at {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("re-enabling scheduler should check promptly");
+
+        scheduler.abort();
     }
 }

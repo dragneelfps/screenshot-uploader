@@ -26,9 +26,10 @@ use crate::commands::{
     WindowState, add_config, check_for_updates, clear_thumbnail_cache, clear_upload_history,
     connect_config, copy_gallery_link, delete_config, disconnect_config, get_autostart,
     get_gallery, get_status, open_drive_folder, open_gallery_file, open_gallery_in_drive, open_log,
-    open_release_page, pick_folder, preview_folder, quit_app, retry_config, revoke_account,
-    set_autostart, set_enabled, set_nvidia_account, set_nvidia_enabled, set_nvidia_gallery_root,
-    set_steam_account, set_steam_enabled, set_steam_user, show_main_window, update_config,
+    open_privacy_policy, open_release_page, pick_folder, preview_folder, quit_app, retry_config,
+    revoke_account, set_auto_update_check, set_autostart, set_enabled, set_nvidia_account,
+    set_nvidia_enabled, set_nvidia_gallery_root, set_steam_account, set_steam_enabled,
+    set_steam_lookup_online, set_steam_user, show_main_window, update_config,
 };
 use crate::paths::AppPaths;
 use crate::service::Service;
@@ -138,6 +139,7 @@ pub fn run() {
             revoke_account,
             set_steam_account,
             set_steam_enabled,
+            set_steam_lookup_online,
             set_steam_user,
             set_nvidia_account,
             set_nvidia_enabled,
@@ -145,7 +147,9 @@ pub fn run() {
             pick_folder,
             open_drive_folder,
             check_for_updates,
+            set_auto_update_check,
             open_release_page,
+            open_privacy_policy,
             open_log,
             get_autostart,
             set_autostart,
@@ -178,6 +182,7 @@ pub fn run() {
                 if let Err(err) = service.reload().await {
                     tracing::error!(error = %err, "start upload engine");
                 }
+                service.start_update_scheduler();
             });
 
             let show_window = !background

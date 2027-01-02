@@ -146,6 +146,9 @@ export interface AppStatus {
   running: boolean;
   oauthConfigured: boolean;
   credentialFallback: boolean;
+  autoUpdateCheck: boolean;
+  steamLookupOnline: boolean;
+  updateStatus: UpdateStatus | null;
   configs: ConfigView[];
   steam: SteamView;
   nvidia: NvidiaView;

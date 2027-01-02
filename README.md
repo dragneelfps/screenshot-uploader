@@ -12,8 +12,9 @@ A cross-platform desktop app that watches folders for new images and uploads the
 - Creates nested Drive folders, uploads with resumable sessions, and opens destinations in the browser.
 - One-click **Steam Screenshots** and **NVIDIA Screenshots** integrations with per-game Drive folders.
 - Multiple folder configurations, shared Google accounts with one credential per account, bundled OAuth client, per-user tokens in the OS keychain (with a protected local fallback when the keychain is unavailable), tray operation, launch at login, and single-instance handling.
-- Automatic GitHub release checks notify when a newer version is available and open its release page for manual download and installation.
+- Optional automatic GitHub release checks (on by default) run shortly after startup and about once a day with jitter, then notify when a newer version is available and open its release page for manual download and installation.
 - Uses Google's non-sensitive `drive.file` scope. Folders are created inside an app-managed area of your Google Drive.
+- No telemetry, analytics, ads, or crash uploads. See [PRIVACY.md](PRIVACY.md) for the full data-flow and local-storage disclosure.
 
 ## Requirements
 
@@ -64,9 +65,9 @@ Embedded desktop OAuth credentials are extractable and must not be treated as se
 2. Click **Connect Google Drive** and finish sign-in in the browser.
 3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder. Deletions are reconciled locally and non-destructively: removed files are hidden from the Gallery and pending jobs are canceled, but the app never deletes local files or files already in Google Drive. If a file returns at the same path with identical content it keeps its uploaded state and Drive link; changed content is queued as a new upload instead of overwriting the previous Drive file.
 4. Closing the window keeps the app in the tray; use **Quit** to stop it. **Launch at login** and **Check for updates** are in the footer.
-5. Update checks run at startup and every 10 minutes. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually, and an update notification is shown at most once per day.
+5. Automatic update checks are on by default and run in the background shortly after startup and about once every 24 hours with up to 2 hours of jitter. You can turn them off in **Settings → Updates**; **Check for updates** always works manually. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually, and an update notification is shown at most once per day. Update checks use a generic User-Agent and conditional ETag requests that do not include your app version or Google account.
 
-**Steam Screenshots:** enable the card to auto-detect the Steam account and screenshots, then upload to `Steam Screenshots/<Game Name> [AppID]/<file>`.
+**Steam Screenshots:** enable the card to auto-detect the Steam account and screenshots, then upload to `Steam Screenshots/<Game Name> [AppID]/<file>`. Game names come from local Steam manifests and the local `steam_games.json` cache. Online Store name lookup is an opt-in toggle in **Settings → Diagnostics & privacy** (off by default): when enabled, AppIDs are sent to `store.steampowered.com` only if no local manifest or cached name exists; when off, missing names fall back to `Steam App <AppID>`.
 
 **NVIDIA Screenshots:** enable the card to detect the NVIDIA gallery (with manual folder fallback), then upload `.png`/`.jpg`/`.jpeg` captures to `NVIDIA Screenshots/<Game or Profile>/<path>`. Both integrations reuse an existing Drive token when possible.
 
@@ -95,6 +96,12 @@ $env:SU_DATA_DIR = "$env:TEMP\su-test\data"
 ```
 
 Start hidden in the tray with `--background`.
+
+## Privacy
+
+Screenshot Uploader has no telemetry, analytics, ads, or crash uploads. Privacy-relevant controls live in **Settings**: automatic GitHub update checks (on by default), opt-in online Steam Store name lookup (off by default), clear cached thumbnails, clear upload history, and account revocation.
+
+See [PRIVACY.md](PRIVACY.md) for what is uploaded to Google Drive, which external endpoints are contacted, what is stored locally, and how to delete it.
 
 ## Data locations
 

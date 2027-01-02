@@ -153,6 +153,9 @@ pub struct AppStatus {
     pub running: bool,
     pub oauth_configured: bool,
     pub credential_fallback: bool,
+    pub auto_update_check: bool,
+    pub steam_lookup_online: bool,
+    pub update_status: Option<UpdateStatus>,
     pub configs: Vec<ConfigView>,
     pub steam: SteamView,
     pub nvidia: NvidiaView,
@@ -213,6 +216,12 @@ struct NvidiaRuntimeInfo {
     discovery_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct UpdateCache {
+    status: Option<UpdateStatus>,
+    etag: Option<String>,
+}
+
 pub struct Service {
     pub paths: AppPaths,
     pub configs: Mutex<ConfigStore>,
@@ -224,6 +233,10 @@ pub struct Service {
     connected: Mutex<HashSet<String>>,
     steam: Mutex<SteamRuntimeInfo>,
     nvidia: Mutex<NvidiaRuntimeInfo>,
+    update_cache: Mutex<UpdateCache>,
+    update_check_lock: tokio::sync::Mutex<()>,
+    update_wake: Arc<tokio::sync::Notify>,
+    update_scheduler_started: AtomicBool,
     revoke_endpoint: String,
 }
 
@@ -271,6 +284,7 @@ impl Service {
             http.clone(),
             steam_cache_path,
         );
+        engine.set_steam_lookup_online(config_store.steam_lookup_online());
         Ok(Arc::new(Self {
             paths,
             configs: Mutex::new(config_store),
@@ -282,12 +296,16 @@ impl Service {
             connected: Mutex::new(HashSet::new()),
             steam: Mutex::new(SteamRuntimeInfo::default()),
             nvidia: Mutex::new(NvidiaRuntimeInfo::default()),
+            update_cache: Mutex::new(UpdateCache::default()),
+            update_check_lock: tokio::sync::Mutex::new(()),
+            update_wake: Arc::new(tokio::sync::Notify::new()),
+            update_scheduler_started: AtomicBool::new(false),
             revoke_endpoint,
         }))
     }
 
     pub async fn reload(&self) -> Result<()> {
-        let (configs, legacy, steam_settings, nvidia_settings) = {
+        let (configs, legacy, steam_settings, nvidia_settings, steam_lookup_online) = {
             let store = self
                 .configs
                 .lock()
@@ -297,8 +315,10 @@ impl Service {
                 store.google_oauth(),
                 store.steam_settings(),
                 store.nvidia_settings(),
+                store.steam_lookup_online(),
             )
         };
+        self.engine.set_steam_lookup_online(steam_lookup_online);
         let steam_info = Self::build_steam_runtime(&steam_settings);
         let nvidia_info = Self::build_nvidia_runtime(&nvidia_settings);
         let mut engine_configs = configs.clone();
@@ -580,13 +600,19 @@ impl Service {
     }
 
     pub fn status(&self) -> Result<AppStatus> {
-        let (configs, legacy) = {
+        let (configs, legacy, auto_update_check, steam_lookup_online) = {
             let store = self
                 .configs
                 .lock()
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
-            (store.configs(), store.google_oauth())
+            (
+                store.configs(),
+                store.google_oauth(),
+                store.auto_update_check(),
+                store.steam_lookup_online(),
+            )
         };
+        let update_status = self.cached_update_status();
         let snapshot = self.engine.snapshot();
         let oauth_configured =
             oauth_config::is_configured(&legacy.client_id, &legacy.client_secret);
@@ -837,6 +863,9 @@ impl Service {
             running: snapshot.running,
             oauth_configured,
             credential_fallback: self.credentials.fallback_in_use(),
+            auto_update_check,
+            steam_lookup_online,
+            update_status,
             configs: views,
             steam: steam_view,
             nvidia: nvidia_view,
@@ -1571,13 +1600,126 @@ impl Service {
         Ok(())
     }
 
+    pub fn auto_update_check_enabled(&self) -> bool {
+        self.configs
+            .lock()
+            .map(|store| store.auto_update_check())
+            .unwrap_or(true)
+    }
+
+    pub async fn set_auto_update_check(&self, enabled: bool) -> Result<()> {
+        let changed = {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            let previous = store.auto_update_check();
+            store.set_auto_update_check(enabled)?;
+            previous != enabled
+        };
+        if changed {
+            self.update_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub async fn set_steam_lookup_online(&self, enabled: bool) -> Result<()> {
+        {
+            let mut store = self
+                .configs
+                .lock()
+                .map_err(|_| anyhow!("configuration lock poisoned"))?;
+            store.set_steam_lookup_online(enabled)?;
+        }
+        self.engine.set_steam_lookup_online(enabled);
+        Ok(())
+    }
+
+    pub fn start_update_scheduler(self: &Arc<Self>) {
+        if self
+            .update_scheduler_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let enabled_service = Arc::downgrade(self);
+        let check_service = Arc::downgrade(self);
+        tokio::spawn(updates::run_update_scheduler(
+            Arc::clone(&self.update_wake),
+            updates::UPDATE_STARTUP_DELAY,
+            updates::UPDATE_TOGGLE_DELAY,
+            move || {
+                enabled_service
+                    .upgrade()
+                    .is_some_and(|service| service.auto_update_check_enabled())
+            },
+            || updates::jittered_update_interval(updates::scheduler_jitter_seed()),
+            move || {
+                let service = check_service.clone();
+                async move {
+                    if let Some(service) = service.upgrade()
+                        && let Err(err) = service.check_for_updates().await
+                    {
+                        tracing::debug!(error = %err, "automatic GitHub update check failed");
+                    }
+                }
+            },
+        ));
+    }
+
+    pub fn cached_update_status(&self) -> Option<UpdateStatus> {
+        self.update_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.status.clone())
+    }
+
     pub async fn check_for_updates(&self) -> Result<UpdateStatus> {
-        let status = updates::check_for_updates(&self.http, env!("CARGO_PKG_VERSION")).await?;
+        let _guard = self.update_check_lock.lock().await;
+        let (etag, cached_status) = {
+            let cache = self
+                .update_cache
+                .lock()
+                .map_err(|_| anyhow!("update cache lock poisoned"))?;
+            (cache.etag.clone(), cache.status.clone())
+        };
+        let updates::UpdateCheckResponse {
+            status: fresh_status,
+            etag: response_etag,
+            not_modified,
+        } = updates::check_for_updates(&self.http, env!("CARGO_PKG_VERSION"), etag.as_deref())
+            .await?;
+        let status = if not_modified {
+            cached_status.ok_or_else(|| {
+                anyhow!(
+                    "GitHub reported the cached release was unchanged, but no cached update status is available."
+                )
+            })?
+        } else {
+            fresh_status.clone().ok_or_else(|| {
+                anyhow!("GitHub release response did not include an update status.")
+            })?
+        };
+        {
+            let mut cache = self
+                .update_cache
+                .lock()
+                .map_err(|_| anyhow!("update cache lock poisoned"))?;
+            if not_modified {
+                if let Some(etag) = response_etag {
+                    cache.etag = Some(etag);
+                }
+            } else {
+                cache.status = fresh_status;
+                cache.etag = response_etag;
+            }
+        }
         tracing::debug!(
             current = %status.current_version,
             latest = %status.latest_version,
             available = status.update_available,
             url = %status.release_url,
+            not_modified,
             "GitHub release update check completed"
         );
         Ok(status)
@@ -1585,6 +1727,10 @@ impl Service {
 
     pub fn open_release_page(&self, url: &str) -> Result<()> {
         updates::open_release_page(url)
+    }
+
+    pub fn open_privacy_policy(&self) -> Result<()> {
+        updates::open_privacy_policy()
     }
 
     pub async fn disconnect(&self, id: &str) -> Result<()> {
@@ -1897,6 +2043,51 @@ mod tests {
             .unwrap(),
         );
         Service::new_with_credentials(paths, credentials, revoke_endpoint).unwrap()
+    }
+
+    #[tokio::test]
+    async fn privacy_settings_default_persist_and_gate_steam_resolver() {
+        let dir = tempdir().unwrap();
+        let service = test_service(dir.path());
+        let status = service.status().unwrap();
+        assert!(status.auto_update_check);
+        assert!(!status.steam_lookup_online);
+        assert!(status.update_status.is_none());
+        assert!(!service.engine.steam_online_lookup_enabled());
+
+        service.set_auto_update_check(false).await.unwrap();
+        service.set_steam_lookup_online(true).await.unwrap();
+        let status = service.status().unwrap();
+        assert!(!status.auto_update_check);
+        assert!(status.steam_lookup_online);
+        assert!(service.engine.steam_online_lookup_enabled());
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&service.paths.config_file).unwrap()).unwrap();
+        assert_eq!(persisted["autoUpdateCheck"], false);
+        assert_eq!(persisted["steamLookupOnline"], true);
+
+        service.set_steam_lookup_online(false).await.unwrap();
+        assert!(!service.engine.steam_online_lookup_enabled());
+        service.reload().await.unwrap();
+        let status = service.status().unwrap();
+        assert!(!status.auto_update_check);
+        assert!(!status.steam_lookup_online);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn steam_lookup_setting_initializes_engine_resolver_on_startup() {
+        let dir = tempdir().unwrap();
+        let service = test_service(dir.path());
+        service.set_steam_lookup_online(true).await.unwrap();
+        service.engine.shutdown().await;
+        drop(service);
+
+        let reopened = test_service(dir.path());
+        let status = reopened.status().unwrap();
+        assert!(status.steam_lookup_online);
+        assert!(reopened.engine.steam_online_lookup_enabled());
+        reopened.engine.shutdown().await;
     }
 
     #[tokio::test]

@@ -36,6 +36,8 @@ export const api = {
   openDriveFolder: (id: string) => invoke<void>("open_drive_folder", { id }),
   setSteamAccount: (accountId: string | null) => invoke<void>("set_steam_account", { accountId }),
   setSteamEnabled: (enabled: boolean) => invoke<void>("set_steam_enabled", { enabled }),
+  setSteamLookupOnline: (enabled: boolean) =>
+    invoke<void>("set_steam_lookup_online", { enabled }),
   setSteamUser: (userId: string) => invoke<void>("set_steam_user", { userId }),
   setNvidiaAccount: (accountId: string | null) => invoke<void>("set_nvidia_account", { accountId }),
   setNvidiaEnabled: (enabled: boolean) => invoke<void>("set_nvidia_enabled", { enabled }),
@@ -43,7 +45,10 @@ export const api = {
     invoke<void>("set_nvidia_gallery_root", { galleryRoot }),
   pickFolder: () => invoke<string | null>("pick_folder"),
   checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
+  setAutoUpdateCheck: (enabled: boolean) =>
+    invoke<void>("set_auto_update_check", { enabled }),
   openReleasePage: (url: string) => invoke<void>("open_release_page", { url }),
+  openPrivacyPolicy: () => invoke<void>("open_privacy_policy"),
   openLog: () => invoke<void>("open_log"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),

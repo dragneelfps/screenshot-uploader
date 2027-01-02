@@ -36,6 +36,10 @@ fn default_include_existing() -> bool {
     true
 }
 
+fn default_auto_update_check() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SteamSettings {
@@ -171,6 +175,14 @@ pub struct Settings {
     pub steam: SteamSettings,
     #[serde(default)]
     pub nvidia: NvidiaSettings,
+    /// Background GitHub release checks; enabled by default for existing and
+    /// new installations unless explicitly turned off.
+    #[serde(default = "default_auto_update_check")]
+    pub auto_update_check: bool,
+    /// Opt-in Steam Store game-name lookups. Off by default so AppIDs are
+    /// never sent to Valve unless the user enables online lookup.
+    #[serde(default)]
+    pub steam_lookup_online: bool,
     #[serde(default = "now")]
     pub updated_at: DateTime<Utc>,
 }
@@ -183,6 +195,8 @@ impl Default for Settings {
             configurations: Vec::new(),
             steam: SteamSettings::default(),
             nvidia: NvidiaSettings::default(),
+            auto_update_check: true,
+            steam_lookup_online: false,
             updated_at: now(),
         }
     }
@@ -294,6 +308,40 @@ impl ConfigStore {
         self.settings.nvidia = nvidia;
         if let Err(err) = self.persist() {
             self.settings.nvidia = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn auto_update_check(&self) -> bool {
+        self.settings.auto_update_check
+    }
+
+    pub fn set_auto_update_check(&mut self, enabled: bool) -> Result<()> {
+        if self.settings.auto_update_check == enabled {
+            return Ok(());
+        }
+        let previous = self.settings.auto_update_check;
+        self.settings.auto_update_check = enabled;
+        if let Err(err) = self.persist() {
+            self.settings.auto_update_check = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn steam_lookup_online(&self) -> bool {
+        self.settings.steam_lookup_online
+    }
+
+    pub fn set_steam_lookup_online(&mut self, enabled: bool) -> Result<()> {
+        if self.settings.steam_lookup_online == enabled {
+            return Ok(());
+        }
+        let previous = self.settings.steam_lookup_online;
+        self.settings.steam_lookup_online = enabled;
+        if let Err(err) = self.persist() {
+            self.settings.steam_lookup_online = previous;
             return Err(err);
         }
         Ok(())
@@ -743,6 +791,33 @@ mod tests {
         assert!(!store.nvidia_settings().enabled);
         assert_eq!(store.nvidia_settings().gallery_root, None);
         assert_eq!(store.nvidia_settings().remote_root, "NVIDIA Screenshots");
+        assert!(store.auto_update_check());
+        assert!(!store.steam_lookup_online());
+    }
+
+    #[test]
+    fn persists_privacy_settings_with_migration_safe_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"version":4,"google":{"clientId":"","clientSecret":""},"configurations":[],"updatedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let mut store = ConfigStore::open(&path).unwrap();
+        assert!(store.auto_update_check());
+        assert!(!store.steam_lookup_online());
+
+        store.set_auto_update_check(false).unwrap();
+        store.set_steam_lookup_online(true).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["autoUpdateCheck"], false);
+        assert_eq!(persisted["steamLookupOnline"], true);
+
+        let reopened = ConfigStore::open(&path).unwrap();
+        assert!(!reopened.auto_update_check());
+        assert!(reopened.steam_lookup_online());
     }
 
     #[test]

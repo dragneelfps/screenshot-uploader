@@ -78,6 +78,8 @@
   let updateChecking = $state(false);
   let updateOpening = $state(false);
   let updateDismissed = $state(false);
+  let autoUpdateBusy = $state(false);
+  let steamLookupBusy = $state(false);
   let toasts = $state<Toast[]>([]);
   let galleryItems = $state<GalleryItem[] | null>(null);
   let galleryLoading = $state(false);
@@ -88,12 +90,9 @@
   let toastSeq = 0;
   let pollTimer: number | undefined;
   let galleryPollTimer: number | undefined;
-  let updateStartupTimer: number | undefined;
-  let updatePollTimer: number | undefined;
   let fallbackUpdateNotificationDay: string | null = null;
   let pollingRunning = false;
   let initialized = false;
-  let startupUpdateCheckDone = false;
   let disposed = false;
   let pageVisible = typeof document !== "undefined" ? document.visibilityState !== "hidden" : true;
   let windowFocused = true;
@@ -103,8 +102,6 @@
 
   const STATUS_POLL_INTERVAL_MS = 3_000;
   const GALLERY_POLL_INTERVAL_MS = 20_000;
-  const UPDATE_STARTUP_DELAY_MS = 1_500;
-  const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
   const UPDATE_NOTIFICATION_STORAGE_KEY = "screenshot-uploader.last-update-notification-day";
 
   let queue = $derived(status ? summarizeQueues(status) : null);
@@ -179,6 +176,27 @@
     }
   }
 
+  function sameUpdateStatus(a: UpdateStatus, b: UpdateStatus): boolean {
+    return (
+      a.currentVersion === b.currentVersion &&
+      a.latestVersion === b.latestVersion &&
+      a.updateAvailable === b.updateAvailable &&
+      a.releaseUrl === b.releaseUrl
+    );
+  }
+
+  function handleAutomaticUpdateStatus(next: UpdateStatus): void {
+    const previous = updateStatus;
+    updateStatus = next;
+    if (previous && sameUpdateStatus(previous, next)) return;
+    if (!next.updateAvailable) return;
+    if (shouldNotifyUpdateToday()) {
+      markUpdateNotifiedToday();
+      updateDismissed = false;
+      notify("info", `Screenshot Uploader ${next.latestVersion} is available.`, 9000);
+    }
+  }
+
   function navigate(next: AppView): void {
     view = next;
     if (next === "gallery") void loadGallery(false);
@@ -215,6 +233,7 @@
       const next = await api.getStatus();
       if (!mounted || seq !== fetchSeq) return;
       status = next;
+      if (next.updateStatus) handleAutomaticUpdateStatus(next.updateStatus);
       loadError = null;
     } catch (err) {
       if (!mounted || seq !== fetchSeq) return;
@@ -262,14 +281,6 @@
       window.clearInterval(galleryPollTimer);
       galleryPollTimer = undefined;
     }
-    if (updateStartupTimer !== undefined) {
-      window.clearTimeout(updateStartupTimer);
-      updateStartupTimer = undefined;
-    }
-    if (updatePollTimer !== undefined) {
-      window.clearInterval(updatePollTimer);
-      updatePollTimer = undefined;
-    }
   }
 
   function startPollingTimers() {
@@ -285,19 +296,6 @@
           void loadGallery(false);
         }
       }, GALLERY_POLL_INTERVAL_MS);
-    }
-    if (updateStartupTimer === undefined && !startupUpdateCheckDone) {
-      updateStartupTimer = window.setTimeout(() => {
-        updateStartupTimer = undefined;
-        if (!pollingAllowed()) return;
-        startupUpdateCheckDone = true;
-        if (!connecting) void checkUpdates(true);
-      }, UPDATE_STARTUP_DELAY_MS);
-    }
-    if (updatePollTimer === undefined) {
-      updatePollTimer = window.setInterval(() => {
-        if (pollingAllowed() && !connecting) void checkUpdates(true);
-      }, UPDATE_CHECK_INTERVAL_MS);
     }
   }
 
@@ -420,7 +418,7 @@
     };
   });
 
-  async function checkUpdates(automatic = false) {
+  async function checkUpdates() {
     if (updateChecking) return;
     updateChecking = true;
     try {
@@ -428,22 +426,12 @@
       if (!mounted) return;
       updateStatus = result;
       if (result.updateAvailable) {
-        if (!automatic) {
-          updateDismissed = false;
-        } else if (shouldNotifyUpdateToday()) {
-          markUpdateNotifiedToday();
-          updateDismissed = false;
-          notify("info", `Screenshot Uploader ${result.latestVersion} is available.`, 9000);
-        }
-      } else if (!automatic) {
+        updateDismissed = false;
+      } else {
         notify("success", `Screenshot Uploader ${result.currentVersion} is up to date.`);
       }
     } catch (err) {
-      if (automatic) {
-        console.debug("Automatic update check failed", err);
-      } else {
-        notify("error", `Could not check for updates: ${errorMessage(err)}`, 9000);
-      }
+      notify("error", `Could not check for updates: ${errorMessage(err)}`, 9000);
     } finally {
       updateChecking = false;
     }
@@ -860,6 +848,55 @@
     }
   }
 
+  async function openPrivacyPolicy() {
+    try {
+      await api.openPrivacyPolicy();
+    } catch (err) {
+      notify("error", `Could not open the privacy policy: ${errorMessage(err)}`, 9000);
+    }
+  }
+
+  async function toggleAutoUpdateCheck(enabled: boolean) {
+    if (autoUpdateBusy) return;
+    autoUpdateBusy = true;
+    try {
+      await api.setAutoUpdateCheck(enabled);
+      await refresh(true);
+      notify(
+        "success",
+        enabled
+          ? "Automatic update checks enabled."
+          : "Automatic update checks disabled. Manual checks still work.",
+      );
+    } catch (err) {
+      notify("error", `Could not update automatic update checks: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      autoUpdateBusy = false;
+    }
+  }
+
+  async function toggleSteamLookupOnline(enabled: boolean) {
+    if (steamLookupBusy) return;
+    steamLookupBusy = true;
+    try {
+      await api.setSteamLookupOnline(enabled);
+      await refresh(true);
+      notify(
+        "success",
+        enabled
+          ? "Online Steam game-name lookup enabled. AppIDs are sent to store.steampowered.com only when no local name is found."
+          : "Online Steam game-name lookup disabled. Local Steam manifests and cached names are used.",
+        9000,
+      );
+    } catch (err) {
+      notify("error", `Could not update Steam online lookup: ${errorMessage(err)}`, 9000);
+      await refresh(true);
+    } finally {
+      steamLookupBusy = false;
+    }
+  }
+
   function askClearThumbnails() {
     confirmState = {
       title: "Clear cached thumbnails?",
@@ -1130,10 +1167,15 @@
               {updateStatus}
               {updateChecking}
               {updateOpening}
+              {autoUpdateBusy}
+              {steamLookupBusy}
               appVersion={APP_VERSION}
               onToggleAutostart={(enabled) => void toggleAutostart(enabled)}
-              onCheckUpdates={() => void checkUpdates(false)}
+              onToggleAutoUpdateCheck={(enabled) => void toggleAutoUpdateCheck(enabled)}
+              onToggleSteamLookupOnline={(enabled) => void toggleSteamLookupOnline(enabled)}
+              onCheckUpdates={() => void checkUpdates()}
               onOpenRelease={() => void openUpdateRelease()}
+              onOpenPrivacyPolicy={() => void openPrivacyPolicy()}
               onOpenLog={() => void openLog()}
               onQuit={() => void quitApp()}
               onRevokeAccount={(account) => askRevokeAccount(account)}
@@ -1158,7 +1200,7 @@
         <button
           class="status-link"
           type="button"
-          onclick={() => void checkUpdates(false)}
+          onclick={() => void checkUpdates()}
           disabled={updateChecking || !status}
         >
           {#if updateChecking}<span class="spinner tiny"></span>{/if}

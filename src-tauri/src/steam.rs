@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 const SCREENSHOTS_APP_ID: &str = "760";
+const STORE_API_ENDPOINT: &str = "https://store.steampowered.com/api/appdetails";
 const STORE_API_TIMEOUT: Duration = Duration::from_secs(10);
 const STORE_RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
@@ -632,10 +634,14 @@ impl Default for CacheFile {
 }
 
 /// Resolves and caches game names across restarts. Installed manifests win over
-/// cached Store API names; the public Store API requires no key.
+/// cached names. The public Store API is contacted only when the user opts in
+/// to online lookups; otherwise local manifests/cache are used and callers fall
+/// back to `Steam App <AppID>`.
 pub struct GameNameResolver {
     http: Client,
     cache_path: PathBuf,
+    store_api_endpoint: String,
+    online_lookup: AtomicBool,
     cache: Mutex<HashMap<u32, CachedGame>>,
     failed_attempts: Mutex<HashMap<u32, Instant>>,
     lookup_lock: AsyncMutex<()>,
@@ -643,14 +649,28 @@ pub struct GameNameResolver {
 
 impl GameNameResolver {
     pub fn new(http: Client, cache_path: PathBuf) -> Self {
+        Self::with_store_endpoint(http, cache_path, STORE_API_ENDPOINT.to_owned())
+    }
+
+    fn with_store_endpoint(http: Client, cache_path: PathBuf, store_api_endpoint: String) -> Self {
         let cache = load_cache(&cache_path);
         Self {
             http,
             cache_path,
+            store_api_endpoint,
+            online_lookup: AtomicBool::new(false),
             cache: Mutex::new(cache),
             failed_attempts: Mutex::new(HashMap::new()),
             lookup_lock: AsyncMutex::new(()),
         }
+    }
+
+    pub fn set_online_lookup(&self, enabled: bool) {
+        self.online_lookup.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn online_lookup_enabled(&self) -> bool {
+        self.online_lookup.load(Ordering::SeqCst)
     }
 
     pub fn cached_name(&self, app_id: u32) -> Option<String> {
@@ -671,6 +691,9 @@ impl GameNameResolver {
         }
         if let Some(cached) = self.cached(app_id) {
             return Some(cached.name);
+        }
+        if !self.online_lookup_enabled() {
+            return None;
         }
         if let Ok(failed) = self.failed_attempts.lock()
             && failed
@@ -725,8 +748,7 @@ impl GameNameResolver {
     }
 
     async fn fetch_store_name(&self, app_id: u32) -> Result<Option<String>> {
-        let url =
-            format!("https://store.steampowered.com/api/appdetails?appids={app_id}&l=english");
+        let url = format!("{}?appids={app_id}&l=english", self.store_api_endpoint);
         let response = self
             .http
             .get(url)
@@ -966,5 +988,83 @@ mod tests {
             resolver.resolve(730).await.as_deref(),
             Some("Counter-Strike 2")
         );
+    }
+
+    #[tokio::test]
+    async fn resolver_skips_store_network_when_online_lookup_is_disabled() {
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let resolver = GameNameResolver::with_store_endpoint(
+            Client::new(),
+            dir.path().join("steam_games.json"),
+            format!("http://{address}/api/appdetails"),
+        );
+        assert!(!resolver.online_lookup_enabled());
+        // No manifest and no cache entry: the resolver must return no name
+        // rather than contacting the configured Store endpoint.
+        assert_eq!(resolver.resolve(3_999_999_999).await, None);
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("disabled online lookup should not connect: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_queries_store_only_after_online_lookup_is_enabled() {
+        use std::io::{Read, Write};
+
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let body = r#"{"3999999999":{"success":true,"data":{"name":"Test Game"}}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        let resolver = GameNameResolver::with_store_endpoint(
+            Client::new(),
+            dir.path().join("steam_games.json"),
+            format!("http://{address}/api/appdetails"),
+        );
+        resolver.set_online_lookup(true);
+        assert!(resolver.online_lookup_enabled());
+        assert_eq!(
+            resolver.resolve(3_999_999_999).await.as_deref(),
+            Some("Test Game")
+        );
+        let request = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(request.contains("get /api/appdetails?appids=3999999999&l=english"));
+        server.join().unwrap();
+        // The resolved name is cached locally even after online lookup is off.
+        resolver.set_online_lookup(false);
+        assert_eq!(
+            resolver.resolve(3_999_999_999).await.as_deref(),
+            Some("Test Game")
+        );
+        assert!(dir.path().join("steam_games.json").is_file());
     }
 }

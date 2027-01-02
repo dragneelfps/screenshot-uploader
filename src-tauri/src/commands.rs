@@ -227,8 +227,35 @@ pub async fn check_for_updates(service: State<'_, Arc<Service>>) -> Result<Updat
 }
 
 #[tauri::command]
+pub async fn set_auto_update_check(
+    service: State<'_, Arc<Service>>,
+    enabled: bool,
+) -> Result<(), String> {
+    service
+        .set_auto_update_check(enabled)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn set_steam_lookup_online(
+    service: State<'_, Arc<Service>>,
+    enabled: bool,
+) -> Result<(), String> {
+    service
+        .set_steam_lookup_online(enabled)
+        .await
+        .map_err(text_error)
+}
+
+#[tauri::command]
 pub fn open_release_page(service: State<'_, Arc<Service>>, url: String) -> Result<(), String> {
     service.open_release_page(&url).map_err(text_error)
+}
+
+#[tauri::command]
+pub fn open_privacy_policy(service: State<'_, Arc<Service>>) -> Result<(), String> {
+    service.open_privacy_policy().map_err(text_error)
 }
 
 #[tauri::command]

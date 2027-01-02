@@ -11,10 +11,15 @@
     updateStatus,
     updateChecking,
     updateOpening,
+    autoUpdateBusy,
+    steamLookupBusy,
     appVersion,
     onToggleAutostart,
+    onToggleAutoUpdateCheck,
+    onToggleSteamLookupOnline,
     onCheckUpdates,
     onOpenRelease,
+    onOpenPrivacyPolicy,
     onOpenLog,
     onQuit,
     onRevokeAccount,
@@ -28,10 +33,15 @@
     updateStatus: UpdateStatus | null;
     updateChecking: boolean;
     updateOpening: boolean;
+    autoUpdateBusy: boolean;
+    steamLookupBusy: boolean;
     appVersion: string;
     onToggleAutostart: (enabled: boolean) => void;
+    onToggleAutoUpdateCheck: (enabled: boolean) => void;
+    onToggleSteamLookupOnline: (enabled: boolean) => void;
     onCheckUpdates: () => void;
     onOpenRelease: () => void;
+    onOpenPrivacyPolicy: () => void;
     onOpenLog: () => void;
     onQuit: () => void;
     onRevokeAccount: (account: AccountView) => void;
@@ -62,6 +72,14 @@
 
   function handleAutostart(event: Event) {
     onToggleAutostart((event.currentTarget as HTMLInputElement).checked);
+  }
+
+  function handleAutoUpdateCheck(event: Event) {
+    onToggleAutoUpdateCheck((event.currentTarget as HTMLInputElement).checked);
+  }
+
+  function handleSteamLookupOnline(event: Event) {
+    onToggleSteamLookupOnline((event.currentTarget as HTMLInputElement).checked);
   }
 
   let accountRows = $derived(
@@ -203,7 +221,7 @@
       <div class="panel-head">
         <div>
           <div class="panel-title">Updates</div>
-          <div class="panel-subtitle">Automatic checks run at startup and every 10 minutes.</div>
+          <div class="panel-subtitle">Automatic checks run shortly after startup and about once a day when enabled.</div>
         </div>
       </div>
       <div class="settings-body">
@@ -242,6 +260,30 @@
             </div>
           </div>
         {/if}
+        <div class="setting-row">
+          <span class="setting-icon"><Icon name="refresh" size={18} /></span>
+          <div class="setting-copy">
+            <strong>Automatic update checks</strong>
+            <span>
+              Check GitHub Releases shortly after startup and about once every 24 hours (with up to 2 hours of
+              jitter). Requests use a generic User-Agent, send no app version or Google account data, and reuse an
+              ETag cache. Manual checks always work.
+            </span>
+          </div>
+          <label
+            class="switch"
+            title={status.autoUpdateCheck ? "Disable automatic update checks" : "Enable automatic update checks"}
+          >
+            <input
+              type="checkbox"
+              checked={status.autoUpdateCheck}
+              disabled={autoUpdateBusy}
+              aria-label="Automatic update checks"
+              onchange={handleAutoUpdateCheck}
+            />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
         <div class="settings-action-row">
           <span class="settings-action-note">Updates are downloaded manually from GitHub.</span>
           <button
@@ -268,6 +310,30 @@
         </div>
       </div>
       <div class="settings-body">
+        <div class="setting-row">
+          <span class="setting-icon"><Icon name="shield" size={18} /></span>
+          <div class="setting-copy">
+            <strong>Online Steam game-name lookup</strong>
+            <span>
+              When enabled, AppIDs are sent to store.steampowered.com only when local Steam manifests and the name
+              cache do not resolve a game. Off by default: folders use local names or fall back to “Steam App
+              &lt;AppID&gt;”.
+            </span>
+          </div>
+          <label
+            class="switch"
+            title={status.steamLookupOnline ? "Disable online Steam name lookup" : "Enable online Steam name lookup"}
+          >
+            <input
+              type="checkbox"
+              checked={status.steamLookupOnline}
+              disabled={steamLookupBusy}
+              aria-label="Online Steam game-name lookup"
+              onchange={handleSteamLookupOnline}
+            />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
         <div class="setting-row">
           <span class="setting-icon"><Icon name="file" size={18} /></span>
           <div class="setting-copy">
@@ -332,6 +398,14 @@
             </div>
           </div>
         {/if}
+        <div class="settings-note">
+          <Icon name="shield" size={15} />
+          <span>
+            No telemetry, analytics, ads, or crash uploads. Only the Google Drive, optional GitHub update, and
+            opt-in Steam Store endpoints described in the privacy policy are contacted.
+            <button class="text-link" type="button" onclick={onOpenPrivacyPolicy}>Read the privacy policy</button>
+          </span>
+        </div>
       </div>
     </section>
   </div>

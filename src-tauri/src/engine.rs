@@ -381,6 +381,15 @@ impl Engine {
         self.steam_games.cached_name(app_id)
     }
 
+    pub fn set_steam_lookup_online(&self, enabled: bool) {
+        self.steam_games.set_online_lookup(enabled);
+    }
+
+    #[cfg(test)]
+    pub fn steam_online_lookup_enabled(&self) -> bool {
+        self.steam_games.online_lookup_enabled()
+    }
+
     /// Updates providers and watchers surgically: unchanged configurations keep
     /// their watcher tasks and in-flight worker uploads are never aborted by a
     /// configuration edit.
@@ -1523,6 +1532,24 @@ mod tests {
         assert_eq!(shared.claimable_config_ids(), vec!["b", "c"]);
         shared.clear_cooldown("a");
         assert_eq!(shared.claimable_config_ids(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn steam_online_lookup_defaults_off_and_toggles_resolver_gate() {
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let engine = Engine::new(
+            store,
+            credentials,
+            Client::new(),
+            state.path().join("steam_games.json"),
+        );
+        assert!(!engine.steam_online_lookup_enabled());
+        engine.set_steam_lookup_online(true);
+        assert!(engine.steam_online_lookup_enabled());
+        engine.set_steam_lookup_online(false);
+        assert!(!engine.steam_online_lookup_enabled());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
