@@ -9,8 +9,8 @@ use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use reqwest::Client;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, GoogleOAuth, IntegrationKind};
@@ -27,6 +27,13 @@ const DEBOUNCE: Duration = Duration::from_millis(800);
 const STABILITY_WAIT: Duration = Duration::from_millis(600);
 const SCAN_INTERVAL: Duration = Duration::from_secs(300);
 const WATCH_RETRY: Duration = Duration::from_secs(5);
+const WATCH_EVENT_CAPACITY: usize = 1024;
+const WATCH_PENDING_FILE_LIMIT: usize = 2048;
+const WATCH_PENDING_DIR_LIMIT: usize = 128;
+const WATCH_VERIFY_CONCURRENCY: usize = 8;
+const WALK_CONCURRENCY: usize = 2;
+const HASH_CONCURRENCY: usize = 2;
+const SCAN_CONCURRENCY: usize = 2;
 const AUTH_REQUIRED_PREFIX: &str = "Google Drive needs to be reconnected:";
 const ACCOUNT_ERROR_PREFIXES: [&str; 8] = [
     AUTH_REQUIRED_PREFIX,
@@ -313,6 +320,241 @@ struct DynamicState {
     configs: HashMap<String, Config>,
 }
 
+/// Caps blocking filesystem work shared by every watcher and scanner in the
+/// engine. Watcher hashes also take a `hash` permit; reconciliation scans hash
+/// sequentially inside their own blocking task, so worst-case concurrent
+/// hashing is `HASH_CONCURRENCY + SCAN_CONCURRENCY`.
+struct FsWorkers {
+    walk: Arc<Semaphore>,
+    hash: Arc<Semaphore>,
+    scan: Arc<Semaphore>,
+}
+
+impl FsWorkers {
+    fn new() -> Self {
+        Self {
+            walk: Arc::new(Semaphore::new(WALK_CONCURRENCY)),
+            hash: Arc::new(Semaphore::new(HASH_CONCURRENCY)),
+            scan: Arc::new(Semaphore::new(SCAN_CONCURRENCY)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(walk: usize, hash: usize, scan: usize) -> Self {
+        Self {
+            walk: Arc::new(Semaphore::new(walk)),
+            hash: Arc::new(Semaphore::new(hash)),
+            scan: Arc::new(Semaphore::new(scan)),
+        }
+    }
+}
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Bounded queue between notify's synchronous callback and the async watcher
+/// loop. Overflow drops events instead of growing memory or blocking the OS
+/// watcher thread; the watcher loop turns overflow into a full reconciliation.
+struct BoundedEventQueue {
+    sender: mpsc::Sender<notify::Result<Event>>,
+    overflowed: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl BoundedEventQueue {
+    fn new(capacity: usize) -> (Self, mpsc::Receiver<notify::Result<Event>>) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        (
+            Self {
+                sender,
+                overflowed: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+            receiver,
+        )
+    }
+
+    fn send(&self, event: notify::Result<Event>) {
+        match self.sender.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflowed.store(true, Ordering::Release);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn take_overflow(&self) -> Option<u64> {
+        if self.overflowed.swap(false, Ordering::AcqRel) {
+            Some(self.dropped.swap(0, Ordering::AcqRel))
+        } else {
+            None
+        }
+    }
+}
+
+/// Coalesces watcher events per path/folder and bounds the number of pending
+/// paths so a mass file burst cannot grow memory without bound.
+struct PendingWatcherEvents {
+    files: HashMap<PathBuf, Instant>,
+    dirs: HashMap<PathBuf, Instant>,
+    file_limit: usize,
+    dir_limit: usize,
+    overflowed: bool,
+}
+
+impl PendingWatcherEvents {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            file_limit: WATCH_PENDING_FILE_LIMIT,
+            dir_limit: WATCH_PENDING_DIR_LIMIT,
+            overflowed: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(file_limit: usize, dir_limit: usize) -> Self {
+        Self {
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            file_limit,
+            dir_limit,
+            overflowed: false,
+        }
+    }
+
+    fn schedule_file(&mut self, path: PathBuf, deadline: Instant) {
+        if !self.files.contains_key(&path) && self.files.len() >= self.file_limit {
+            self.overflowed = true;
+            return;
+        }
+        self.files.insert(path, deadline);
+    }
+
+    fn schedule_dir(&mut self, path: PathBuf, deadline: Instant) {
+        if !self.dirs.contains_key(&path) && self.dirs.len() >= self.dir_limit {
+            self.overflowed = true;
+            return;
+        }
+        self.dirs.insert(path, deadline);
+    }
+
+    fn remove_path(&mut self, path: &Path) {
+        self.files.remove(path);
+        self.dirs.remove(path);
+    }
+
+    fn take_overflow(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed)
+    }
+
+    fn take_due_files(&mut self, now: Instant, limit: usize) -> Vec<PathBuf> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut due: Vec<(Instant, PathBuf)> = self
+            .files
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(path, deadline)| (*deadline, path.clone()))
+            .collect();
+        due.sort_by(|(a_deadline, a_path), (b_deadline, b_path)| {
+            a_deadline.cmp(b_deadline).then_with(|| a_path.cmp(b_path))
+        });
+        let paths: Vec<PathBuf> = due.into_iter().take(limit).map(|(_, path)| path).collect();
+        for path in &paths {
+            self.files.remove(path);
+        }
+        paths
+    }
+
+    fn take_due_dirs(&mut self, now: Instant) -> Vec<PathBuf> {
+        let mut due: Vec<(Instant, PathBuf)> = self
+            .dirs
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(path, deadline)| (*deadline, path.clone()))
+            .collect();
+        due.sort_by(|(a_deadline, a_path), (b_deadline, b_path)| {
+            a_deadline.cmp(b_deadline).then_with(|| a_path.cmp(b_path))
+        });
+        let paths: Vec<PathBuf> = due.into_iter().map(|(_, path)| path).collect();
+        for path in &paths {
+            self.dirs.remove(path);
+        }
+        paths
+    }
+
+    fn next_deadline(&self, include_files: bool) -> Option<Instant> {
+        let dirs = self.dirs.values().min().copied();
+        let files = if include_files {
+            self.files.values().min().copied()
+        } else {
+            None
+        };
+        match (dirs, files) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_file(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+}
+
+/// Wakes the scanner early when the watcher loses events; repeated requests
+/// before the scanner consumes one collapse into a single pending scan.
+struct ReconcileSignal {
+    pending: AtomicBool,
+    notify: Notify,
+}
+
+impl ReconcileSignal {
+    fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn request(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.pending.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+enum WatchWake {
+    Cancelled,
+    Event(Option<notify::Result<Event>>),
+    Task(Result<(), tokio::task::JoinError>),
+    Deadline,
+}
+
 struct WatcherHandle {
     config: Config,
     #[allow(dead_code)]
@@ -337,6 +579,7 @@ pub struct Engine {
     state: Arc<RwLock<DynamicState>>,
     watchers: AsyncMutex<HashMap<String, WatcherHandle>>,
     workers: AsyncMutex<Option<WorkerHandle>>,
+    fs_workers: Arc<FsWorkers>,
     generation: AtomicU64,
 }
 
@@ -361,6 +604,7 @@ impl Engine {
             })),
             watchers: AsyncMutex::new(HashMap::new()),
             workers: AsyncMutex::new(None),
+            fs_workers: Arc::new(FsWorkers::new()),
             generation: AtomicU64::new(0),
         }
     }
@@ -594,6 +838,7 @@ impl Engine {
             }
             let cancel = CancellationToken::new();
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let reconcile = Arc::new(ReconcileSignal::new());
             tracing::debug!(config = %cfg.id, generation, "starting watcher runtime");
             let handles = vec![
                 spawn_scanner(
@@ -601,12 +846,16 @@ impl Engine {
                     self.store.clone(),
                     self.shared.clone(),
                     cancel.clone(),
+                    Arc::clone(&self.fs_workers),
+                    Arc::clone(&reconcile),
                 ),
                 spawn_watcher_supervisor(
                     cfg.clone(),
                     self.store.clone(),
                     self.shared.clone(),
                     cancel.clone(),
+                    Arc::clone(&self.fs_workers),
+                    reconcile,
                 ),
             ];
             watchers.insert(
@@ -711,18 +960,33 @@ fn spawn_scanner(
     store: Arc<UploadStore>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
+    workers: Arc<FsWorkers>,
+    reconcile: Arc<ReconcileSignal>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             if cancel.is_cancelled() {
                 return;
             }
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => return,
+                permit = workers.scan.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
             let cfg = config.clone();
             let st = store.clone();
             let sh = shared.clone();
             let token = cancel.clone();
-            let result =
-                tokio::task::spawn_blocking(move || scan_once(&cfg, &st, &sh, &token)).await;
+            let scan = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                scan_once(&cfg, &st, &sh, &token)
+            });
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return,
+                result = scan => result,
+            };
             match result {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) if !cancel.is_cancelled() => {
@@ -736,6 +1000,7 @@ fn spawn_scanner(
             }
             tokio::select! {
                 _ = cancel.cancelled() => return,
+                _ = reconcile.wait() => {}
                 _ = tokio::time::sleep(SCAN_INTERVAL) => {}
             }
         }
@@ -872,6 +1137,8 @@ fn spawn_watcher_supervisor(
     store: Arc<UploadStore>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
+    workers: Arc<FsWorkers>,
+    reconcile: Arc<ReconcileSignal>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -879,7 +1146,7 @@ fn spawn_watcher_supervisor(
                 break;
             }
             shared.set_watcher_active(&config.id, false);
-            match watch_root(&config, &store, &shared, &cancel).await {
+            match watch_root(&config, &store, &shared, &cancel, &workers, &reconcile).await {
                 Ok(()) if cancel.is_cancelled() => break,
                 Ok(()) => {}
                 Err(err) if !cancel.is_cancelled() => {
@@ -903,11 +1170,15 @@ async fn watch_root(
     store: &Arc<UploadStore>,
     shared: &Arc<Shared>,
     cancel: &CancellationToken,
+    workers: &Arc<FsWorkers>,
+    reconcile: &Arc<ReconcileSignal>,
 ) -> Result<()> {
     let root = files::canonical_root(Path::new(&config.local_root))?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<notify::Result<Event>>();
+    let (event_queue, mut rx) = BoundedEventQueue::new(WATCH_EVENT_CAPACITY);
+    let event_queue = Arc::new(event_queue);
+    let notify_queue = Arc::clone(&event_queue);
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |event| {
-        let _ = tx.send(event);
+        notify_queue.send(event);
     })?;
     watcher.watch(&root, RecursiveMode::Recursive)?;
     shared.set_watcher_active(&config.id, true);
@@ -916,9 +1187,39 @@ async fn watch_root(
     tracing::debug!(config = %config.id, "watching folder");
 
     let filter = Arc::new(FileFilter::new(config));
-    let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut pending = PendingWatcherEvents::new();
+    let mut in_flight = JoinSet::new();
     loop {
-        let next_deadline = pending.values().min().copied();
+        if let Some(dropped) = event_queue.take_overflow() {
+            tracing::warn!(
+                config = %config.id,
+                dropped,
+                "watcher event queue overflowed; scheduling full reconciliation"
+            );
+            reconcile.request();
+        }
+        if pending.take_overflow() {
+            tracing::warn!(
+                config = %config.id,
+                "watcher pending path limit reached; scheduling full reconciliation"
+            );
+            reconcile.request();
+        }
+        let slots = WATCH_VERIFY_CONCURRENCY.saturating_sub(in_flight.len());
+        for path in pending.take_due_files(Instant::now(), slots) {
+            in_flight.spawn(verify_and_enqueue(
+                path,
+                root.clone(),
+                config.clone(),
+                Arc::clone(store),
+                Arc::clone(shared),
+                cancel.clone(),
+                Arc::clone(workers),
+            ));
+        }
+
+        let can_start_file = in_flight.len() < WATCH_VERIFY_CONCURRENCY;
+        let next_deadline = pending.next_deadline(can_start_file);
         let sleep = async {
             match next_deadline {
                 Some(deadline) => {
@@ -928,39 +1229,94 @@ async fn watch_root(
             }
         };
         tokio::pin!(sleep);
-        tokio::select! {
-            _ = cancel.cancelled() => {
+        let wake = tokio::select! {
+            _ = cancel.cancelled() => WatchWake::Cancelled,
+            event = rx.recv() => WatchWake::Event(event),
+            Some(result) = in_flight.join_next(), if !in_flight.is_empty() => WatchWake::Task(result),
+            _ = &mut sleep => WatchWake::Deadline,
+        };
+        match wake {
+            WatchWake::Cancelled => {
                 shared.set_watcher_active(&config.id, false);
                 return Ok(());
             }
-            event = rx.recv() => {
-                match event {
-                    Some(Ok(event)) => handle_notify_event(event, &root, &filter, &mut watcher, &mut pending, cancel),
-                    Some(Err(err)) => return Err(anyhow::anyhow!("filesystem watcher error: {err}")),
-                    None => return Err(anyhow::anyhow!("filesystem watcher channel closed")),
+            WatchWake::Event(event) => match event {
+                Some(Ok(event)) => {
+                    handle_notify_event(event, &root, &filter, &mut watcher, &mut pending)
+                }
+                Some(Err(err)) => return Err(anyhow::anyhow!("filesystem watcher error: {err}")),
+                None => return Err(anyhow::anyhow!("filesystem watcher channel closed")),
+            },
+            WatchWake::Task(result) => {
+                if let Err(err) = result
+                    && !err.is_cancelled()
+                {
+                    tracing::warn!(
+                        config = %config.id,
+                        error = %err,
+                        "watcher file verification task failed"
+                    );
                 }
             }
-            _ = &mut sleep => {
-                let now = Instant::now();
-                let due: Vec<PathBuf> = pending
-                    .iter()
-                    .filter(|(_, deadline)| **deadline <= now)
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                for path in due {
-                    pending.remove(&path);
-                    tokio::spawn(verify_and_enqueue(
-                        path,
-                        root.clone(),
-                        config.clone(),
-                        Arc::clone(store),
-                        Arc::clone(shared),
-                        cancel.clone(),
-                    ));
+            WatchWake::Deadline => {
+                let due_dirs = pending.take_due_dirs(Instant::now());
+                for directory in due_dirs {
+                    if cancel.is_cancelled() {
+                        shared.set_watcher_active(&config.id, false);
+                        return Ok(());
+                    }
+                    let collected = collect_directory_files(
+                        &root,
+                        directory,
+                        Arc::clone(&filter),
+                        Arc::clone(workers),
+                        cancel,
+                    )
+                    .await;
+                    for (file, _) in collected {
+                        if cancel.is_cancelled() {
+                            shared.set_watcher_active(&config.id, false);
+                            return Ok(());
+                        }
+                        pending.schedule_file(file, Instant::now());
+                    }
                 }
             }
         }
     }
+}
+
+async fn collect_directory_files(
+    root: &Path,
+    directory: PathBuf,
+    filter: Arc<FileFilter>,
+    workers: Arc<FsWorkers>,
+    cancel: &CancellationToken,
+) -> Vec<(PathBuf, String)> {
+    let permit = tokio::select! {
+        _ = cancel.cancelled() => return Vec::new(),
+        permit = workers.walk.clone().acquire_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => return Vec::new(),
+        },
+    };
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    let root = root.to_path_buf();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_guard = StopOnDrop(stop.clone());
+    let task_stop = stop.clone();
+    let collect = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        files::collect_files(&root, &directory, &filter, &task_stop)
+    });
+    let collected = tokio::select! {
+        _ = cancel.cancelled() => Vec::new(),
+        result = collect => result.unwrap_or_default(),
+    };
+    drop(stop_guard);
+    collected
 }
 
 fn handle_notify_event(
@@ -968,8 +1324,7 @@ fn handle_notify_event(
     root: &Path,
     filter: &FileFilter,
     watcher: &mut RecommendedWatcher,
-    pending: &mut HashMap<PathBuf, Instant>,
-    cancel: &CancellationToken,
+    pending: &mut PendingWatcherEvents,
 ) {
     let deadline = Instant::now() + DEBOUNCE;
     for path in event.paths {
@@ -978,30 +1333,25 @@ fn handle_notify_event(
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {
                 if path != root && files::safe_relative_path(root, &path).is_none() {
-                    pending.remove(&path);
+                    pending.remove_path(&path);
                     continue;
                 }
                 // Recursive watches usually add new directories automatically.
                 // Explicitly adding is harmless if already present and repairs
-                // backends that require it.
+                // backends that require it. Directory contents are collected
+                // after the debounce on a bounded blocking worker.
                 let _ = watcher.watch(&path, RecursiveMode::Recursive);
-                let stop = AtomicBool::new(false);
-                for (file, _) in files::collect_files(root, &path, filter, &stop) {
-                    if cancel.is_cancelled() {
-                        return;
-                    }
-                    pending.insert(file, deadline);
-                }
+                pending.schedule_dir(path, deadline);
             }
             Ok(meta) if meta.is_file() => {
                 if files::safe_relative_path(root, &path)
                     .is_some_and(|rel| filter.matches(&rel, false))
                 {
-                    pending.insert(path, deadline);
+                    pending.schedule_file(path, deadline);
                 }
             }
             _ => {
-                pending.remove(&path);
+                pending.remove_path(&path);
             }
         }
     }
@@ -1014,6 +1364,7 @@ async fn verify_and_enqueue(
     store: Arc<UploadStore>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
+    workers: Arc<FsWorkers>,
 ) {
     let Some(relative) = files::safe_relative_path(&root, &path) else {
         return;
@@ -1054,10 +1405,33 @@ async fn verify_and_enqueue(
     {
         return;
     }
-    let hash_path = path.clone();
-    let Ok(Ok(hashes)) = tokio::task::spawn_blocking(move || files::hash_file(&hash_path)).await
-    else {
+    let hash_permit = tokio::select! {
+        _ = cancel.cancelled() => return,
+        permit = workers.hash.clone().acquire_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => return,
+        },
+    };
+    if cancel.is_cancelled() {
         return;
+    }
+    let hash_path = path.clone();
+    let hash_cancel = cancel.clone();
+    let hashing = tokio::task::spawn_blocking(move || {
+        // Keep the permit with the blocking work so cancelling a waiter still
+        // bounds concurrent hashing while the file read finishes.
+        let _permit = hash_permit;
+        if hash_cancel.is_cancelled() {
+            return None;
+        }
+        files::hash_file(&hash_path).ok()
+    });
+    let hashes = tokio::select! {
+        _ = cancel.cancelled() => return,
+        result = hashing => match result {
+            Ok(Some(hashes)) => hashes,
+            _ => return,
+        },
     };
     let Ok(third) = tokio::fs::symlink_metadata(&path).await else {
         return;
@@ -2594,22 +2968,14 @@ mod tests {
         let config = scan_test_config(root.path());
         let filter = FileFilter::new(&config);
         let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
-        let cancel = CancellationToken::new();
-        let mut pending = HashMap::new();
+        let mut pending = PendingWatcherEvents::new();
         if has_file_link {
             let event = Event {
                 kind: notify::EventKind::Create(notify::event::CreateKind::File),
                 paths: vec![file_link],
                 attrs: Default::default(),
             };
-            handle_notify_event(
-                event,
-                &canonical_root,
-                &filter,
-                &mut watcher,
-                &mut pending,
-                &cancel,
-            );
+            handle_notify_event(event, &canonical_root, &filter, &mut watcher, &mut pending);
             assert!(pending.is_empty());
         }
         if has_dir_link {
@@ -2618,14 +2984,7 @@ mod tests {
                 paths: vec![dir_link.clone()],
                 attrs: Default::default(),
             };
-            handle_notify_event(
-                event,
-                &canonical_root,
-                &filter,
-                &mut watcher,
-                &mut pending,
-                &cancel,
-            );
+            handle_notify_event(event, &canonical_root, &filter, &mut watcher, &mut pending);
             assert!(pending.is_empty());
 
             // A file reached through an intermediate symlinked directory is
@@ -2638,14 +2997,7 @@ mod tests {
                 paths: vec![escaped],
                 attrs: Default::default(),
             };
-            handle_notify_event(
-                event,
-                &canonical_root,
-                &filter,
-                &mut watcher,
-                &mut pending,
-                &cancel,
-            );
+            handle_notify_event(event, &canonical_root, &filter, &mut watcher, &mut pending);
             assert!(pending.is_empty());
         }
 
@@ -2656,15 +3008,9 @@ mod tests {
             paths: vec![real.clone()],
             attrs: Default::default(),
         };
-        handle_notify_event(
-            event,
-            &canonical_root,
-            &filter,
-            &mut watcher,
-            &mut pending,
-            &cancel,
-        );
-        assert!(pending.contains_key(&real));
+        handle_notify_event(event, &canonical_root, &filter, &mut watcher, &mut pending);
+        assert!(pending.contains_file(&real));
+        assert_eq!(pending.files.len(), 1);
     }
 
     #[tokio::test]
@@ -2682,6 +3028,7 @@ mod tests {
         let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
         let shared = Arc::new(Shared::new());
         let config = scan_test_config(root.path());
+        let workers = Arc::new(FsWorkers::new());
         verify_and_enqueue(
             link,
             canonical_root.clone(),
@@ -2689,6 +3036,7 @@ mod tests {
             store.clone(),
             shared.clone(),
             CancellationToken::new(),
+            Arc::clone(&workers),
         )
         .await;
         assert_eq!(store.stats("cfg").unwrap().queued, 0);
@@ -2706,10 +3054,128 @@ mod tests {
                 store.clone(),
                 shared,
                 CancellationToken::new(),
+                workers,
             )
             .await;
             assert_eq!(store.stats("cfg").unwrap().queued, 0);
             assert!(store.load_scan_snapshot("cfg").unwrap().is_empty());
         }
+    }
+
+    fn test_event(path: &str) -> Event {
+        Event {
+            kind: notify::EventKind::Create(notify::event::CreateKind::File),
+            paths: vec![PathBuf::from(path)],
+            attrs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn bounded_watcher_queue_drops_and_reports_overflow() {
+        let (queue, mut rx) = BoundedEventQueue::new(2);
+        for index in 0..3 {
+            queue.send(Ok(test_event(&format!("{index}.png"))));
+        }
+        assert_eq!(queue.take_overflow(), Some(1));
+        assert_eq!(queue.take_overflow(), None);
+
+        let mut queued = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            queued.push(event.paths[0].clone());
+        }
+        assert_eq!(
+            queued,
+            vec![PathBuf::from("0.png"), PathBuf::from("1.png")],
+            "queued events stay available while the overflowed event is dropped"
+        );
+    }
+
+    #[test]
+    fn pending_watcher_events_coalesce_paths_and_report_overflow() {
+        let mut pending = PendingWatcherEvents::with_limits(2, 1);
+        let start = Instant::now();
+        let first = start + Duration::from_millis(100);
+        let second = start + Duration::from_millis(200);
+
+        pending.schedule_file(PathBuf::from("a.png"), first);
+        pending.schedule_file(PathBuf::from("a.png"), second);
+        assert_eq!(pending.files.len(), 1);
+        assert_eq!(pending.files[Path::new("a.png")], second);
+
+        pending.schedule_file(PathBuf::from("b.png"), first);
+        pending.schedule_file(PathBuf::from("c.png"), first);
+        assert!(!pending.files.contains_key(Path::new("c.png")));
+        assert!(pending.take_overflow());
+        assert!(!pending.take_overflow());
+
+        assert_eq!(
+            pending.take_due_files(first, 1),
+            vec![PathBuf::from("b.png")]
+        );
+        assert!(pending.take_due_files(first, 1).is_empty());
+        assert_eq!(
+            pending.take_due_files(second, 8),
+            vec![PathBuf::from("a.png")]
+        );
+        assert!(pending.files.is_empty());
+
+        pending.schedule_dir(PathBuf::from("dir"), first);
+        pending.schedule_dir(PathBuf::from("dir"), second);
+        assert_eq!(pending.dirs.len(), 1);
+        assert_eq!(pending.dirs[Path::new("dir")], second);
+        pending.schedule_dir(PathBuf::from("other"), first);
+        assert!(pending.take_overflow());
+        assert!(pending.take_due_dirs(first).is_empty());
+        assert_eq!(pending.take_due_dirs(second), vec![PathBuf::from("dir")]);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_signal_coalesces_pending_requests() {
+        let signal = ReconcileSignal::new();
+        signal.request();
+        signal.request();
+        tokio::time::timeout(Duration::from_millis(100), signal.wait())
+            .await
+            .expect("pending reconciliation should wake immediately");
+        assert!(!signal.pending.load(Ordering::Acquire));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), signal.wait())
+                .await
+                .is_err(),
+            "consumed request should not wake twice"
+        );
+        signal.request();
+        tokio::time::timeout(Duration::from_millis(100), signal.wait())
+            .await
+            .expect("new request should wake scanner");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fs_workers_bound_hash_concurrency() {
+        let workers = Arc::new(FsWorkers::with_limits(1, 2, 1));
+        let active = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let mut tasks = JoinSet::new();
+        for _ in 0..12 {
+            let workers = Arc::clone(&workers);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            tasks.spawn(async move {
+                let _permit = workers.hash.clone().acquire_owned().await.unwrap();
+                let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(current, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(completed.load(Ordering::Relaxed), 12);
+        assert_eq!(peak.load(Ordering::Acquire), 2);
     }
 }
