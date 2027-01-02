@@ -129,6 +129,19 @@ pub struct UploadResult {
 }
 
 #[derive(Debug, Clone)]
+struct FolderCacheEntry {
+    parent_id: String,
+    name: String,
+    folder_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedDestination {
+    folder_id: String,
+    path: Vec<FolderCacheEntry>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AboutInfo {
     pub display_name: Option<String>,
     pub email_address: Option<String>,
@@ -300,7 +313,9 @@ impl DriveClient {
             });
         }
 
-        let folder_id = self.destination_folder(&request.remote_root, dir).await?;
+        let mut destination = self
+            .resolve_destination_folder(&request.remote_root, dir)
+            .await?;
         let mut use_update = !request.remote_file_id.is_empty();
         let mut remote_id = request.remote_file_id.clone();
         if use_update {
@@ -367,33 +382,53 @@ impl DriveClient {
             self.clear_persisted_session(request.job_id, request.lease_id)?;
         }
 
-        let upload_result = if size <= MULTIPART_LIMIT {
-            self.multipart_upload(
-                request,
-                use_update,
-                &remote_id,
-                &folder_id,
-                name,
-                mime_type,
-                size,
-                &local_md5,
-                &pregenerated,
-            )
-            .await
-        } else {
-            self.resumable_upload(
-                request,
-                use_update,
-                &remote_id,
-                &folder_id,
-                name,
-                mime_type,
-                size,
-                &local_md5,
-                &pregenerated,
-                Arc::clone(&on_progress),
-            )
-            .await
+        let mut folder_retried = false;
+        let upload_result = loop {
+            let folder_id = &destination.folder_id;
+            let result = if size <= MULTIPART_LIMIT {
+                self.multipart_upload(
+                    request,
+                    use_update,
+                    &remote_id,
+                    folder_id,
+                    name,
+                    mime_type,
+                    size,
+                    &local_md5,
+                    &pregenerated,
+                )
+                .await
+            } else {
+                self.resumable_upload(
+                    request,
+                    use_update,
+                    &remote_id,
+                    folder_id,
+                    name,
+                    mime_type,
+                    size,
+                    &local_md5,
+                    &pregenerated,
+                    Arc::clone(&on_progress),
+                )
+                .await
+            };
+            match result {
+                Err(err) if !use_update && err.is_not_found() && !folder_retried => {
+                    folder_retried = true;
+                    tracing::debug!(
+                        job = request.job_id,
+                        remote_root = %request.remote_root,
+                        error = %err,
+                        "cached Google Drive destination folder is missing; re-resolving"
+                    );
+                    self.invalidate_folder_cache(&destination.path)?;
+                    destination = self
+                        .resolve_destination_folder(&request.remote_root, dir)
+                        .await?;
+                }
+                other => break other,
+            }
         };
         let result = match upload_result {
             Ok(result) => result,
@@ -1091,6 +1126,17 @@ impl DriveClient {
         remote_root: &str,
         relative_dir: &str,
     ) -> Result<String, DriveError> {
+        Ok(self
+            .resolve_destination_folder(remote_root, relative_dir)
+            .await?
+            .folder_id)
+    }
+
+    async fn resolve_destination_folder(
+        &self,
+        remote_root: &str,
+        relative_dir: &str,
+    ) -> Result<ResolvedDestination, DriveError> {
         let mut segments: Vec<String> = config::normalize_remote_root(remote_root)
             .map_err(|err| DriveError::Permanent {
                 message: err.to_string(),
@@ -1105,46 +1151,77 @@ impl DriveClient {
             }
         }
 
-        let mut parent_id = "root".to_owned();
-        for segment in segments {
-            parent_id = self.ensure_folder(&parent_id, &segment).await?;
+        let mut retried = false;
+        loop {
+            let mut parent_id = "root".to_owned();
+            let mut path = Vec::with_capacity(segments.len());
+            let mut missing = None;
+            for segment in &segments {
+                match self.ensure_folder(&parent_id, segment).await {
+                    Ok(folder_id) => {
+                        path.push(FolderCacheEntry {
+                            parent_id: parent_id.clone(),
+                            name: segment.clone(),
+                            folder_id: folder_id.clone(),
+                        });
+                        parent_id = folder_id;
+                    }
+                    Err(err) if err.is_not_found() && !retried => {
+                        missing = Some(err);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(err) = missing {
+                retried = true;
+                tracing::debug!(
+                    remote_root = %remote_root,
+                    relative_dir = %relative_dir,
+                    error = %err,
+                    "cached Google Drive folder is missing; re-resolving path"
+                );
+                self.invalidate_folder_cache(&path)?;
+                continue;
+            }
+            return Ok(ResolvedDestination {
+                folder_id: parent_id,
+                path,
+            });
         }
-        Ok(parent_id)
     }
 
-    async fn cached_folder_verified(
-        &self,
-        parent_id: &str,
-        name: &str,
-    ) -> Result<Option<String>, DriveError> {
+    fn cached_folder(&self, parent_id: &str, name: &str) -> Result<Option<String>, DriveError> {
         let Some(store) = &self.store else {
             return Ok(None);
         };
-        let Some(id) = store
+        store
             .folder_cache_get(&self.credential_key, parent_id, name)
-            .map_err(|err| DriveError::Transient(format!("load folder cache: {err}")))?
-        else {
-            return Ok(None);
+            .map_err(|err| DriveError::Transient(format!("load folder cache: {err}")))
+    }
+
+    fn invalidate_folder_cache(&self, path: &[FolderCacheEntry]) -> Result<(), DriveError> {
+        let Some(store) = &self.store else {
+            return Ok(());
         };
-        match self.verify_folder(&id).await {
-            Ok(true) => Ok(Some(id)),
-            Ok(false) => {
-                let _ = store.folder_cache_delete(&self.credential_key, parent_id, name);
-                Ok(None)
-            }
-            Err(err) if err.is_not_found() => {
-                let _ = store.folder_cache_delete(&self.credential_key, parent_id, name);
-                Ok(None)
-            }
-            Err(err) => Err(err),
+        for entry in path {
+            store
+                .folder_cache_delete_if(
+                    &self.credential_key,
+                    &entry.parent_id,
+                    &entry.name,
+                    &entry.folder_id,
+                )
+                .map_err(|err| DriveError::Transient(format!("invalidate folder cache: {err}")))?;
         }
+        Ok(())
     }
 
     async fn ensure_folder(&self, parent_id: &str, name: &str) -> Result<String, DriveError> {
-        if let Some(id) = self.cached_folder_verified(parent_id, name).await? {
+        if let Some(id) = self.cached_folder(parent_id, name)? {
             return Ok(id);
         }
-        let lock_key = format!("{}:{parent_id}", self.credential_key);
+        let lock_key = format!("{}:{parent_id}:{name}", self.credential_key);
         let lock = if let Some(store) = &self.store {
             store.folder_lock(&lock_key)
         } else {
@@ -1155,7 +1232,7 @@ impl DriveClient {
                 .clone()
         };
         let _guard = lock.lock().await;
-        if let Some(id) = self.cached_folder_verified(parent_id, name).await? {
+        if let Some(id) = self.cached_folder(parent_id, name)? {
             return Ok(id);
         }
         let managed_query = format!(
@@ -1260,15 +1337,6 @@ impl DriveClient {
                 .map_err(|err| DriveError::Transient(format!("save folder cache: {err}")))?;
         }
         Ok(())
-    }
-
-    async fn verify_folder(&self, folder_id: &str) -> Result<bool, DriveError> {
-        let url = files_get_url(&self.api_base, folder_id, "id,mimeType,trashed");
-        let (_, _, value) = self.request_json(Method::GET, &url, None).await?;
-        Ok(!value
-            .get("trashed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
     }
 
     fn persist_pregenerated(&self, job_id: i64, lease_id: i64, id: &str) -> Result<(), DriveError> {
@@ -2675,15 +2743,12 @@ mod tests {
     async fn concurrent_workers_create_one_folder() {
         let create_count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&create_count);
-        let (base, _) = spawn_mock(move |request| {
+        let (base, requests) = spawn_mock(move |request| {
             if request.method == "GET" && request.target.contains("files/generateIds") {
                 return MockResponse::json(200, json!({"ids": ["folder-new"]}));
             }
             if request.method == "GET" && request.target.starts_with("/drive/v3/files?") {
                 return MockResponse::json(200, json!({"files": []}));
-            }
-            if request.method == "GET" && request.target.contains("/files/folder-new") {
-                return folder_metadata("folder-new");
             }
             if request.method == "POST" && request.target.starts_with("/drive/v3/files?") {
                 std::thread::sleep(Duration::from_millis(50));
@@ -2703,5 +2768,187 @@ mod tests {
         assert_eq!(a.unwrap(), "folder-new");
         assert_eq!(b.unwrap(), "folder-new");
         assert_eq!(create_count.load(AtomicOrdering::SeqCst), 1);
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.target.contains("/files/folder-new")),
+            "cache hit under the lock must not verify the folder over the network"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_folder_resolution_is_local_only() {
+        let (base, requests) = spawn_mock(|request| {
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-root")
+            .unwrap();
+        store
+            .folder_cache_put("cfg", "folder-root", "Games", "folder-games")
+            .unwrap();
+        store
+            .folder_cache_put("cfg", "folder-games", "Sub", "folder-sub")
+            .unwrap();
+        let client = test_client(&base, store, &dir.path().join("tokens"));
+        let (a, b) = tokio::join!(
+            client.destination_folder("Screenshots", "Games"),
+            client.destination_folder("Screenshots", "Games\\Sub")
+        );
+        assert_eq!(a.unwrap(), "folder-games");
+        assert_eq!(b.unwrap(), "folder-sub");
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_cached_folder_is_re_resolved_and_upload_retried_once() {
+        let (base, requests) = spawn_mock(|request| {
+            if request.method == "GET" && request.target.contains("files/generateIds") {
+                return MockResponse::json(200, json!({"ids": ["folder-new"]}));
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/files?") {
+                return MockResponse::json(200, json!({"files": []}));
+            }
+            if request.method == "POST" && request.target.starts_with("/drive/v3/files?") {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["name"], "Screenshots");
+                assert_eq!(body["id"], "folder-new");
+                assert_eq!(body["parents"][0], "root");
+                return MockResponse::json(200, json!({"id": "folder-new"}));
+            }
+            if request.method == "POST"
+                && request
+                    .target
+                    .starts_with("/upload/drive/v3/files?uploadType=multipart")
+            {
+                let body = String::from_utf8_lossy(&request.body);
+                if body.contains("\"parents\":[\"folder-old\"]") {
+                    return MockResponse::json(
+                        404,
+                        json!({"error": {"message": "parent folder not found"}}),
+                    );
+                }
+                assert!(body.contains("\"parents\":[\"folder-new\"]"));
+                return upload_metadata("file-1", 5, "5d41402abc4b2a76b9719d911017c592");
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-old")
+            .unwrap();
+        let client = test_client(&base, store.clone(), &dir.path().join("tokens"));
+        let file = dir.path().join("shot.png");
+        std::fs::write(&file, b"hello").unwrap();
+        let request = UploadRequest {
+            local_path: file,
+            remote_relative_path: "shot.png".into(),
+            remote_root: "Screenshots".into(),
+            remote_file_id: String::new(),
+            job_id: 0,
+            config_id: "cfg".into(),
+            local_md5: "5d41402abc4b2a76b9719d911017c592".into(),
+            pregenerated_id: "file-1".into(),
+            session_uri: String::new(),
+            session_size: 0,
+            session_remote_id: String::new(),
+            lease_id: 0,
+        };
+        let result = client.upload(&request, Arc::new(|_, _| {})).await.unwrap();
+        assert_eq!(result.remote_file_id, "file-1");
+        assert_eq!(
+            store
+                .folder_cache_get("cfg", "root", "Screenshots")
+                .unwrap()
+                .as_deref(),
+            Some("folder-new")
+        );
+        let requests = requests.lock().unwrap();
+        let uploads: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request.method == "POST"
+                    && request
+                        .target
+                        .starts_with("/upload/drive/v3/files?uploadType=multipart")
+            })
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(uploads.len(), 2);
+        assert!(uploads[0].contains("\"parents\":[\"folder-old\"]"));
+        assert!(uploads[1].contains("\"parents\":[\"folder-new\"]"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.target.contains("/files/folder-old")),
+            "cache hit must not verify the old folder over the network"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.method == "POST" && request.target.starts_with("/drive/v3/files?")
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_cached_parent_during_resolution_is_recovered() {
+        let (base, requests) = spawn_mock(|request| {
+            if request.method == "GET" && request.target.starts_with("/drive/v3/files?") {
+                if request.target.contains("folder-old") {
+                    return MockResponse::json(
+                        404,
+                        json!({"error": {"message": "parent folder not found"}}),
+                    );
+                }
+                if request.target.contains("Screenshots") {
+                    return MockResponse::json(200, json!({"files": [{"id": "folder-root-new"}]}));
+                }
+                if request.target.contains("Games") {
+                    return MockResponse::json(200, json!({"files": [{"id": "folder-game-new"}]}));
+                }
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .folder_cache_put("cfg", "root", "Screenshots", "folder-old")
+            .unwrap();
+        let client = test_client(&base, store.clone(), &dir.path().join("tokens"));
+        let id = client
+            .destination_folder("Screenshots", "Games")
+            .await
+            .unwrap();
+        assert_eq!(id, "folder-game-new");
+        assert_eq!(
+            store
+                .folder_cache_get("cfg", "root", "Screenshots")
+                .unwrap()
+                .as_deref(),
+            Some("folder-root-new")
+        );
+        assert_eq!(
+            store
+                .folder_cache_get("cfg", "folder-root-new", "Games")
+                .unwrap()
+                .as_deref(),
+            Some("folder-game-new")
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.target.contains("folder-old"))
+                .count(),
+            1
+        );
     }
 }

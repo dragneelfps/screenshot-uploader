@@ -440,19 +440,20 @@ impl UploadStore {
         Ok(())
     }
 
-    pub fn folder_cache_delete(
+    pub fn folder_cache_delete_if(
         &self,
         account_id: &str,
         parent_folder_id: &str,
         name: &str,
-    ) -> Result<()> {
+        expected_folder_id: &str,
+    ) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute(
+        let changed = conn.execute(
             "DELETE FROM remote_folders \
-             WHERE account_id = ?1 AND parent_folder_id = ?2 AND name = ?3",
-            params![account_id, parent_folder_id, name],
+             WHERE account_id = ?1 AND parent_folder_id = ?2 AND name = ?3 AND folder_id = ?4",
+            params![account_id, parent_folder_id, name, expected_folder_id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn upsert_account(&self, account: &AccountRecord) -> Result<()> {
@@ -530,6 +531,10 @@ impl UploadStore {
         conn.execute(
             "DELETE FROM accounts WHERE permission_id = ?1",
             params![permission_id],
+        )?;
+        conn.execute(
+            "DELETE FROM remote_folders WHERE account_id = ?1 OR account_id = ?2",
+            params![permission_id, format!("account:{permission_id}")],
         )?;
         Ok(())
     }
@@ -2506,5 +2511,65 @@ mod tests {
         let snapshot = s.load_scan_snapshot("cfg").unwrap();
         assert!(!snapshot["pending.png"].source_missing);
         assert_eq!(snapshot["pending.png"].state, "queued");
+    }
+
+    #[test]
+    fn folder_cache_conditional_delete_preserves_newer_resolution() {
+        let s = store();
+        let key = "account:perm-1";
+        s.folder_cache_put(key, "root", "Screenshots", "folder-old")
+            .unwrap();
+        assert!(
+            !s.folder_cache_delete_if(key, "root", "Screenshots", "other")
+                .unwrap()
+        );
+        assert_eq!(
+            s.folder_cache_get(key, "root", "Screenshots")
+                .unwrap()
+                .as_deref(),
+            Some("folder-old")
+        );
+        s.folder_cache_put(key, "root", "Screenshots", "folder-new")
+            .unwrap();
+        assert!(
+            !s.folder_cache_delete_if(key, "root", "Screenshots", "folder-old")
+                .unwrap()
+        );
+        assert_eq!(
+            s.folder_cache_get(key, "root", "Screenshots")
+                .unwrap()
+                .as_deref(),
+            Some("folder-new")
+        );
+        assert!(
+            s.folder_cache_delete_if(key, "root", "Screenshots", "folder-new")
+                .unwrap()
+        );
+        assert!(
+            s.folder_cache_get(key, "root", "Screenshots")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn deleting_account_evicts_its_folder_cache() {
+        let s = store();
+        s.folder_cache_put("account:perm-1", "root", "Screenshots", "folder-1")
+            .unwrap();
+        s.folder_cache_put("account:perm-2", "root", "Screenshots", "folder-2")
+            .unwrap();
+        s.delete_account("perm-1").unwrap();
+        assert!(
+            s.folder_cache_get("account:perm-1", "root", "Screenshots")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            s.folder_cache_get("account:perm-2", "root", "Screenshots")
+                .unwrap()
+                .as_deref(),
+            Some("folder-2")
+        );
     }
 }
