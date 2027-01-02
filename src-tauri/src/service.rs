@@ -336,8 +336,10 @@ impl Service {
             )
         };
         self.engine.set_steam_lookup_online(steam_lookup_online);
-        let steam_info = Self::build_steam_runtime(&steam_settings);
-        let nvidia_info = Self::build_nvidia_runtime(&nvidia_settings);
+        let (steam_info, nvidia_info) = tokio::try_join!(
+            Self::discover_steam_runtime(steam_settings),
+            Self::discover_nvidia_runtime(nvidia_settings),
+        )?;
         let mut engine_configs = configs.clone();
         if let Some(steam_config) = &steam_info.synthetic {
             engine_configs.push(steam_config.clone());
@@ -376,6 +378,18 @@ impl Service {
             *current = nvidia_info;
         }
         self.engine.reload(&engine_configs, &legacy).await
+    }
+
+    async fn discover_steam_runtime(settings: SteamSettings) -> Result<SteamRuntimeInfo> {
+        tokio::task::spawn_blocking(move || Self::build_steam_runtime(&settings))
+            .await
+            .context("Steam discovery task failed")
+    }
+
+    async fn discover_nvidia_runtime(settings: NvidiaSettings) -> Result<NvidiaRuntimeInfo> {
+        tokio::task::spawn_blocking(move || Self::build_nvidia_runtime(&settings))
+            .await
+            .context("NVIDIA discovery task failed")
     }
 
     fn build_steam_runtime(settings: &SteamSettings) -> SteamRuntimeInfo {
@@ -648,6 +662,7 @@ impl Service {
             .iter()
             .map(|account| (account.permission_id.clone(), account.clone()))
             .collect();
+        let queue_stats = self.uploads.stats_by_config()?;
         let mut config_lookup: HashMap<String, (String, bool, bool)> = configs
             .iter()
             .map(|config| {
@@ -667,7 +682,7 @@ impl Service {
             let connected = auth_ready || connected_cache.contains(&config.id);
             let watcher_active = snapshot.watchers.contains(&config.id);
             let runtime_error = snapshot.errors.get(&config.id).cloned();
-            let queue = self.uploads.stats(&config.id)?;
+            let queue = queue_stats.get(&config.id).cloned().unwrap_or_default();
             let account = config
                 .account_id
                 .as_ref()
@@ -703,7 +718,7 @@ impl Service {
             .as_ref()
             .and_then(|id| snapshot.errors.get(id).cloned());
         let queue = match &synthetic_id {
-            Some(id) => self.uploads.stats(id)?,
+            Some(id) => queue_stats.get(id).cloned().unwrap_or_default(),
             None => QueueStats::default(),
         };
         let screenshots_path = synthetic
@@ -780,7 +795,7 @@ impl Service {
             .as_ref()
             .and_then(|id| snapshot.errors.get(id).cloned());
         let nvidia_queue = match &nvidia_id {
-            Some(id) => self.uploads.stats(id)?,
+            Some(id) => queue_stats.get(id).cloned().unwrap_or_default(),
             None => QueueStats::default(),
         };
         let nvidia_view = NvidiaView {
@@ -1320,7 +1335,12 @@ impl Service {
         }
         let job_ids: HashSet<i64> = self.uploads.job_ids_for_config(id)?.into_iter().collect();
         self.uploads.delete_config(id)?;
-        let removed = gallery::remove_thumbnails_for_jobs(&self.paths.data_dir, &job_ids);
+        let data_dir = self.paths.data_dir.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            gallery::remove_thumbnails_for_jobs(&data_dir, &job_ids)
+        })
+        .await
+        .context("remove cached thumbnails task failed")?;
         if removed > 0 {
             tracing::debug!(config = %id, removed, "removed cached thumbnails for deleted configuration");
         }
@@ -1460,7 +1480,7 @@ impl Service {
             if settings.account_id.is_none() {
                 settings.account_id = self.single_connected_account()?;
             }
-            let runtime = Self::build_steam_runtime(&settings);
+            let runtime = Self::discover_steam_runtime(settings.clone()).await?;
             if let Some(account) = &runtime.selected
                 && settings.user_id.is_none()
             {
@@ -1496,7 +1516,14 @@ impl Service {
         if enabled && settings.account_id.is_none() {
             settings.account_id = self.single_connected_account()?;
         }
-        let enabled_config = enabled && Self::build_nvidia_runtime(&settings).synthetic.is_some();
+        let enabled_config = if enabled {
+            Self::discover_nvidia_runtime(settings.clone())
+                .await?
+                .synthetic
+                .is_some()
+        } else {
+            false
+        };
         {
             let mut store = self
                 .configs
@@ -1525,8 +1552,14 @@ impl Service {
             .map_err(|_| anyhow!("configuration lock poisoned"))?
             .nvidia_settings();
         settings.gallery_root = gallery_root;
-        let enabled_config =
-            settings.enabled && Self::build_nvidia_runtime(&settings).synthetic.is_some();
+        let enabled_config = if settings.enabled {
+            Self::discover_nvidia_runtime(settings.clone())
+                .await?
+                .synthetic
+                .is_some()
+        } else {
+            false
+        };
         {
             let mut store = self
                 .configs
@@ -1546,8 +1579,12 @@ impl Service {
     }
 
     pub async fn set_steam_user(&self, user_id: &str) -> Result<()> {
-        let installation = steam::discover_installation()?;
-        let accounts = steam::discover_accounts(&installation.root);
+        let accounts = tokio::task::spawn_blocking(move || -> Result<Vec<SteamAccount>> {
+            let installation = steam::discover_installation()?;
+            Ok(steam::discover_accounts(&installation.root))
+        })
+        .await
+        .context("Steam account discovery task failed")??;
         if !accounts.iter().any(|account| account.id == user_id) {
             bail!("Steam account {user_id} was not found");
         }
@@ -1557,8 +1594,14 @@ impl Service {
             .map_err(|_| anyhow!("configuration lock poisoned"))?
             .steam_settings();
         settings.user_id = Some(user_id.to_owned());
-        let enabled_config =
-            settings.enabled && Self::build_steam_runtime(&settings).synthetic.is_some();
+        let enabled_config = if settings.enabled {
+            Self::discover_steam_runtime(settings.clone())
+                .await?
+                .synthetic
+                .is_some()
+        } else {
+            false
+        };
         {
             let mut store = self
                 .configs
@@ -3672,6 +3715,131 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_reports_grouped_stats_consistent_with_per_config_queries() {
+        let dir = tempdir().unwrap();
+        let first_root = dir.path().join("first");
+        let second_root = dir.path().join("second");
+        std::fs::create_dir_all(&first_root).unwrap();
+        std::fs::create_dir_all(&second_root).unwrap();
+        let service = test_service(dir.path());
+        let (first, second) = {
+            let mut store = service.configs.lock().unwrap();
+            let first = store
+                .add(ConfigInput {
+                    name: "First".into(),
+                    local_root: first_root.to_string_lossy().into_owned(),
+                    remote_root: "First".into(),
+                    enabled: Some(false),
+                    include_extensions: Some(vec![".png".into()]),
+                    exclude_patterns: None,
+                    account_id: None,
+                    include_existing: None,
+                })
+                .unwrap();
+            let second = store
+                .add(ConfigInput {
+                    name: "Second".into(),
+                    local_root: second_root.to_string_lossy().into_owned(),
+                    remote_root: "Second".into(),
+                    enabled: Some(false),
+                    include_extensions: Some(vec![".png".into()]),
+                    exclude_patterns: None,
+                    account_id: None,
+                    include_existing: None,
+                })
+                .unwrap();
+            (first, second)
+        };
+
+        let enqueue_and_claim = |config_id: &str, name: &str| {
+            service
+                .uploads
+                .enqueue(
+                    config_id,
+                    &format!("/tmp/{name}"),
+                    name,
+                    &format!("fp-{name}"),
+                    "md5",
+                    "",
+                    "Screenshots",
+                )
+                .unwrap();
+            service
+                .uploads
+                .claim_next(&[config_id.to_owned()], Utc::now())
+                .unwrap()
+                .unwrap()
+        };
+        let failed = enqueue_and_claim(&first.id, "first-failed.png");
+        service.uploads.mark_failed(&failed, "boom").unwrap();
+        let uploaded = enqueue_and_claim(&first.id, "first-uploaded.png");
+        service.uploads.mark_success(&uploaded, "remote-1").unwrap();
+        service
+            .uploads
+            .enqueue(
+                &first.id,
+                "/tmp/first-queued.png",
+                "first-queued.png",
+                "fp-first-queued",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let canceled = enqueue_and_claim(&second.id, "second-canceled.png");
+        service.uploads.mark_canceled(&canceled, "missing").unwrap();
+
+        let status = service.status().unwrap();
+        assert_eq!(status.configs.len(), 2);
+        for view in &status.configs {
+            let expected = service.uploads.stats(&view.config.id).unwrap();
+            assert_eq!(view.queue.queued, expected.queued);
+            assert_eq!(view.queue.uploading, expected.uploading);
+            assert_eq!(view.queue.uploaded, expected.uploaded);
+            assert_eq!(view.queue.retry_wait, expected.retry_wait);
+            assert_eq!(view.queue.failed, expected.failed);
+            assert_eq!(view.queue.canceled, expected.canceled);
+            assert_eq!(view.queue.last_error, expected.last_error);
+            assert_eq!(view.queue.last_success, expected.last_success);
+        }
+        let first_view = status
+            .configs
+            .iter()
+            .find(|view| view.config.id == first.id)
+            .unwrap();
+        assert_eq!(first_view.queue.failed, 1);
+        assert_eq!(first_view.queue.uploaded, 1);
+        assert_eq!(first_view.queue.queued, 1);
+        assert_eq!(first_view.queue.last_error.as_deref(), Some("boom"));
+        let second_view = status
+            .configs
+            .iter()
+            .find(|view| view.config.id == second.id)
+            .unwrap();
+        assert_eq!(second_view.queue.canceled, 1);
+        assert_eq!(
+            status.activity_counts.total,
+            service.uploads.activity_counts().unwrap().total
+        );
+        assert_eq!(status.activity.len(), 4);
+        let states: Vec<&str> = status
+            .activity
+            .iter()
+            .map(|item| item.state.as_str())
+            .collect();
+        assert_eq!(states, vec!["failed", "queued", "canceled", "uploaded"]);
+
+        // A mutation after a status poll is reflected immediately; reads are
+        // not served from a stale cache.
+        service.retry_job(failed.id).await.unwrap();
+        let updated = service.status().unwrap();
+        let updated_counts = updated.activity_counts;
+        assert_eq!(updated_counts.failed, 0);
+        assert_eq!(updated_counts.queued, 2);
         service.engine.shutdown().await;
     }
 }

@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -15,6 +17,41 @@ const STATE_UPLOADED: &str = "uploaded";
 const STATE_RETRY_WAIT: &str = "retry_wait";
 const STATE_FAILED: &str = "failed";
 const STATE_CANCELED: &str = "canceled";
+const READ_CONNECTIONS: usize = 2;
+const RECENT_ACTIVITY_SQL: &str = r#"
+    SELECT id, config_id, relative_path, state, attempts, last_error, updated_at, bytes_total,
+           source_missing
+    FROM uploads
+    WHERE history_hidden = 0
+    ORDER BY CASE state
+        WHEN 'uploading' THEN 0
+        WHEN 'retry_wait' THEN 1
+        WHEN 'failed' THEN 2
+        WHEN 'queued' THEN 3
+        WHEN 'canceled' THEN 4
+        ELSE 5
+    END, updated_at DESC, id DESC
+    LIMIT ?1
+"#;
+const GROUPED_STATS_SQL: &str = r#"
+    SELECT u.config_id,
+           SUM(CASE WHEN u.state = 'queued' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN u.state = 'uploading' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN u.state = 'uploaded' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN u.state = 'retry_wait' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN u.state = 'failed' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN u.state = 'canceled' THEN 1 ELSE 0 END),
+           MAX(CASE WHEN u.state = 'uploaded' THEN u.updated_at ELSE 0 END),
+           (SELECT u2.last_error FROM uploads u2
+             WHERE u2.config_id = u.config_id
+               AND u2.history_hidden = 0
+               AND u2.last_error <> ''
+             ORDER BY u2.updated_at DESC, u2.id DESC
+             LIMIT 1)
+    FROM uploads u
+    WHERE u.history_hidden = 0
+    GROUP BY u.config_id
+"#;
 pub const SOURCE_MISSING_MESSAGE: &str = "source file is no longer available";
 
 #[derive(Debug, Clone)]
@@ -264,7 +301,25 @@ fn execute_upsert(
 
 pub struct UploadStore {
     conn: Mutex<Connection>,
+    reads: Vec<Mutex<Connection>>,
+    next_read: AtomicUsize,
     folder_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+enum ReadConnectionGuard<'a> {
+    Pool(MutexGuard<'a, Connection>),
+    Write(MutexGuard<'a, Connection>),
+}
+
+impl std::ops::Deref for ReadConnectionGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Pool(guard) => guard,
+            Self::Write(guard) => guard,
+        }
+    }
 }
 
 impl UploadStore {
@@ -274,7 +329,7 @@ impl UploadStore {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -376,16 +431,74 @@ impl UploadStore {
              ON uploads(history_hidden, source_missing, image_created_at DESC, id DESC)",
             [],
         );
+        // Activity and queue summaries filter hidden history and group or
+        // order by state. Expression/partial indexes keep status polling from
+        // scanning or sorting the whole upload table.
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uploads_visible_state \
+             ON uploads(history_hidden, state)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uploads_stats \
+             ON uploads(history_hidden, config_id, state, updated_at)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uploads_last_error \
+             ON uploads(config_id, updated_at DESC, id DESC) \
+             WHERE history_hidden = 0 AND last_error <> ''",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uploads_activity_order \
+             ON uploads(history_hidden, \
+                (CASE state \
+                    WHEN 'uploading' THEN 0 \
+                    WHEN 'retry_wait' THEN 1 \
+                    WHEN 'failed' THEN 2 \
+                    WHEN 'queued' THEN 3 \
+                    WHEN 'canceled' THEN 4 \
+                    ELSE 5 \
+                END), updated_at DESC, id DESC)",
+            [],
+        );
+        let in_memory =
+            path == Path::new(":memory:") || path.to_string_lossy().starts_with("file::memory:");
+        let mut reads = Vec::new();
+        if !in_memory {
+            for _ in 0..READ_CONNECTIONS {
+                let read = Connection::open(path)
+                    .with_context(|| format!("open read connection {}", path.display()))?;
+                read.busy_timeout(Duration::from_secs(5))?;
+                read.execute_batch("PRAGMA query_only = ON;")
+                    .context("configure read-only upload database connection")?;
+                reads.push(Mutex::new(read));
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            reads,
+            next_read: AtomicUsize::new(0),
             folder_locks: Mutex::new(HashMap::new()),
         })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+    fn write(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| anyhow!("upload database lock poisoned"))
+    }
+
+    fn read(&self) -> Result<ReadConnectionGuard<'_>> {
+        if self.reads.is_empty() {
+            return Ok(ReadConnectionGuard::Write(self.write()?));
+        }
+        let index = self.next_read.fetch_add(1, Ordering::Relaxed) % self.reads.len();
+        let guard = self.reads[index]
+            .lock()
+            .map_err(|_| anyhow!("upload database read lock poisoned"))?;
+        Ok(ReadConnectionGuard::Pool(guard))
     }
 
     pub fn folder_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -405,7 +518,7 @@ impl UploadStore {
         parent_folder_id: &str,
         name: &str,
     ) -> Result<Option<String>> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         Ok(conn
             .query_row(
                 "SELECT folder_id FROM remote_folders \
@@ -423,7 +536,7 @@ impl UploadStore {
         name: &str,
         folder_id: &str,
     ) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "INSERT INTO remote_folders(account_id, parent_folder_id, name, folder_id, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -447,7 +560,7 @@ impl UploadStore {
         name: &str,
         expected_folder_id: &str,
     ) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "DELETE FROM remote_folders \
              WHERE account_id = ?1 AND parent_folder_id = ?2 AND name = ?3 AND folder_id = ?4",
@@ -457,7 +570,7 @@ impl UploadStore {
     }
 
     pub fn upsert_account(&self, account: &AccountRecord) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "INSERT INTO accounts(permission_id, email, display_name, auth_status, storage_limit, storage_usage, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
@@ -479,7 +592,7 @@ impl UploadStore {
     }
 
     pub fn set_account_auth_status(&self, permission_id: &str, status: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "UPDATE accounts SET auth_status = ?1, updated_at = ?2 WHERE permission_id = ?3",
             params![status, Utc::now().timestamp(), permission_id],
@@ -488,7 +601,7 @@ impl UploadStore {
     }
 
     pub fn mark_account_connected(&self, permission_id: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "UPDATE accounts SET auth_status = 'connected', updated_at = ?1 \
              WHERE permission_id = ?2 AND auth_status <> 'connected'",
@@ -498,8 +611,8 @@ impl UploadStore {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT permission_id, email, display_name, auth_status, storage_limit, storage_usage \
              FROM accounts ORDER BY email COLLATE NOCASE, permission_id",
         )?;
@@ -527,7 +640,7 @@ impl UploadStore {
     }
 
     pub fn delete_account(&self, permission_id: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "DELETE FROM accounts WHERE permission_id = ?1",
             params![permission_id],
@@ -540,7 +653,7 @@ impl UploadStore {
     }
 
     pub fn recover_interrupted(&self) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "UPDATE uploads SET state = ?1, lease_id = lease_id + 1, updated_at = ?2 WHERE state = ?3",
             params![STATE_QUEUED, Utc::now().timestamp(), STATE_UPLOADING],
@@ -615,7 +728,7 @@ impl UploadStore {
         update: &ScanUpdate,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let mut stmt = conn.prepare_cached(UPSERT_UPLOAD_SQL)?;
         execute_upsert(&mut stmt, config_id, account_id, remote_root, update, now)
             .context("upsert upload job")?;
@@ -634,7 +747,7 @@ impl UploadStore {
             return Ok(());
         }
         let now = Utc::now().timestamp();
-        let mut conn = self.lock()?;
+        let mut conn = self.write()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(UPSERT_UPLOAD_SQL)?;
@@ -651,8 +764,8 @@ impl UploadStore {
     /// under one configuration so scans can skip unchanged files without
     /// per-file database queries.
     pub fn load_scan_snapshot(&self, config_id: &str) -> Result<HashMap<String, ScanSnapshotRow>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT relative_path, fingerprint_size, fingerprint_modified_ns, state, source_missing \
              FROM uploads WHERE config_id = ?1",
         )?;
@@ -687,7 +800,7 @@ impl UploadStore {
             return Ok(0);
         }
         let now = Utc::now().timestamp();
-        let mut conn = self.lock()?;
+        let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let mut changed = 0usize;
         {
@@ -734,7 +847,7 @@ impl UploadStore {
         if active_config_ids.is_empty() {
             return Ok(None);
         }
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let placeholders = vec!["?"; active_config_ids.len()].join(",");
         let sql = format!(
             "SELECT id, config_id, local_path, relative_path, fingerprint, remote_file_id, attempts, \
@@ -792,7 +905,7 @@ impl UploadStore {
     }
 
     pub fn set_bytes_total(&self, job: &Job, bytes_total: u64) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET bytes_total = ?1 \
              WHERE id = ?2 AND fingerprint = ?3 AND lease_id = ?4 AND state = ?5",
@@ -813,7 +926,7 @@ impl UploadStore {
         lease_id: i64,
         pregenerated_id: &str,
     ) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET pregenerated_id = ?1 \
              WHERE id = ?2 AND lease_id = ?3 AND state = ?4",
@@ -830,7 +943,7 @@ impl UploadStore {
         session_size: u64,
         session_remote_id: &str,
     ) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET session_uri = ?1, session_size = ?2, session_remote_id = ?3 \
              WHERE id = ?4 AND lease_id = ?5 AND state = ?6",
@@ -847,7 +960,7 @@ impl UploadStore {
     }
 
     pub fn clear_session(&self, job_id: i64, lease_id: i64) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET session_uri = '', session_size = 0, session_remote_id = '' \
              WHERE id = ?1 AND lease_id = ?2 AND state = ?3",
@@ -857,7 +970,7 @@ impl UploadStore {
     }
 
     pub fn mark_success(&self, job: &Job, remote_file_id: &str) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let now = Utc::now().timestamp();
         let changed = conn.execute(
             "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', \
@@ -878,7 +991,7 @@ impl UploadStore {
     }
 
     pub fn mark_retry(&self, job: &Job, message: &str, next: DateTime<Utc>) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET state = ?1, next_attempt_at = ?2, last_error = ?3, updated_at = ?4 \
              WHERE id = ?5 AND fingerprint = ?6 AND lease_id = ?7 AND state = ?8",
@@ -897,7 +1010,7 @@ impl UploadStore {
     }
 
     pub fn mark_failed(&self, job: &Job, message: &str) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
              session_uri = '', session_size = 0, session_remote_id = '', updated_at = ?3 \
@@ -916,7 +1029,7 @@ impl UploadStore {
     }
 
     pub fn mark_canceled(&self, job: &Job, message: &str) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
              session_uri = '', session_size = 0, session_remote_id = '', updated_at = ?3 \
@@ -935,7 +1048,7 @@ impl UploadStore {
     }
 
     pub fn mark_canceled_missing_source(&self, job: &Job, message: &str) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let changed = conn.execute(
             "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
              session_uri = '', session_size = 0, session_remote_id = '', source_missing = 1, \
@@ -955,7 +1068,7 @@ impl UploadStore {
     }
 
     pub fn retry_config(&self, config_id: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "UPDATE uploads SET state = ?1, attempts = 0, next_attempt_at = 0, last_error = '', \
              pregenerated_id = '', session_uri = '', session_size = 0, session_remote_id = '', \
@@ -977,7 +1090,7 @@ impl UploadStore {
     /// are intentionally excluded: they represent missing sources or disabled
     /// configurations and are reconciled by rescans, not blind requeues.
     pub fn retry_job(&self, id: i64) -> Result<Option<String>> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         let config_id = conn
             .query_row(
                 "SELECT config_id FROM uploads \
@@ -1012,7 +1125,7 @@ impl UploadStore {
         remote_root: &str,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "UPDATE uploads SET \
                 remote_file_id = '', pregenerated_id = '', session_uri = '', session_size = 0, \
@@ -1036,7 +1149,7 @@ impl UploadStore {
         remote_root: &str,
     ) -> Result<()> {
         let has_different = {
-            let conn = self.lock()?;
+            let conn = self.write()?;
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM uploads \
                  WHERE config_id = ?1 AND account_id <> '' AND account_id <> ?2)",
@@ -1047,7 +1160,7 @@ impl UploadStore {
         if has_different {
             return self.reset_destination(config_id, account_id, remote_root);
         }
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "UPDATE uploads SET account_id = ?1, remote_root = ?2 \
              WHERE config_id = ?3 AND (account_id <> ?1 OR remote_root <> ?2)",
@@ -1057,7 +1170,7 @@ impl UploadStore {
     }
 
     pub fn delete_config(&self, config_id: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "DELETE FROM uploads WHERE config_id = ?1",
             params![config_id],
@@ -1074,8 +1187,8 @@ impl UploadStore {
     }
 
     pub fn job_ids_for_config(&self, config_id: &str) -> Result<Vec<i64>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT id FROM uploads WHERE config_id = ?1")?;
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached("SELECT id FROM uploads WHERE config_id = ?1")?;
         let rows = stmt.query_map(params![config_id], |row| row.get(0))?;
         let mut ids = Vec::new();
         for row in rows {
@@ -1085,8 +1198,8 @@ impl UploadStore {
     }
 
     pub fn all_job_ids(&self) -> Result<HashSet<i64>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT id FROM uploads WHERE history_hidden = 0")?;
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached("SELECT id FROM uploads WHERE history_hidden = 0")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         let mut ids = HashSet::new();
         for row in rows {
@@ -1099,7 +1212,7 @@ impl UploadStore {
     /// Activity, Gallery, and queue stats while retaining fingerprint/dedup
     /// rows for incremental scans. Active queue states are never hidden.
     pub fn clear_completed_history(&self) -> Result<Vec<i64>> {
-        let mut conn = self.lock()?;
+        let mut conn = self.write()?;
         let tx = conn.transaction()?;
         let ids = {
             let mut stmt = tx.prepare(
@@ -1124,7 +1237,7 @@ impl UploadStore {
     }
 
     pub fn replace_baseline(&self, config_id: &str, entries: &[(String, i64, i64)]) -> Result<()> {
-        let mut conn = self.lock()?;
+        let mut conn = self.write()?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM baseline_files WHERE config_id = ?1",
@@ -1144,8 +1257,8 @@ impl UploadStore {
     }
 
     pub fn load_baseline(&self, config_id: &str) -> Result<HashMap<String, (i64, i64)>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT relative_path, size, modified_ms FROM baseline_files WHERE config_id = ?1",
         )?;
         let rows = stmt.query_map(params![config_id], |row| {
@@ -1169,7 +1282,7 @@ impl UploadStore {
         size: i64,
         modified_ms: i64,
     ) -> Result<bool> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM baseline_files \
              WHERE config_id = ?1 AND relative_path = ?2 AND size = ?3 AND modified_ms = ?4)",
@@ -1179,7 +1292,7 @@ impl UploadStore {
     }
 
     pub fn remove_baseline(&self, config_id: &str, relative_path: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "DELETE FROM baseline_files WHERE config_id = ?1 AND relative_path = ?2",
             params![config_id, relative_path],
@@ -1188,7 +1301,7 @@ impl UploadStore {
     }
 
     pub fn clear_baseline(&self, config_id: &str) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.write()?;
         conn.execute(
             "DELETE FROM baseline_files WHERE config_id = ?1",
             params![config_id],
@@ -1199,24 +1312,8 @@ impl UploadStore {
     /// Returns recent per-file jobs ordered with active work first, then recent
     /// completions. Used by the UI to render per-file status and progress.
     pub fn recent_activity(&self, limit: usize) -> Result<Vec<UploadRecord>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, config_id, relative_path, state, attempts, last_error, updated_at, bytes_total,
-                   source_missing
-            FROM uploads
-            WHERE history_hidden = 0
-            ORDER BY CASE state
-                WHEN 'uploading' THEN 0
-                WHEN 'retry_wait' THEN 1
-                WHEN 'failed' THEN 2
-                WHEN 'queued' THEN 3
-                WHEN 'canceled' THEN 4
-                ELSE 5
-            END, updated_at DESC, id DESC
-            LIMIT ?1
-            "#,
-        )?;
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(RECENT_ACTIVITY_SQL)?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let error: String = row.get(5)?;
             let updated: i64 = row.get(6)?;
@@ -1257,18 +1354,18 @@ impl UploadStore {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<GalleryRecord>, u64)> {
-        let conn = self.lock()?;
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM uploads \
-             WHERE history_hidden = 0 AND source_missing = 0 \
-               AND NOT (substr(config_id, 1, 6) = 'steam-' \
-                 AND (replace(relative_path, '\\', '/') LIKE 'thumbnails/%' \
-                   OR replace(relative_path, '\\', '/') LIKE '%/thumbnails/%'))",
-            [],
-            |row| row.get(0),
-        )?;
+        let conn = self.read()?;
+        let total: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM uploads \
+                 WHERE history_hidden = 0 AND source_missing = 0 \
+                   AND NOT (substr(config_id, 1, 6) = 'steam-' \
+                     AND (replace(relative_path, '\\', '/') LIKE 'thumbnails/%' \
+                       OR replace(relative_path, '\\', '/') LIKE '%/thumbnails/%'))",
+            )?
+            .query_row([], |row| row.get(0))?;
         let total = u64::try_from(total).unwrap_or(0);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, config_id, relative_path, state, bytes_total, last_error, \
                     remote_file_id, remote_root, updated_at, \
                     width, height, image_created_at, file_modified_at, file_size \
@@ -1324,8 +1421,8 @@ impl UploadStore {
     /// Returns visible gallery rows whose media metadata has not been cached
     /// yet. The service computes and persists metadata for these once.
     pub fn gallery_metadata_candidates(&self) -> Result<Vec<GalleryMetadataCandidate>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, local_path, fingerprint, created_at \
              FROM uploads \
              WHERE history_hidden = 0 AND source_missing = 0 AND image_created_at IS NULL \
@@ -1357,7 +1454,7 @@ impl UploadStore {
         if updates.is_empty() {
             return Ok(());
         }
-        let mut conn = self.lock()?;
+        let mut conn = self.write()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -1383,34 +1480,29 @@ impl UploadStore {
     }
 
     pub fn upload_local_path(&self, id: i64) -> Result<Option<String>> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT local_path FROM uploads WHERE id = ?1",
-            params![id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("look up local path for upload")
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached("SELECT local_path FROM uploads WHERE id = ?1")?;
+        stmt.query_row(params![id], |row| row.get(0))
+            .optional()
+            .context("look up local path for upload")
     }
 
     pub fn gallery_target(&self, id: i64) -> Result<Option<(String, String)>> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT local_path, remote_file_id FROM uploads WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .context("look up gallery target")
+        let conn = self.read()?;
+        let mut stmt =
+            conn.prepare_cached("SELECT local_path, remote_file_id FROM uploads WHERE id = ?1")?;
+        stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .context("look up gallery target")
     }
 
     /// Returns DB-wide state totals for Activity, independent of the most
     /// recent rows returned by `recent_activity`. Hidden history is excluded
     /// exactly as it is from activity queries and per-configuration stats.
     pub fn activity_counts(&self) -> Result<ActivityCounts> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut counts = ActivityCounts::default();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT state, COUNT(*) FROM uploads WHERE history_hidden = 0 GROUP BY state",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1432,11 +1524,43 @@ impl UploadStore {
         Ok(counts)
     }
 
+    /// Returns queue statistics for every configuration with visible rows in
+    /// one grouped query so status polling does not issue per-config queries.
+    pub fn stats_by_config(&self) -> Result<HashMap<String, QueueStats>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(GROUPED_STATS_SQL)?;
+        let rows = stmt.query_map([], |row| {
+            let last_success: i64 = row.get(7)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                QueueStats {
+                    queued: row.get(1)?,
+                    uploading: row.get(2)?,
+                    uploaded: row.get(3)?,
+                    retry_wait: row.get(4)?,
+                    failed: row.get(5)?,
+                    canceled: row.get(6)?,
+                    last_error: row.get(8)?,
+                    last_success: (last_success > 0)
+                        .then_some(last_success)
+                        .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
+                },
+            ))
+        })?;
+        let mut stats = HashMap::new();
+        for row in rows {
+            let (config_id, entry) = row?;
+            stats.insert(config_id, entry);
+        }
+        Ok(stats)
+    }
+
+    #[cfg(test)]
     pub fn stats(&self, config_id: &str) -> Result<QueueStats> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stats = QueueStats::default();
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT state, COUNT(*) FROM uploads WHERE config_id = ?1 AND history_hidden = 0 GROUP BY state",
             )?;
             let rows = stmt.query_map(params![config_id], |row| {
@@ -1456,17 +1580,17 @@ impl UploadStore {
             }
         }
         stats.last_error = conn
-            .query_row(
-                "SELECT last_error FROM uploads WHERE config_id = ?1 AND history_hidden = 0 AND last_error <> '' ORDER BY updated_at DESC LIMIT 1",
-                params![config_id],
-                |row| row.get(0),
-            )
+            .prepare_cached(
+                "SELECT last_error FROM uploads WHERE config_id = ?1 AND history_hidden = 0 AND last_error <> '' \
+                 ORDER BY updated_at DESC, id DESC LIMIT 1",
+            )?
+            .query_row(params![config_id], |row| row.get(0))
             .optional()?;
-        let last_success: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(updated_at), 0) FROM uploads WHERE config_id = ?1 AND state = ?2 AND history_hidden = 0",
-            params![config_id, STATE_UPLOADED],
-            |row| row.get(0),
-        )?;
+        let last_success: i64 = conn
+            .prepare_cached(
+                "SELECT COALESCE(MAX(updated_at), 0) FROM uploads WHERE config_id = ?1 AND state = ?2 AND history_hidden = 0",
+            )?
+            .query_row(params![config_id, STATE_UPLOADED], |row| row.get(0))?;
         if last_success > 0 {
             stats.last_success = DateTime::from_timestamp(last_success, 0);
         }
@@ -2570,6 +2694,277 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("folder-2")
+        );
+    }
+
+    #[test]
+    fn grouped_stats_match_per_config_stats() {
+        let s = store();
+        let enqueue = |config: &str, name: &str| {
+            s.enqueue(
+                config,
+                &format!("/tmp/{config}-{name}"),
+                &format!("{config}-{name}"),
+                &format!("fp-{config}-{name}"),
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        };
+        let enqueue_and_claim = |config: &str, name: &str| {
+            enqueue(config, name);
+            s.claim_next(&[config.to_owned()], Utc::now())
+                .unwrap()
+                .unwrap()
+        };
+
+        let retry = enqueue_and_claim("cfg-a", "retry.png");
+        s.mark_retry(&retry, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+        let failed_old = enqueue_and_claim("cfg-a", "failed-old.png");
+        s.mark_failed(&failed_old, "old error").unwrap();
+        let failed_new = enqueue_and_claim("cfg-a", "failed-new.png");
+        s.mark_failed(&failed_new, "new error").unwrap();
+        let missing = enqueue_and_claim("cfg-a", "missing.png");
+        s.mark_failed(&missing, "missing error").unwrap();
+        s.mark_sources_missing("cfg-a", &["cfg-a-missing.png".into()])
+            .unwrap();
+        let uploaded = enqueue_and_claim("cfg-a", "uploaded.png");
+        s.mark_success(&uploaded, "remote-1").unwrap();
+        let hidden = enqueue_and_claim("cfg-a", "hidden.png");
+        s.mark_success(&hidden, "remote-hidden").unwrap();
+        enqueue_and_claim("cfg-a", "uploading.png");
+        enqueue("cfg-a", "queued.png");
+
+        let canceled = enqueue_and_claim("cfg-b", "canceled.png");
+        s.mark_canceled(&canceled, "manual").unwrap();
+        enqueue("cfg-b", "queued.png");
+
+        let hidden_only = enqueue_and_claim("cfg-c", "hidden-only.png");
+        s.mark_success(&hidden_only, "remote-hidden-only").unwrap();
+
+        {
+            let conn = s.write().unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 100 WHERE relative_path = 'cfg-a-failed-old.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 300 WHERE relative_path = 'cfg-a-failed-new.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 150 WHERE relative_path = 'cfg-a-missing.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 120 WHERE relative_path = 'cfg-a-retry.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 20, last_error = 'stale error' \
+                 WHERE relative_path = 'cfg-a-queued.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 200 WHERE relative_path = 'cfg-a-uploaded.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 999, history_hidden = 1 \
+                 WHERE relative_path = 'cfg-a-hidden.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 500, history_hidden = 1 \
+                 WHERE relative_path = 'cfg-c-hidden-only.png'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let grouped = s.stats_by_config().unwrap();
+        for config in ["cfg-a", "cfg-b", "cfg-c", "cfg-empty"] {
+            let expected = s.stats(config).unwrap();
+            let actual = grouped.get(config).cloned().unwrap_or_default();
+            assert_eq!(actual.queued, expected.queued, "{config} queued");
+            assert_eq!(actual.uploading, expected.uploading, "{config} uploading");
+            assert_eq!(actual.uploaded, expected.uploaded, "{config} uploaded");
+            assert_eq!(
+                actual.retry_wait, expected.retry_wait,
+                "{config} retry_wait"
+            );
+            assert_eq!(actual.failed, expected.failed, "{config} failed");
+            assert_eq!(actual.canceled, expected.canceled, "{config} canceled");
+            assert_eq!(
+                actual.last_error, expected.last_error,
+                "{config} last_error"
+            );
+            assert_eq!(
+                actual.last_success, expected.last_success,
+                "{config} last_success"
+            );
+        }
+        assert!(grouped.contains_key("cfg-a"));
+        assert!(grouped.contains_key("cfg-b"));
+        assert!(!grouped.contains_key("cfg-c"));
+        assert!(!grouped.contains_key("cfg-empty"));
+        let cfg_a = grouped.get("cfg-a").unwrap();
+        assert_eq!(cfg_a.queued, 1);
+        assert_eq!(cfg_a.uploading, 1);
+        assert_eq!(cfg_a.uploaded, 1);
+        assert_eq!(cfg_a.retry_wait, 1);
+        assert_eq!(cfg_a.failed, 3);
+        assert_eq!(cfg_a.canceled, 0);
+        assert_eq!(cfg_a.last_error.as_deref(), Some("new error"));
+        assert_eq!(
+            cfg_a.last_success,
+            Some(DateTime::from_timestamp(200, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn wal_read_pool_allows_reads_during_open_write_transaction() {
+        let dir = tempdir().unwrap();
+        let s = UploadStore::open(dir.path().join("uploads.db")).unwrap();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        {
+            let read = s.read().unwrap();
+            let mode: String = read
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            let busy_timeout: i64 = read
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(busy_timeout, 5000);
+            let query_only: i64 = read
+                .query_row("PRAGMA query_only", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(query_only, 1);
+        }
+
+        let mut conn = s.write().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE uploads SET state = 'uploaded', updated_at = 200 WHERE config_id = 'cfg'",
+            [],
+        )
+        .unwrap();
+        // A reader on its dedicated WAL connection sees the last committed
+        // snapshot while the write transaction is still open.
+        let during = s.stats("cfg").unwrap();
+        assert_eq!(during.queued, 1);
+        assert_eq!(during.uploaded, 0);
+        tx.commit().unwrap();
+        drop(conn);
+
+        let after = s.stats("cfg").unwrap();
+        assert_eq!(after.queued, 0);
+        assert_eq!(after.uploaded, 1);
+        assert_eq!(
+            after.last_success,
+            Some(DateTime::from_timestamp(200, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn recent_activity_orders_within_state_by_updated_at_then_id() {
+        let s = store();
+        for name in ["first.png", "second.png", "third.png"] {
+            s.enqueue(
+                "cfg",
+                &format!("/tmp/{name}"),
+                name,
+                &format!("fp-{name}"),
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        }
+        {
+            let conn = s.write().unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 200 WHERE relative_path = 'first.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 100 WHERE relative_path = 'second.png'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uploads SET updated_at = 200 WHERE relative_path = 'third.png'",
+                [],
+            )
+            .unwrap();
+        }
+        let names: Vec<String> = s
+            .recent_activity(10)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.relative_path)
+            .collect();
+        assert_eq!(names, vec!["third.png", "first.png", "second.png"]);
+    }
+
+    fn query_plan<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(params, |row| row.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn status_queries_use_activity_and_stats_indexes() {
+        let s = store();
+        let conn = s.read().unwrap();
+        let activity_plan = query_plan(&conn, RECENT_ACTIVITY_SQL, params![100_i64]);
+        assert!(
+            activity_plan
+                .iter()
+                .any(|detail| detail.contains("idx_uploads_activity_order")),
+            "activity query did not use ordering index: {activity_plan:?}"
+        );
+        assert!(
+            !activity_plan
+                .iter()
+                .any(|detail| detail.contains("TEMP B-TREE")),
+            "activity query still sorts: {activity_plan:?}"
+        );
+
+        let stats_plan = query_plan(&conn, GROUPED_STATS_SQL, []);
+        assert!(
+            stats_plan
+                .iter()
+                .any(|detail| detail.contains("idx_uploads_stats")),
+            "grouped stats query did not use stats index: {stats_plan:?}"
+        );
+        assert!(
+            stats_plan
+                .iter()
+                .any(|detail| detail.contains("idx_uploads_last_error")),
+            "last-error lookup did not use partial index: {stats_plan:?}"
         );
     }
 }

@@ -33,8 +33,12 @@ fn text_error(err: impl std::fmt::Display) -> String {
 }
 
 #[tauri::command]
-pub fn get_status(service: State<'_, Arc<Service>>) -> Result<AppStatus, String> {
-    service.status().map_err(text_error)
+pub async fn get_status(service: State<'_, Arc<Service>>) -> Result<AppStatus, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.status())
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
 }
 
 #[tauri::command]
@@ -53,23 +57,51 @@ pub async fn get_gallery(
 }
 
 #[tauri::command]
-pub fn open_gallery_file(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
-    service.open_gallery_file(job_id).map_err(text_error)
+pub async fn open_gallery_file(
+    service: State<'_, Arc<Service>>,
+    job_id: i64,
+) -> Result<(), String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.open_gallery_file(job_id))
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
 }
 
 #[tauri::command]
-pub fn reveal_gallery_file(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
-    service.reveal_gallery_file(job_id).map_err(text_error)
+pub async fn reveal_gallery_file(
+    service: State<'_, Arc<Service>>,
+    job_id: i64,
+) -> Result<(), String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.reveal_gallery_file(job_id))
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
 }
 
 #[tauri::command]
-pub fn open_gallery_in_drive(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
-    service.open_gallery_in_drive(job_id).map_err(text_error)
+pub async fn open_gallery_in_drive(
+    service: State<'_, Arc<Service>>,
+    job_id: i64,
+) -> Result<(), String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.open_gallery_in_drive(job_id))
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
 }
 
 #[tauri::command]
-pub fn copy_gallery_link(service: State<'_, Arc<Service>>, job_id: i64) -> Result<(), String> {
-    service.copy_gallery_link(job_id).map_err(text_error)
+pub async fn copy_gallery_link(
+    service: State<'_, Arc<Service>>,
+    job_id: i64,
+) -> Result<(), String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.copy_gallery_link(job_id))
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
 }
 
 #[tauri::command]
