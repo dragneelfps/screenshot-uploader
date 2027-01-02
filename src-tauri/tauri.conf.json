@@ -21,11 +21,16 @@
         "minWidth": 760,
         "minHeight": 520,
         "resizable": true,
-        "visible": false
+        "visible": false,
+        "create": false,
+        "onNewWindow": {
+          "action": "deny"
+        }
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' gallery: http://gallery.localhost https://gallery.localhost; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      "devCsp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' gallery: http://gallery.localhost https://gallery.localhost; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420 ws://localhost:1420 http://127.0.0.1:1420 http://localhost:1420; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {

@@ -312,7 +312,7 @@ async fn write_http_response(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{font-family:system-ui,sans-serif;max-width:36rem;margin:15vh auto;padding:0 1.5rem;color:#17202a}}h1{{font-size:1.4rem}}p{{line-height:1.5}}</style></head><body><h1>{title}</h1><p>{message}</p></body></html>"
     );
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
@@ -515,6 +515,41 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn escapes_html_in_callback_pages() {
+        assert_eq!(
+            html_escape("<script attr=\"'&>\"</script>"),
+            "&lt;script attr=&quot;&#39;&amp;&gt;&quot;&lt;/script&gt;"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_response_sets_security_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            write_http_response(&mut stream, 200, "<Title>", "Body & more")
+                .await
+                .unwrap();
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        server.await.unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("Cache-Control: no-store\r\n"));
+        assert!(response.contains(
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n"
+        ));
+        assert!(response.contains("X-Frame-Options: DENY\r\n"));
+        assert!(response.contains("Referrer-Policy: no-referrer\r\n"));
+        assert!(response.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(response.contains("<h1>&lt;Title&gt;</h1>"));
+        assert!(response.contains("<p>Body &amp; more</p>"));
     }
 
     #[tokio::test]

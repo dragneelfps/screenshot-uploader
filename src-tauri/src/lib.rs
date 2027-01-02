@@ -33,6 +33,32 @@ use crate::commands::{
 use crate::paths::AppPaths;
 use crate::service::Service;
 
+/// Only the bundled app origins may load in the privileged main webview.
+/// Vite's localhost dev server is allowed in debug builds only.
+fn is_allowed_webview_url(url: &url::Url, allow_dev: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "tauri" => host.eq_ignore_ascii_case("localhost") && url.port().is_none(),
+        "http" | "https" => {
+            if host.eq_ignore_ascii_case("tauri.localhost") {
+                url.port().is_none()
+            } else {
+                allow_dev
+                    && url.scheme() == "http"
+                    && (host.eq_ignore_ascii_case("127.0.0.1")
+                        || host.eq_ignore_ascii_case("localhost"))
+                    && url.port() == Some(1420)
+            }
+        }
+        _ => false,
+    }
+}
+
 fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Open Screenshot Uploader", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -86,8 +112,9 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("gallery", |ctx, request, responder| {
             let service = ctx.app_handle().state::<Arc<Service>>().inner().clone();
             let uri = request.uri().clone();
+            let headers = request.headers().clone();
             std::thread::spawn(move || {
-                responder.respond(gallery::asset_response(&service, &uri));
+                responder.respond(gallery::asset_response(&service, &uri, &headers));
             });
         })
         .manage(service.clone())
@@ -125,6 +152,19 @@ pub fn run() {
             quit_app
         ])
         .setup(move |app| {
+            let window_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|config| config.label == "main")
+                .cloned()
+                .expect("main window configuration");
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+                .on_navigation(|url| is_allowed_webview_url(url, cfg!(debug_assertions)))
+                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+                .build()?;
+
             let handle = app.handle().clone();
             match create_tray(&handle) {
                 Ok(()) => app
@@ -177,4 +217,69 @@ pub fn run() {
             tracing::info!("application stopped");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(raw: &str) -> url::Url {
+        url::Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn allows_only_app_origins_for_webview_navigation() {
+        for allowed in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html#/gallery",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+        ] {
+            assert!(
+                is_allowed_webview_url(&url(allowed), false),
+                "URL should be allowed: {allowed}"
+            );
+        }
+        for blocked in [
+            "http://127.0.0.1:1420/",
+            "http://localhost:1420/",
+            "https://evil.example/",
+            "http://tauri.localhost.evil.example/",
+            "tauri://evil.example/",
+            "file:///C:/Windows/System32/drivers/etc/hosts",
+            "javascript:alert(1)",
+            "about:blank",
+            "http://user@tauri.localhost/",
+        ] {
+            assert!(
+                !is_allowed_webview_url(&url(blocked), false),
+                "URL should be blocked in release: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_vite_dev_origin_only_in_debug_builds() {
+        for allowed in [
+            "http://127.0.0.1:1420/",
+            "http://127.0.0.1:1420/index.html#/gallery",
+            "http://localhost:1420/",
+        ] {
+            assert!(
+                is_allowed_webview_url(&url(allowed), true),
+                "dev URL should be allowed: {allowed}"
+            );
+        }
+        for blocked in [
+            "http://127.0.0.1:1421/",
+            "https://127.0.0.1:1420/",
+            "http://127.0.0.1.evil.example:1420/",
+            "https://evil.example/",
+        ] {
+            assert!(
+                !is_allowed_webview_url(&url(blocked), true),
+                "URL should be blocked: {blocked}"
+            );
+        }
+    }
 }

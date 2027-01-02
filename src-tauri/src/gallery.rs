@@ -9,11 +9,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
-use tauri::http::{Response, StatusCode, Uri, header};
+use tauri::http::{HeaderMap, Response, StatusCode, Uri, header};
 
 use crate::files;
 use crate::service::Service;
 
+const APP_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+const DEV_ORIGINS: [&str; 2] = ["http://127.0.0.1:1420", "http://localhost:1420"];
 const THUMB_WIDTH: u32 = 640;
 const THUMB_HEIGHT: u32 = 400;
 const THUMB_CACHE_DIR: &str = "gallery_thumbs";
@@ -29,7 +35,59 @@ pub struct ThumbnailPruneStats {
     pub freed_bytes: u64,
 }
 
-pub fn asset_response(service: &Service, uri: &Uri) -> Response<Vec<u8>> {
+/// Gallery requests are only accepted from the app's own webview origins.
+/// Localhost dev origins are allowed only in debug builds.
+fn is_allowed_gallery_origin(origin: &str, allow_dev: bool) -> bool {
+    APP_ORIGINS
+        .iter()
+        .chain(DEV_ORIGINS.iter().filter(|_| allow_dev))
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+}
+
+fn url_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let mut origin = format!(
+        "{}://{}",
+        url.scheme().to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    );
+    if let Some(port) = url.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
+}
+
+fn request_origin_allowed(headers: &HeaderMap, allow_dev: bool) -> bool {
+    for value in headers.get_all(header::ORIGIN) {
+        let Ok(origin) = value.to_str() else {
+            return false;
+        };
+        if !is_allowed_gallery_origin(origin.trim(), allow_dev) {
+            return false;
+        }
+    }
+    for value in headers.get_all(header::REFERER) {
+        let Ok(referer) = value.to_str() else {
+            return false;
+        };
+        let Some(origin) = url_origin(referer) else {
+            return false;
+        };
+        if !is_allowed_gallery_origin(&origin, allow_dev) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn asset_response(service: &Service, uri: &Uri, headers: &HeaderMap) -> Response<Vec<u8>> {
+    if !request_origin_allowed(headers, cfg!(debug_assertions)) {
+        return text_error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
     let Some(id) = uri
         .path()
         .trim_matches('/')
@@ -71,7 +129,7 @@ fn image_response(bytes: Vec<u8>, content_type: &'static str) -> Response<Vec<u8
         // keeps copies out of the browser cache; thumbnails have their own cache.
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-content-type-options", "nosniff")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("referrer-policy", "no-referrer")
         .body(bytes)
         .unwrap_or_else(|_| text_error(StatusCode::INTERNAL_SERVER_ERROR, "response error"))
 }
@@ -284,6 +342,9 @@ fn text_error(status: StatusCode, message: &'static str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
         .body(message.as_bytes().to_vec())
         .expect("build gallery error response")
 }
@@ -357,7 +418,7 @@ mod tests {
         let uri = format!("http://gallery.localhost/{job_id}?thumb=1")
             .parse::<Uri>()
             .unwrap();
-        let response = asset_response(&service, &uri);
+        let response = asset_response(&service, &uri, &HeaderMap::new());
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -372,17 +433,20 @@ mod tests {
             "nosniff"
         );
         assert_eq!(
+            response.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        assert!(
             response
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .unwrap(),
-            "*"
+                .is_none()
         );
         assert_eq!(response.body(), &first);
         let full_uri = format!("http://gallery.localhost/{job_id}")
             .parse::<Uri>()
             .unwrap();
-        let full_response = asset_response(&service, &full_uri);
+        let full_response = asset_response(&service, &full_uri, &HeaderMap::new());
         assert_eq!(
             full_response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
@@ -392,6 +456,114 @@ mod tests {
         let decoded = image::load_from_memory(&first).unwrap();
         assert!(decoded.width() <= THUMB_WIDTH);
         assert!(decoded.height() <= THUMB_HEIGHT);
+    }
+
+    #[test]
+    fn gallery_requests_validate_origin_and_referer() {
+        let dir = tempdir().unwrap();
+        let service = Service::new(
+            AppPaths::from_roots(dir.path().join("config"), dir.path().join("data")).unwrap(),
+        )
+        .unwrap();
+        let source = dir.path().join("shot.png");
+        image::RgbImage::from_pixel(64, 48, image::Rgb([10, 20, 30]))
+            .save(&source)
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                source.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job_id = service.uploads.gallery_records(1).unwrap()[0].id;
+        let uri = format!("http://gallery.localhost/{job_id}?thumb=1")
+            .parse::<Uri>()
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "http://tauri.localhost".parse().unwrap());
+        let response = asset_response(&service, &uri, &headers);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "tauri://localhost".parse().unwrap());
+        assert_eq!(
+            asset_response(&service, &uri, &headers).status(),
+            StatusCode::OK
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::REFERER,
+            format!("tauri://localhost/index.html?job={job_id}")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            asset_response(&service, &uri, &headers).status(),
+            StatusCode::OK
+        );
+
+        for origin in [
+            "https://evil.example",
+            "null",
+            "http://tauri.localhost.evil.example",
+            "http://127.0.0.1:9999",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            let response = asset_response(&service, &uri, &headers);
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "origin {origin}");
+            assert!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none()
+            );
+            assert_eq!(
+                response.headers().get("referrer-policy").unwrap(),
+                "no-referrer"
+            );
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::REFERER,
+            "https://evil.example/page".parse().unwrap(),
+        );
+        assert_eq!(
+            asset_response(&service, &uri, &headers).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "http://tauri.localhost".parse().unwrap());
+        headers.insert(header::REFERER, "https://evil.example/".parse().unwrap());
+        assert_eq!(
+            asset_response(&service, &uri, &headers).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        assert!(is_allowed_gallery_origin("http://127.0.0.1:1420", true));
+        assert!(!is_allowed_gallery_origin("http://127.0.0.1:1420", false));
+        assert!(is_allowed_gallery_origin("tauri://localhost", false));
+        assert!(!is_allowed_gallery_origin("https://evil.example", true));
     }
 
     #[test]
