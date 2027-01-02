@@ -96,6 +96,32 @@ pub struct GalleryMetadataUpdate {
     pub file_size: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScanUpdate {
+    pub local_path: String,
+    pub relative_path: String,
+    pub fingerprint: String,
+    pub md5: String,
+    pub fingerprint_size: Option<i64>,
+    pub fingerprint_modified_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSnapshotRow {
+    pub fingerprint_size: Option<i64>,
+    pub fingerprint_modified_ns: Option<i64>,
+    pub state: String,
+}
+
+impl ScanSnapshotRow {
+    pub fn is_unchanged(&self, size: i64, modified_ns: Option<i64>) -> bool {
+        self.state != STATE_CANCELED
+            && self.fingerprint_size == Some(size)
+            && self.fingerprint_modified_ns.is_some()
+            && self.fingerprint_modified_ns == modified_ns
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
@@ -105,6 +131,113 @@ pub struct AccountRecord {
     pub auth_status: String,
     pub storage_limit: Option<u64>,
     pub storage_usage: Option<u64>,
+}
+
+const UPSERT_UPLOAD_SQL: &str = r#"
+    INSERT INTO uploads(
+        config_id, local_path, relative_path, fingerprint, md5, state,
+        account_id, remote_root, fingerprint_size, fingerprint_modified_ns,
+        created_at, updated_at
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?12, ?13, ?9, ?10)
+    ON CONFLICT(config_id, relative_path) DO UPDATE SET
+        local_path = excluded.local_path,
+        fingerprint = excluded.fingerprint,
+        md5 = excluded.md5,
+        account_id = excluded.account_id,
+        remote_root = excluded.remote_root,
+        fingerprint_size = excluded.fingerprint_size,
+        fingerprint_modified_ns = excluded.fingerprint_modified_ns,
+        state = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.state
+            ELSE ?11
+        END,
+        attempts = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.attempts
+            ELSE 0
+        END,
+        next_attempt_at = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.next_attempt_at
+            ELSE 0
+        END,
+        last_error = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.last_error
+            ELSE ''
+        END,
+        pregenerated_id = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.pregenerated_id
+            ELSE ''
+        END,
+        session_uri = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_uri
+            ELSE ''
+        END,
+        session_size = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_size
+            ELSE 0
+        END,
+        session_remote_id = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_remote_id
+            ELSE ''
+        END,
+        history_hidden = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.history_hidden
+            ELSE 0
+        END,
+        width = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.width
+            ELSE NULL
+        END,
+        height = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.height
+            ELSE NULL
+        END,
+        image_created_at = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.image_created_at
+            ELSE NULL
+        END,
+        file_modified_at = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.file_modified_at
+            ELSE NULL
+        END,
+        file_size = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.file_size
+            ELSE NULL
+        END,
+        updated_at = CASE
+            WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.updated_at
+            ELSE excluded.updated_at
+        END
+    WHERE uploads.fingerprint <> excluded.fingerprint
+        OR uploads.local_path <> excluded.local_path
+        OR uploads.state = 'canceled'
+        OR uploads.fingerprint_size IS NOT excluded.fingerprint_size
+        OR uploads.fingerprint_modified_ns IS NOT excluded.fingerprint_modified_ns
+    "#;
+
+#[allow(clippy::too_many_arguments)]
+fn execute_upsert(
+    stmt: &mut rusqlite::Statement<'_>,
+    config_id: &str,
+    account_id: &str,
+    remote_root: &str,
+    update: &ScanUpdate,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    stmt.execute(params![
+        config_id,
+        &update.local_path,
+        &update.relative_path,
+        &update.fingerprint,
+        &update.md5,
+        STATE_QUEUED,
+        account_id,
+        remote_root,
+        now,
+        now,
+        STATE_QUEUED,
+        update.fingerprint_size,
+        update.fingerprint_modified_ns,
+    ])
 }
 
 pub struct UploadStore {
@@ -150,6 +283,8 @@ impl UploadStore {
                 image_created_at INTEGER,
                 file_modified_at INTEGER,
                 file_size INTEGER,
+                fingerprint_size INTEGER,
+                fingerprint_modified_ns INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 UNIQUE(config_id, relative_path)
@@ -200,6 +335,8 @@ impl UploadStore {
             "ALTER TABLE uploads ADD COLUMN image_created_at INTEGER",
             "ALTER TABLE uploads ADD COLUMN file_modified_at INTEGER",
             "ALTER TABLE uploads ADD COLUMN file_size INTEGER",
+            "ALTER TABLE uploads ADD COLUMN fingerprint_size INTEGER",
+            "ALTER TABLE uploads ADD COLUMN fingerprint_modified_ns INTEGER",
         ] {
             let _ = conn.execute(statement, []);
         }
@@ -365,8 +502,9 @@ impl UploadStore {
         Ok(())
     }
 
-    /// Records a discovered file. Unchanged content is a no-op; changed content
-    /// replaces completed state while retaining the remote file identity.
+    /// Records a discovered file without fingerprint metadata. Used by tests;
+    /// hashed production paths use `enqueue_with_fingerprint` or scan batching.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         &self,
@@ -378,100 +516,116 @@ impl UploadStore {
         account_id: &str,
         remote_root: &str,
     ) -> Result<()> {
+        self.enqueue_update(
+            config_id,
+            account_id,
+            remote_root,
+            &ScanUpdate {
+                local_path: local_path.to_owned(),
+                relative_path: relative_path.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+                md5: md5.to_owned(),
+                fingerprint_size: None,
+                fingerprint_modified_ns: None,
+            },
+        )
+    }
+
+    /// Records a hashed file together with the size and mtime of the bytes that
+    /// were fingerprinted so later reconciliation scans can skip unchanged rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_with_fingerprint(
+        &self,
+        config_id: &str,
+        local_path: &str,
+        relative_path: &str,
+        fingerprint: &str,
+        md5: &str,
+        account_id: &str,
+        remote_root: &str,
+        fingerprint_size: i64,
+        fingerprint_modified_ns: Option<i64>,
+    ) -> Result<()> {
+        self.enqueue_update(
+            config_id,
+            account_id,
+            remote_root,
+            &ScanUpdate {
+                local_path: local_path.to_owned(),
+                relative_path: relative_path.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+                md5: md5.to_owned(),
+                fingerprint_size: Some(fingerprint_size),
+                fingerprint_modified_ns,
+            },
+        )
+    }
+
+    fn enqueue_update(
+        &self,
+        config_id: &str,
+        account_id: &str,
+        remote_root: &str,
+        update: &ScanUpdate,
+    ) -> Result<()> {
         let now = Utc::now().timestamp();
         let conn = self.lock()?;
-        conn.execute(
-            r#"
-            INSERT INTO uploads(
-                config_id, local_path, relative_path, fingerprint, md5, state,
-                account_id, remote_root, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT(config_id, relative_path) DO UPDATE SET
-                local_path = excluded.local_path,
-                fingerprint = excluded.fingerprint,
-                md5 = excluded.md5,
-                account_id = excluded.account_id,
-                remote_root = excluded.remote_root,
-                state = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.state
-                    ELSE ?11
-                END,
-                attempts = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.attempts
-                    ELSE 0
-                END,
-                next_attempt_at = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.next_attempt_at
-                    ELSE 0
-                END,
-                last_error = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.last_error
-                    ELSE ''
-                END,
-                pregenerated_id = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.pregenerated_id
-                    ELSE ''
-                END,
-                session_uri = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_uri
-                    ELSE ''
-                END,
-                session_size = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_size
-                    ELSE 0
-                END,
-                session_remote_id = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_remote_id
-                    ELSE ''
-                END,
-                history_hidden = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.history_hidden
-                    ELSE 0
-                END,
-                width = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.width
-                    ELSE NULL
-                END,
-                height = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.height
-                    ELSE NULL
-                END,
-                image_created_at = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.image_created_at
-                    ELSE NULL
-                END,
-                file_modified_at = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.file_modified_at
-                    ELSE NULL
-                END,
-                file_size = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.file_size
-                    ELSE NULL
-                END,
-                updated_at = CASE
-                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.updated_at
-                    ELSE excluded.updated_at
-                END
-            WHERE uploads.fingerprint <> excluded.fingerprint
-                OR uploads.local_path <> excluded.local_path
-                OR uploads.state = 'canceled'
-            "#,
-            params![
-                config_id,
-                local_path,
-                relative_path,
-                fingerprint,
-                md5,
-                STATE_QUEUED,
-                account_id,
-                remote_root,
-                now,
-                now,
-                STATE_QUEUED
-            ],
-        )
-        .context("upsert upload job")?;
+        let mut stmt = conn.prepare_cached(UPSERT_UPLOAD_SQL)?;
+        execute_upsert(&mut stmt, config_id, account_id, remote_root, update, now)
+            .context("upsert upload job")?;
         Ok(())
+    }
+
+    /// Applies all changed-file updates discovered by a scan in one transaction.
+    pub fn apply_scan_updates(
+        &self,
+        config_id: &str,
+        account_id: &str,
+        remote_root: &str,
+        updates: &[ScanUpdate],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_UPLOAD_SQL)?;
+            for update in updates {
+                execute_upsert(&mut stmt, config_id, account_id, remote_root, update, now)
+                    .context("upsert upload job")?;
+            }
+        }
+        tx.commit().context("commit scan updates")?;
+        Ok(())
+    }
+
+    /// Reads the stored fingerprint metadata and state for every file tracked
+    /// under one configuration so scans can skip unchanged files without
+    /// per-file database queries.
+    pub fn load_scan_snapshot(&self, config_id: &str) -> Result<HashMap<String, ScanSnapshotRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT relative_path, fingerprint_size, fingerprint_modified_ns, state \
+             FROM uploads WHERE config_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![config_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ScanSnapshotRow {
+                    fingerprint_size: row.get(1)?,
+                    fingerprint_modified_ns: row.get(2)?,
+                    state: row.get(3)?,
+                },
+            ))
+        })?;
+        let mut snapshot = HashMap::new();
+        for row in rows {
+            let (relative_path, entry) = row?;
+            snapshot.insert(relative_path, entry);
+        }
+        Ok(snapshot)
     }
 
     pub fn claim_next(
@@ -1544,6 +1698,119 @@ mod tests {
                 record.relative_path == "uploaded.jpg" && record.state == "queued"
             })
         );
+    }
+
+    #[test]
+    fn batched_scan_updates_record_metadata_and_reset_changed_gallery() {
+        let s = store();
+        s.enqueue(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp-a",
+            "md5-a",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&job, "remote-a").unwrap();
+        s.update_gallery_metadata(&[GalleryMetadataUpdate {
+            id: job.id,
+            fingerprint: "fp-a".into(),
+            width: Some(100),
+            height: Some(50),
+            image_created_at: 123,
+            file_modified_at: Some(456),
+            file_size: 789,
+        }])
+        .unwrap();
+
+        s.enqueue(
+            "cfg",
+            "/tmp/b.png",
+            "b.png",
+            "fp-b",
+            "md5-b",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        let canceled = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&canceled, "missing").unwrap();
+
+        s.apply_scan_updates(
+            "cfg",
+            "account",
+            "Screenshots",
+            &[
+                ScanUpdate {
+                    local_path: "/tmp/a.png".into(),
+                    relative_path: "a.png".into(),
+                    fingerprint: "fp-a-v2".into(),
+                    md5: "md5-a-v2".into(),
+                    fingerprint_size: Some(200),
+                    fingerprint_modified_ns: Some(111),
+                },
+                ScanUpdate {
+                    local_path: "/tmp/b.png".into(),
+                    relative_path: "b.png".into(),
+                    fingerprint: "fp-b".into(),
+                    md5: "md5-b".into(),
+                    fingerprint_size: Some(300),
+                    fingerprint_modified_ns: Some(222),
+                },
+            ],
+        )
+        .unwrap();
+
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        assert_eq!(snapshot.len(), 2);
+        let a = &snapshot["a.png"];
+        assert_eq!(a.fingerprint_size, Some(200));
+        assert_eq!(a.fingerprint_modified_ns, Some(111));
+        assert_eq!(a.state, "queued");
+        let b = &snapshot["b.png"];
+        assert_eq!(b.fingerprint_size, Some(300));
+        assert_eq!(b.fingerprint_modified_ns, Some(222));
+        assert_eq!(b.state, "queued");
+
+        let gallery = s.gallery_records(10).unwrap();
+        let a = gallery
+            .iter()
+            .find(|record| record.relative_path == "a.png")
+            .unwrap();
+        assert_eq!(a.width, None);
+        assert_eq!(a.height, None);
+        assert!(a.image_created_at.is_none());
+        assert!(a.file_modified_at.is_none());
+        assert!(a.file_size.is_none());
+        assert_eq!(a.remote_file_id, "remote-a");
+    }
+
+    #[test]
+    fn enqueue_with_fingerprint_records_scan_metadata() {
+        let s = store();
+        s.enqueue_with_fingerprint(
+            "cfg",
+            "/tmp/a.png",
+            "a.png",
+            "fp",
+            "md5",
+            "account",
+            "Screenshots",
+            512,
+            Some(123_456_789),
+        )
+        .unwrap();
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        let entry = &snapshot["a.png"];
+        assert_eq!(entry.fingerprint_size, Some(512));
+        assert_eq!(entry.fingerprint_modified_ns, Some(123_456_789));
+        assert!(entry.is_unchanged(512, Some(123_456_789)));
+        assert!(!entry.is_unchanged(512, Some(123_456_790)));
+        assert!(!entry.is_unchanged(513, Some(123_456_789)));
+        assert!(!entry.is_unchanged(512, None));
     }
 
     #[test]

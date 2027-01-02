@@ -20,7 +20,7 @@ use crate::files::{self, FileFilter};
 use crate::nvidia;
 use crate::oauth_config;
 use crate::steam::{self, GameNameResolver};
-use crate::store::{Job, UploadStore};
+use crate::store::{Job, ScanUpdate, UploadStore};
 
 const WORKER_COUNT: usize = 3;
 const DEBOUNCE: Duration = Duration::from_millis(800);
@@ -518,8 +518,9 @@ fn scan_once(
 ) -> Result<usize> {
     let filter = FileFilter::new(config);
     let baseline = store.load_baseline(&config.id).unwrap_or_default();
+    let snapshot = store.load_scan_snapshot(&config.id).unwrap_or_default();
     let stop = AtomicBool::new(false);
-    let mut count = 0usize;
+    let mut updates: Vec<ScanUpdate> = Vec::new();
     let result = files::walk_files(
         Path::new(&config.local_root),
         &filter,
@@ -529,10 +530,11 @@ fn scan_once(
                 stop.store(true, Ordering::Relaxed);
                 return;
             }
+            let metadata = fs::metadata(&path).ok();
             if let Some((baseline_size, baseline_modified)) = baseline.get(&rel) {
-                if let Ok(metadata) = fs::metadata(&path)
+                if let Some(metadata) = &metadata
                     && metadata.len() as i64 == *baseline_size
-                    && files::modified_ms(&metadata) == Some(*baseline_modified)
+                    && files::modified_ms(metadata) == Some(*baseline_modified)
                 {
                     return;
                 }
@@ -540,26 +542,23 @@ fn scan_once(
                     tracing::warn!(path = %rel, error = %err, "release file baseline");
                 }
             }
+            if let Some(metadata) = &metadata
+                && snapshot.get(&rel).is_some_and(|row| {
+                    row.is_unchanged(metadata.len() as i64, files::modified_ns(metadata))
+                })
+            {
+                return;
+            }
             match files::fingerprint_if_stable(&path, Duration::from_secs(2)) {
                 Ok(Some(hashes)) => {
-                    if let Err(err) = store.enqueue(
-                        &config.id,
-                        &path.to_string_lossy(),
-                        &rel,
-                        &hashes.sha256,
-                        &hashes.md5,
-                        config.account_id.as_deref().unwrap_or(""),
-                        &config.remote_root,
-                    ) {
-                        tracing::warn!(path = %rel, error = %err, "queue discovered file");
-                        shared.set_error(
-                            &config.id,
-                            format!("Could not queue a discovered file: {err}"),
-                        );
-                        return;
-                    }
-                    count += 1;
-                    shared.wake.notify_one();
+                    updates.push(ScanUpdate {
+                        local_path: path.to_string_lossy().into_owned(),
+                        relative_path: rel,
+                        fingerprint: hashes.sha256,
+                        md5: hashes.md5,
+                        fingerprint_size: Some(hashes.size),
+                        fingerprint_modified_ns: hashes.modified_ns,
+                    });
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -571,6 +570,30 @@ fn scan_once(
             }
         },
     );
+    let mut count = updates.len();
+    if !updates.is_empty() {
+        match store.apply_scan_updates(
+            &config.id,
+            config.account_id.as_deref().unwrap_or(""),
+            &config.remote_root,
+            &updates,
+        ) {
+            Ok(()) => shared.wake.notify_one(),
+            Err(err) => {
+                count = 0;
+                tracing::warn!(
+                    config = %config.id,
+                    files = updates.len(),
+                    error = %err,
+                    "queue discovered files"
+                );
+                shared.set_error(
+                    &config.id,
+                    format!("Could not queue a discovered file: {err}"),
+                );
+            }
+        }
+    }
     if result.is_ok() {
         tracing::debug!(config = %config.id, files = count, "reconciliation scan complete");
     }
@@ -768,7 +791,7 @@ async fn verify_and_enqueue(
     if let Err(err) = store.remove_baseline(&config.id, &relative) {
         tracing::warn!(path = %relative, error = %err, "release file baseline");
     }
-    if let Err(err) = store.enqueue(
+    if let Err(err) = store.enqueue_with_fingerprint(
         &config.id,
         &path.to_string_lossy(),
         &relative,
@@ -776,6 +799,8 @@ async fn verify_and_enqueue(
         &hashes.md5,
         config.account_id.as_deref().unwrap_or(""),
         &config.remote_root,
+        third.len() as i64,
+        files::modified_ns(&third),
     ) {
         tracing::warn!(path = %relative, error = %err, "queue changed file");
         shared.set_error(
@@ -1269,6 +1294,143 @@ mod tests {
         assert!(store.load_baseline("cfg").unwrap().is_empty());
     }
 
+    fn scan_test_config(root: &Path) -> Config {
+        let now = Utc::now();
+        Config {
+            id: "cfg".into(),
+            name: "Test".into(),
+            local_root: root.to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: true,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: None,
+            include_existing: false,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        }
+    }
+
+    fn set_modified(path: &Path, modified: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    #[test]
+    fn scan_skips_unchanged_files_and_updates_changed_metadata() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = UploadStore::open(state.path().join("uploads.db")).unwrap();
+        let file = root.path().join("shot.png");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        std::fs::write(&file, b"original").unwrap();
+        set_modified(&file, old);
+
+        let config = scan_test_config(root.path());
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        assert_eq!(store.stats("cfg").unwrap().queued, 1);
+        let job = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        store.mark_success(&job, "remote").unwrap();
+        let first_metadata = fs::metadata(&file).unwrap();
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        let row = &snapshot["shot.png"];
+        assert_eq!(row.fingerprint_size, Some(first_metadata.len() as i64));
+        assert_eq!(
+            row.fingerprint_modified_ns,
+            files::modified_ns(&first_metadata)
+        );
+        let updated_at_before = store.recent_activity(10).unwrap()[0].updated_at;
+
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+        let stats = store.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 1);
+        assert_eq!(stats.queued, 0);
+        assert_eq!(
+            store.recent_activity(10).unwrap()[0].updated_at,
+            updated_at_before
+        );
+        assert_eq!(store.load_scan_snapshot("cfg").unwrap(), snapshot);
+
+        // Same fingerprint with new mtime is rehashed, records metadata, and
+        // keeps the completed upload state.
+        set_modified(&file, old + Duration::from_secs(1));
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let stats = store.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 1);
+        assert_eq!(stats.queued, 0);
+        let touched_metadata = fs::metadata(&file).unwrap();
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        let row = &snapshot["shot.png"];
+        assert_eq!(row.fingerprint_size, Some(touched_metadata.len() as i64));
+        assert_eq!(
+            row.fingerprint_modified_ns,
+            files::modified_ns(&touched_metadata)
+        );
+
+        // Changed content is rehashed, re-queued, and stored with new metadata.
+        std::fs::write(&file, b"changed content").unwrap();
+        set_modified(&file, old + Duration::from_secs(2));
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let stats = store.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.queued, 1);
+        let changed_metadata = fs::metadata(&file).unwrap();
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        let row = &snapshot["shot.png"];
+        assert_eq!(row.fingerprint_size, Some(changed_metadata.len() as i64));
+        assert_eq!(
+            row.fingerprint_modified_ns,
+            files::modified_ns(&changed_metadata)
+        );
+        assert_eq!(row.state, "queued");
+    }
+
+    #[test]
+    fn scan_rescans_canceled_rows_even_when_metadata_matches() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = UploadStore::open(state.path().join("uploads.db")).unwrap();
+        let file = root.path().join("shot.png");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        std::fs::write(&file, b"original").unwrap();
+        set_modified(&file, old);
+
+        let config = scan_test_config(root.path());
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let job = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        store.mark_canceled(&job, "missing").unwrap();
+        assert_eq!(store.stats("cfg").unwrap().canceled, 1);
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        assert_eq!(snapshot["shot.png"].state, "canceled");
+
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let stats = store.stats("cfg").unwrap();
+        assert_eq!(stats.queued, 1);
+        assert_eq!(stats.canceled, 0);
+        assert_eq!(
+            store.load_scan_snapshot("cfg").unwrap()["shot.png"].state,
+            "queued"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reload_does_not_requeue_inflight_uploads() {
         let root = tempdir().unwrap();
@@ -1360,7 +1522,7 @@ mod tests {
             integration: None,
         };
         engine
-            .reload(&[config], &GoogleOAuth::default())
+            .reload(std::slice::from_ref(&config), &GoogleOAuth::default())
             .await
             .unwrap();
 
@@ -1387,8 +1549,17 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        engine.shutdown().await;
         assert!(queued, "new nested image was not queued by the watcher");
+        let metadata = fs::metadata(&image).unwrap();
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        let row = &snapshot["one/two/three/screenshot.png"];
+        assert_eq!(row.fingerprint_size, Some(metadata.len() as i64));
+        assert_eq!(row.fingerprint_modified_ns, files::modified_ns(&metadata));
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+        assert_eq!(store.stats("cfg").unwrap().queued, 1);
+        engine.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

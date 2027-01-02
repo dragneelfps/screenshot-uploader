@@ -117,6 +117,15 @@ pub fn modified_ms(metadata: &fs::Metadata) -> Option<i64> {
         .map(|duration| duration.as_millis() as i64)
 }
 
+pub fn modified_ns(metadata: &fs::Metadata) -> Option<i64> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
+}
+
 pub fn clean_path(path: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -303,10 +312,18 @@ pub fn hash_file(path: &Path) -> Result<FileHashes> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StableFingerprint {
+    pub sha256: String,
+    pub md5: String,
+    pub size: i64,
+    pub modified_ns: Option<i64>,
+}
+
 /// Hashes only files that have had time to settle and whose size and mtime do
 /// not change during the read. Reconciliation scans use this to avoid racing
 /// active writers; the watcher handles recent files with its own stability check.
-pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<FileHashes>> {
+pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<StableFingerprint>> {
     let before = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !before.is_file() {
         return Ok(None);
@@ -322,7 +339,12 @@ pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<Fi
     if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
         return Ok(None);
     }
-    Ok(Some(fingerprint))
+    Ok(Some(StableFingerprint {
+        sha256: fingerprint.sha256,
+        md5: fingerprint.md5,
+        size: after.len() as i64,
+        modified_ns: modified_ns(&after),
+    }))
 }
 
 /// Recursively visits accepted files without following symlinks. Errors below
