@@ -1,6 +1,4 @@
 param(
-    [string]$ClientID = $env:SU_GOOGLE_CLIENT_ID,
-    [string]$ClientSecret = $env:SU_GOOGLE_CLIENT_SECRET,
     [string]$Output = "build/screenshot-uploader.exe",
     [string]$InstallerOutput = "build/Screenshot-Uploader-Setup.exe",
     [switch]$PortableOnly
@@ -8,8 +6,51 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-if ([string]::IsNullOrWhiteSpace($ClientID) -or [string]::IsNullOrWhiteSpace($ClientSecret)) {
-    throw "Set SU_GOOGLE_CLIENT_ID and SU_GOOGLE_CLIENT_SECRET in the environment before building a distributable app."
+$root = Split-Path -Parent $PSScriptRoot
+
+function Read-DotEnvFile([string]$path) {
+    $values = @{}
+    $lineNumber = 0
+    foreach ($rawLine in Get-Content -LiteralPath $path -ErrorAction Stop) {
+        $lineNumber++
+        $line = $rawLine.Trim()
+        if (-not $line -or $line.StartsWith("#")) { continue }
+        if ($line.StartsWith("export ")) { $line = $line.Substring(7).TrimStart() }
+        $separator = $line.IndexOf("=")
+        if ($separator -lt 1) {
+            throw "Invalid line $lineNumber in .env: expected KEY=VALUE."
+        }
+        $key = $line.Substring(0, $separator).Trim()
+        if ($key -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+            throw "Invalid key on line $lineNumber in .env: expected KEY=VALUE."
+        }
+        $value = $line.Substring($separator + 1).Trim()
+        if ($value.StartsWith('"') -or $value.StartsWith("'")) {
+            $quote = [string]$value[0]
+            $end = $value.IndexOf($quote, 1)
+            if ($end -lt 0) {
+                throw "Unterminated quoted value on line $lineNumber in .env."
+            }
+            $remainder = $value.Substring($end + 1).Trim()
+            if ($remainder -and -not $remainder.StartsWith("#")) {
+                throw "Unexpected text after quoted value on line $lineNumber in .env."
+            }
+            $value = $value.Substring(1, $end - 1)
+        } else {
+            $value = [regex]::Replace($value, '\s+#.*$', "").TrimEnd()
+        }
+        $values[$key] = $value
+    }
+    return $values
+}
+
+function Get-BuildSetting([string]$name, [hashtable]$dotEnv) {
+    $value = [Environment]::GetEnvironmentVariable($name, "Process")
+    if ([string]::IsNullOrWhiteSpace($value) -and $dotEnv.ContainsKey($name)) {
+        $value = $dotEnv[$name]
+    }
+    if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+    return $value
 }
 
 function Get-ShortPath([string]$value) {
@@ -25,9 +66,26 @@ function Get-ShortPath([string]$value) {
     }
 }
 
-$root = Split-Path -Parent $PSScriptRoot
-$previousCFlags = $env:CFLAGS
-$previousCxxFlags = $env:CXXFLAGS
+$envNames = @("CFLAGS", "CXXFLAGS", "SU_GOOGLE_CLIENT_ID", "SU_GOOGLE_CLIENT_SECRET")
+$previousEnv = @{}
+foreach ($name in $envNames) {
+    $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+}
+
+$dotEnvPath = Join-Path $root ".env"
+$dotEnv = @{}
+if (Test-Path -LiteralPath $dotEnvPath -PathType Leaf) {
+    $dotEnv = Read-DotEnvFile $dotEnvPath
+}
+
+$clientId = Get-BuildSetting "SU_GOOGLE_CLIENT_ID" $dotEnv
+$clientSecret = Get-BuildSetting "SU_GOOGLE_CLIENT_SECRET" $dotEnv
+if ([string]::IsNullOrWhiteSpace($clientId) -or [string]::IsNullOrWhiteSpace($clientSecret)) {
+    throw "Missing SU_GOOGLE_CLIENT_ID or SU_GOOGLE_CLIENT_SECRET. Set them in the environment or create a gitignored .env file at the repository root (see .env.example). Never pass secrets as command-line arguments."
+}
+
+$previousCFlags = $previousEnv["CFLAGS"]
+$previousCxxFlags = $previousEnv["CXXFLAGS"]
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
 $cargoHomeShort = Get-ShortPath $cargoHome
@@ -41,8 +99,6 @@ $trimPaths = @(
     $env:USERPROFILE, $profileShort
 ) | Select-Object -Unique
 $trimFlags = ($trimPaths | ForEach-Object { "/d1trimfile:$_" }) -join " "
-$env:CFLAGS = (@($previousCFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
-$env:CXXFLAGS = (@($previousCxxFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
 
 function Resolve-OutputPath([string]$value, [string]$base) {
     if ([System.IO.Path]::IsPathRooted($value)) { return $value }
@@ -68,6 +124,11 @@ function Reset-NativeBuildCache {
 
 Push-Location $root
 try {
+    $env:SU_GOOGLE_CLIENT_ID = $clientId
+    $env:SU_GOOGLE_CLIENT_SECRET = $clientSecret
+    $env:CFLAGS = (@($previousCFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
+    $env:CXXFLAGS = (@($previousCxxFlags) + @($trimFlags) | Where-Object { $_ }) -join " "
+
     if (-not (Test-Path "node_modules")) {
         Write-Host "Installing frontend dependencies..."
         npm.cmd ci
@@ -77,9 +138,6 @@ try {
     Write-Host "Building Svelte frontend..."
     npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
-
-    $env:SU_GOOGLE_CLIENT_ID = $ClientID
-    $env:SU_GOOGLE_CLIENT_SECRET = $ClientSecret
 
     if (-not $PortableOnly -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
         foreach ($nsisDir in @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS", "$env:LOCALAPPDATA\Programs\NSIS")) {
@@ -127,11 +185,8 @@ try {
         Write-Host "Windows installer complete: $installerPath"
     }
 } finally {
-    foreach ($name in @("CFLAGS", "CXXFLAGS")) {
-        $previous = switch ($name) {
-            "CFLAGS" { $previousCFlags }
-            "CXXFLAGS" { $previousCxxFlags }
-        }
+    foreach ($name in $envNames) {
+        $previous = $previousEnv[$name]
         if ($null -eq $previous) {
             Remove-Item "Env:$name" -ErrorAction SilentlyContinue
         } else {

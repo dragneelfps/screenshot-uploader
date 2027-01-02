@@ -1,10 +1,65 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${SU_GOOGLE_CLIENT_ID:?Set SU_GOOGLE_CLIENT_ID before building a distributable app}"
-: "${SU_GOOGLE_CLIENT_SECRET:?Set SU_GOOGLE_CLIENT_SECRET before building a distributable app}"
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+env_file="$root/.env"
+if [[ -f "$env_file" ]]; then
+    line_number=0
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        line_number=$((line_number + 1))
+        line="${raw_line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ "$line" == export[[:space:]]* ]]; then
+            line="${line#export}"
+            line="${line#"${line%%[![:space:]]*}"}"
+        fi
+        if [[ "$line" != *=* ]]; then
+            echo "Invalid line $line_number in .env: expected KEY=VALUE." >&2
+            exit 1
+        fi
+        key="${line%%=*}"
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            echo "Invalid key on line $line_number in .env: expected KEY=VALUE." >&2
+            exit 1
+        fi
+        value="${line#*=}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [[ "$value" == \"* || "$value" == \'* ]]; then
+            quote="${value:0:1}"
+            rest="${value:1}"
+            if [[ "$rest" != *"$quote"* ]]; then
+                echo "Unterminated quoted value on line $line_number in .env." >&2
+                exit 1
+            fi
+            value="${rest%%"$quote"*}"
+            after="${rest#*"$quote"}"
+            after="${after#"${after%%[![:space:]]*}"}"
+            if [[ -n "$after" && "$after" != \#* ]]; then
+                echo "Unexpected text after quoted value on line $line_number in .env." >&2
+                exit 1
+            fi
+        else
+            value="${value%%[[:space:]]#*}"
+            value="${value%"${value##*[![:space:]]}"}"
+        fi
+        if [[ "$key" == "SU_GOOGLE_CLIENT_ID" || "$key" == "SU_GOOGLE_CLIENT_SECRET" ]]; then
+            if [[ -z "${!key:-}" ]]; then
+                export "$key=$value"
+            fi
+        fi
+    done < "$env_file"
+fi
+
+missing_message="Set SU_GOOGLE_CLIENT_ID and SU_GOOGLE_CLIENT_SECRET in the environment or add KEY=VALUE lines to the gitignored .env file at the repository root (see .env.example). Never pass secrets as command-line arguments."
+: "${SU_GOOGLE_CLIENT_ID:?$missing_message}"
+: "${SU_GOOGLE_CLIENT_SECRET:?$missing_message}"
+
 output="${OUTPUT:-build/screenshot-uploader}"
 if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]]; then
     output="${OUTPUT:-build/screenshot-uploader.exe}"

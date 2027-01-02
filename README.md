@@ -37,13 +37,35 @@ End users need a Google account. Distributors need one Google Cloud OAuth client
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Google Drive API**.
 2. Configure the OAuth consent screen (add test users while in testing mode).
 3. Create an **OAuth client ID** of type **Desktop app**.
-4. Build with `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` set.
+4. Provide the OAuth client credentials without putting secrets in shell history. Copy `.env.example` to a gitignored `.env` in the repository root and replace the placeholders:
+
+   ```dotenv
+   SU_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+   SU_GOOGLE_CLIENT_SECRET=your-client-secret
+   ```
+
+   Both build scripts load `.env` when the variables are not already set in the environment (environment variables take precedence). The scripts do not accept secrets as command-line arguments. Never commit `.env` or paste real credentials into commands; `.env` is gitignored.
+
+Windows:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+macOS/Linux:
+
+```bash
+bash scripts/build.sh
+```
+
+To use session-scoped environment variables instead of `.env`, enter the secret at a prompt so it is not echoed or saved in shell history:
 
 Windows:
 
 ```powershell
 $env:SU_GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
-$env:SU_GOOGLE_CLIENT_SECRET = "your-client-secret"
+$secure = Read-Host "Google OAuth client secret" -AsSecureString
+$env:SU_GOOGLE_CLIENT_SECRET = ([System.Net.NetworkCredential]::new("", $secure)).Password
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
@@ -51,9 +73,12 @@ macOS/Linux:
 
 ```bash
 export SU_GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
-export SU_GOOGLE_CLIENT_SECRET="your-client-secret"
+read -rsp "Google OAuth client secret: " SU_GOOGLE_CLIENT_SECRET; echo
+export SU_GOOGLE_CLIENT_SECRET
 bash scripts/build.sh
 ```
+
+`build.ps1` restores any environment variables it changes when it exits, so it does not leave credentials behind in the caller's session.
 
 The default Windows build produces `build/Screenshot-Uploader-Setup.exe` (per-user NSIS installer) and `build/screenshot-uploader.exe` (portable). For portable only, add `-PortableOnly` to `build.ps1`. Installers are unsigned, so SmartScreen may warn. Silent install: `Screenshot-Uploader-Setup.exe /S`.
 
