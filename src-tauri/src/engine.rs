@@ -744,6 +744,7 @@ fn scan_once(
     let snapshot = store.load_scan_snapshot(&config.id).unwrap_or_default();
     let stop = AtomicBool::new(false);
     let mut updates: Vec<ScanUpdate> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let result = files::walk_files(
         Path::new(&config.local_root),
         &filter,
@@ -753,6 +754,7 @@ fn scan_once(
                 stop.store(true, Ordering::Relaxed);
                 return;
             }
+            seen.insert(rel.clone());
             let metadata = fs::metadata(&path).ok();
             if let Some((baseline_size, baseline_modified)) = baseline.get(&rel) {
                 if let Some(metadata) = &metadata
@@ -817,8 +819,41 @@ fn scan_once(
             }
         }
     }
+    let mut missing_count = 0usize;
+    if result.is_ok() && !cancel.is_cancelled() {
+        // Deletion reconciliation is local-only and non-destructive: it never
+        // deletes local files or Google Drive files. Only rows accepted by the
+        // current file filter are considered, so changing extensions or
+        // exclusions cannot mark still-tracked rows as missing.
+        let mut missing: Vec<String> = snapshot
+            .iter()
+            .filter(|(rel, row)| {
+                !seen.contains(*rel) && !row.source_missing && filter.matches(rel, false)
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        missing.sort();
+        if !missing.is_empty() {
+            match store.mark_sources_missing(&config.id, &missing) {
+                Ok(changed) => missing_count = changed,
+                Err(err) => {
+                    tracing::warn!(
+                        config = %config.id,
+                        files = missing.len(),
+                        error = %err,
+                        "reconcile removed files"
+                    );
+                }
+            }
+        }
+    }
     if result.is_ok() {
-        tracing::debug!(config = %config.id, files = count, "reconciliation scan complete");
+        tracing::debug!(
+            config = %config.id,
+            files = count,
+            missing = missing_count,
+            "reconciliation scan complete"
+        );
     }
     result.map(|_| count)
 }
@@ -929,8 +964,14 @@ fn handle_notify_event(
 ) {
     let deadline = Instant::now() + DEBOUNCE;
     for path in event.paths {
-        match fs::metadata(&path) {
+        // Never follow links: a symlink inside the watched folder must not
+        // resolve to a file or directory outside the root.
+        match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {
+                if path != root && files::safe_relative_path(root, &path).is_none() {
+                    pending.remove(&path);
+                    continue;
+                }
                 // Recursive watches usually add new directories automatically.
                 // Explicitly adding is harmless if already present and repairs
                 // backends that require it.
@@ -944,7 +985,8 @@ fn handle_notify_event(
                 }
             }
             Ok(meta) if meta.is_file() => {
-                if files::relative_path(root, &path).is_some_and(|rel| filter.matches(&rel, false))
+                if files::safe_relative_path(root, &path)
+                    .is_some_and(|rel| filter.matches(&rel, false))
                 {
                     pending.insert(path, deadline);
                 }
@@ -964,11 +1006,27 @@ async fn verify_and_enqueue(
     shared: Arc<Shared>,
     cancel: CancellationToken,
 ) {
+    let Some(relative) = files::safe_relative_path(&root, &path) else {
+        return;
+    };
+    let filter = FileFilter::new(&config);
+    if !filter.matches(&relative, false) {
+        return;
+    }
+    // Reject symlinks (and other non-regular paths) before waiting or hashing.
+    // `symlink_metadata().is_file()` is false for symlinks, so a link pointing
+    // outside the watched root can never be hashed or queued.
+    let Ok(initial) = tokio::fs::symlink_metadata(&path).await else {
+        return;
+    };
+    if !initial.is_file() {
+        return;
+    }
     tokio::select! {
         _ = cancel.cancelled() => return,
         _ = tokio::time::sleep(STABILITY_WAIT) => {}
     }
-    let Ok(first) = tokio::fs::metadata(&path).await else {
+    let Ok(first) = tokio::fs::symlink_metadata(&path).await else {
         return;
     };
     if !first.is_file() {
@@ -978,7 +1036,7 @@ async fn verify_and_enqueue(
         _ = cancel.cancelled() => return,
         _ = tokio::time::sleep(STABILITY_WAIT) => {}
     }
-    let Ok(second) = tokio::fs::metadata(&path).await else {
+    let Ok(second) = tokio::fs::symlink_metadata(&path).await else {
         return;
     };
     if !second.is_file()
@@ -992,16 +1050,16 @@ async fn verify_and_enqueue(
     else {
         return;
     };
-    let Ok(third) = tokio::fs::metadata(&path).await else {
+    let Ok(third) = tokio::fs::symlink_metadata(&path).await else {
         return;
     };
-    if third.len() != second.len() || third.modified().ok() != second.modified().ok() {
+    if !third.is_file()
+        || third.len() != second.len()
+        || third.modified().ok() != second.modified().ok()
+    {
         return;
     }
-    let Some(relative) = files::relative_path(&root, &path) else {
-        return;
-    };
-    if !FileFilter::new(&config).matches(&relative, false) || cancel.is_cancelled() {
+    if cancel.is_cancelled() {
         return;
     }
     if let Some(modified_ms) = files::modified_ms(&third)
@@ -1114,10 +1172,10 @@ async fn process_job(
         return true;
     }
     let local_path = PathBuf::from(&job.local_path);
-    let total_size = match tokio::fs::metadata(&local_path).await {
+    let total_size = match tokio::fs::symlink_metadata(&local_path).await {
         Ok(meta) if meta.is_file() => meta.len(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let _ = store.mark_canceled(job, "source file is no longer available");
+            let _ = store.mark_canceled_missing_source(job, crate::store::SOURCE_MISSING_MESSAGE);
             return false;
         }
         Ok(_) => {
@@ -2283,5 +2341,348 @@ mod tests {
             queued_new,
             "new NVIDIA screenshot was not queued by the watcher"
         );
+    }
+
+    #[test]
+    fn scan_reconciles_deleted_sources_and_reused_paths() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = UploadStore::open(state.path().join("uploads.db")).unwrap();
+        let file = root.path().join("shot.png");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        std::fs::write(&file, b"original").unwrap();
+        set_modified(&file, old);
+        let original_metadata = fs::metadata(&file).unwrap();
+        let original_mtime = files::modified_ns(&original_metadata);
+
+        let config = scan_test_config(root.path());
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let job = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        store.mark_success(&job, "remote-shot").unwrap();
+        assert_eq!(store.gallery_records(10).unwrap().len(), 1);
+
+        // Deleting the uploaded file marks it missing but preserves the row
+        // and its Drive file identity while hiding it from the Gallery.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        assert!(snapshot["shot.png"].source_missing);
+        assert_eq!(snapshot["shot.png"].state, "uploaded");
+        assert!(store.gallery_records(10).unwrap().is_empty());
+        assert_eq!(
+            store.gallery_target(job.id).unwrap().unwrap().1,
+            "remote-shot"
+        );
+
+        // Recreating identical content with the same size and mtime must still
+        // be processed because the row is flagged source_missing.
+        std::fs::write(&file, b"original").unwrap();
+        set_modified(&file, old);
+        let metadata = fs::metadata(&file).unwrap();
+        assert_eq!(original_metadata.len(), metadata.len());
+        assert_eq!(original_mtime, files::modified_ns(&metadata));
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        assert!(!snapshot["shot.png"].source_missing);
+        assert_eq!(snapshot["shot.png"].state, "uploaded");
+        assert_eq!(store.gallery_records(10).unwrap().len(), 1);
+        assert_eq!(
+            store.gallery_target(job.id).unwrap().unwrap().1,
+            "remote-shot"
+        );
+        assert!(
+            store
+                .claim_next(std::slice::from_ref(&config.id), Utc::now())
+                .unwrap()
+                .is_none()
+        );
+
+        // Delete again, then reuse the path with different content of the same
+        // size and mtime. It must queue as a new upload and drop the old Drive
+        // ID instead of overwriting the previous remote file.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+        assert!(store.load_scan_snapshot("cfg").unwrap()["shot.png"].source_missing);
+        std::fs::write(&file, b"modified").unwrap();
+        set_modified(&file, old);
+        let changed_metadata = fs::metadata(&file).unwrap();
+        assert_eq!(changed_metadata.len(), metadata.len());
+        assert_eq!(files::modified_ns(&changed_metadata), original_mtime);
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 1);
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        assert!(!snapshot["shot.png"].source_missing);
+        assert_eq!(snapshot["shot.png"].state, "queued");
+        assert!(store.gallery_target(job.id).unwrap().unwrap().1.is_empty());
+        let next = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_ne!(next.fingerprint, job.fingerprint);
+        assert!(next.remote_file_id.is_empty());
+    }
+
+    #[test]
+    fn scan_cancels_deleted_pending_rows_and_leaves_uploading_rows() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = UploadStore::open(state.path().join("uploads.db")).unwrap();
+        let config = scan_test_config(root.path());
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+
+        for name in ["retry.png", "uploading.png", "queued.png"] {
+            std::fs::write(root.path().join(name), b"image").unwrap();
+        }
+        let enqueue = |relative_path: &str, fingerprint: &str| {
+            store
+                .enqueue(
+                    "cfg",
+                    &root.path().join(relative_path).to_string_lossy(),
+                    relative_path,
+                    fingerprint,
+                    "md5",
+                    "",
+                    "Screenshots",
+                )
+                .unwrap();
+        };
+
+        enqueue("retry.png", "fp-retry");
+        let retry = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        store
+            .mark_retry(&retry, "offline", Utc::now() + ChronoDuration::hours(1))
+            .unwrap();
+        enqueue("uploading.png", "fp-uploading");
+        let uploading = store
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        enqueue("queued.png", "fp-queued");
+
+        for name in ["retry.png", "uploading.png", "queued.png"] {
+            std::fs::remove_file(root.path().join(name)).unwrap();
+        }
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        assert!(snapshot["retry.png"].source_missing);
+        assert_eq!(snapshot["retry.png"].state, "canceled");
+        assert!(snapshot["queued.png"].source_missing);
+        assert_eq!(snapshot["queued.png"].state, "canceled");
+        assert!(!snapshot["uploading.png"].source_missing);
+        assert_eq!(snapshot["uploading.png"].state, "uploading");
+
+        let activity = store.recent_activity(10).unwrap();
+        let error_for = |relative_path: &str| {
+            activity
+                .iter()
+                .find(|record| record.relative_path == relative_path)
+                .and_then(|record| record.last_error.clone())
+        };
+        assert_eq!(
+            error_for("queued.png").as_deref(),
+            Some(crate::store::SOURCE_MISSING_MESSAGE)
+        );
+        assert_eq!(
+            error_for("retry.png").as_deref(),
+            Some(crate::store::SOURCE_MISSING_MESSAGE)
+        );
+        assert_eq!(error_for("uploading.png"), None);
+        assert!(store.mark_success(&uploading, "remote").unwrap());
+    }
+
+    #[test]
+    fn scan_does_not_mark_filtered_out_rows_missing() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = UploadStore::open(state.path().join("uploads.db")).unwrap();
+        let mut config = scan_test_config(root.path());
+        config.include_extensions = vec![".png".into()];
+        config.exclude_patterns = vec!["private/*".into()];
+        let shared = Shared::new();
+        let cancel = CancellationToken::new();
+
+        for relative_path in ["private/shot.png", "ignored.jpg"] {
+            store
+                .enqueue(
+                    "cfg",
+                    &root.path().join(relative_path).to_string_lossy(),
+                    relative_path,
+                    "fp",
+                    "md5",
+                    "",
+                    "Screenshots",
+                )
+                .unwrap();
+        }
+        assert_eq!(scan_once(&config, &store, &shared, &cancel).unwrap(), 0);
+        let snapshot = store.load_scan_snapshot("cfg").unwrap();
+        assert!(!snapshot["private/shot.png"].source_missing);
+        assert!(!snapshot["ignored.jpg"].source_missing);
+        assert_eq!(snapshot.len(), 2);
+    }
+
+    fn create_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if target.is_dir() {
+                std::os::windows::fs::symlink_dir(target, link).is_ok()
+            } else {
+                std::os::windows::fs::symlink_file(target, link).is_ok()
+            }
+        }
+    }
+
+    #[test]
+    fn watcher_rejects_symlink_file_and_directory_events() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let canonical_root = files::canonical_root(root.path()).unwrap();
+        let outside_file = outside.path().join("secret.png");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        let file_link = canonical_root.join("link.png");
+        let has_file_link = create_symlink(&outside_file, &file_link);
+        let outside_dir = outside.path().join("dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("nested.png"), b"secret").unwrap();
+        let dir_link = canonical_root.join("linked");
+        let has_dir_link = create_symlink(&outside_dir, &dir_link);
+        if !has_file_link && !has_dir_link {
+            return;
+        }
+
+        let config = scan_test_config(root.path());
+        let filter = FileFilter::new(&config);
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let cancel = CancellationToken::new();
+        let mut pending = HashMap::new();
+        if has_file_link {
+            let event = Event {
+                kind: notify::EventKind::Create(notify::event::CreateKind::File),
+                paths: vec![file_link],
+                attrs: Default::default(),
+            };
+            handle_notify_event(
+                event,
+                &canonical_root,
+                &filter,
+                &mut watcher,
+                &mut pending,
+                &cancel,
+            );
+            assert!(pending.is_empty());
+        }
+        if has_dir_link {
+            let event = Event {
+                kind: notify::EventKind::Create(notify::event::CreateKind::Folder),
+                paths: vec![dir_link.clone()],
+                attrs: Default::default(),
+            };
+            handle_notify_event(
+                event,
+                &canonical_root,
+                &filter,
+                &mut watcher,
+                &mut pending,
+                &cancel,
+            );
+            assert!(pending.is_empty());
+
+            // A file reached through an intermediate symlinked directory is
+            // also rejected even though symlink_metadata on the leaf sees a
+            // regular file.
+            let escaped = dir_link.join("nested.png");
+            assert!(escaped.is_file());
+            let event = Event {
+                kind: notify::EventKind::Create(notify::event::CreateKind::File),
+                paths: vec![escaped],
+                attrs: Default::default(),
+            };
+            handle_notify_event(
+                event,
+                &canonical_root,
+                &filter,
+                &mut watcher,
+                &mut pending,
+                &cancel,
+            );
+            assert!(pending.is_empty());
+        }
+
+        let real = canonical_root.join("real.png");
+        std::fs::write(&real, b"real").unwrap();
+        let event = Event {
+            kind: notify::EventKind::Create(notify::event::CreateKind::File),
+            paths: vec![real.clone()],
+            attrs: Default::default(),
+        };
+        handle_notify_event(
+            event,
+            &canonical_root,
+            &filter,
+            &mut watcher,
+            &mut pending,
+            &cancel,
+        );
+        assert!(pending.contains_key(&real));
+    }
+
+    #[tokio::test]
+    async fn verify_and_enqueue_rejects_symlink_files() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let canonical_root = files::canonical_root(root.path()).unwrap();
+        let outside_file = outside.path().join("secret.png");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        let link = canonical_root.join("link.png");
+        if !create_symlink(&outside_file, &link) {
+            return;
+        }
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let shared = Arc::new(Shared::new());
+        let config = scan_test_config(root.path());
+        verify_and_enqueue(
+            link,
+            canonical_root.clone(),
+            config.clone(),
+            store.clone(),
+            shared.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(store.stats("cfg").unwrap().queued, 0);
+        assert!(store.load_scan_snapshot("cfg").unwrap().is_empty());
+
+        let outside_dir = outside.path().join("dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("nested.png"), b"secret").unwrap();
+        let dir_link = canonical_root.join("linked");
+        if create_symlink(&outside_dir, &dir_link) {
+            verify_and_enqueue(
+                dir_link.join("nested.png"),
+                canonical_root,
+                config,
+                store.clone(),
+                shared,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(store.stats("cfg").unwrap().queued, 0);
+            assert!(store.load_scan_snapshot("cfg").unwrap().is_empty());
+        }
     }
 }

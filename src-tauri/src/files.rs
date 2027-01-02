@@ -100,6 +100,22 @@ pub fn canonical_root(root: &Path) -> Result<PathBuf> {
     fs::canonicalize(root).context("resolve watched folder")
 }
 
+/// Returns the slash-separated relative path only when every path component
+/// below `root` exists and none of them is a symlink. Watcher events use this
+/// so intermediate symlinked directories cannot escape the watched root either.
+pub fn safe_relative_path(root: &Path, candidate: &Path) -> Option<String> {
+    let rel = relative_path(root, candidate)?;
+    let mut current = root.to_path_buf();
+    for component in Path::new(&rel).components() {
+        current.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&current).ok()?;
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(rel)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileHashes {
     pub sha256: String,
@@ -324,7 +340,9 @@ pub struct StableFingerprint {
 /// not change during the read. Reconciliation scans use this to avoid racing
 /// active writers; the watcher handles recent files with its own stability check.
 pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<StableFingerprint>> {
-    let before = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    // Use symlink_metadata so links pointing outside the watched folder are
+    // never treated as regular files (and never hashed).
+    let before = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !before.is_file() {
         return Ok(None);
     }
@@ -335,8 +353,11 @@ pub fn fingerprint_if_stable(path: &Path, min_age: Duration) -> Result<Option<St
         return Ok(None);
     }
     let fingerprint = hash_file(path)?;
-    let after = fs::metadata(path).with_context(|| format!("restat {}", path.display()))?;
-    if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+    let after = fs::symlink_metadata(path).with_context(|| format!("restat {}", path.display()))?;
+    if !after.is_file()
+        || after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+    {
         return Ok(None);
     }
     Ok(Some(StableFingerprint {
@@ -416,6 +437,14 @@ pub fn collect_files(
     filter: &FileFilter,
     cancel: &AtomicBool,
 ) -> Vec<(PathBuf, String)> {
+    // Reject symlinked directory events before canonicalizing, and verify the
+    // resolved directory is still contained by the canonical watched root.
+    let Ok(directory_meta) = fs::symlink_metadata(directory) else {
+        return Vec::new();
+    };
+    if !directory_meta.is_dir() {
+        return Vec::new();
+    }
     let root = match canonical_root(root) {
         Ok(root) => root,
         Err(_) => return Vec::new(),
@@ -424,8 +453,15 @@ pub fn collect_files(
         Ok(dir) => dir,
         Err(_) => return Vec::new(),
     };
+    if !directory.starts_with(&root) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for entry in WalkDir::new(&directory).follow_links(false) {
+    for entry in WalkDir::new(&directory)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !entry.file_type().is_symlink())
+    {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -680,5 +716,65 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         let fingerprint = fingerprint_if_stable(&path, Duration::from_secs(0)).unwrap();
         assert!(fingerprint.is_some());
+    }
+
+    fn create_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if target.is_dir() {
+                std::os::windows::fs::symlink_dir(target, link).is_ok()
+            } else {
+                std::os::windows::fs::symlink_file(target, link).is_ok()
+            }
+        }
+    }
+
+    #[test]
+    fn walk_collect_and_fingerprint_skip_symlinks() {
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("secret.png");
+        fs::write(&outside_file, b"secret").unwrap();
+        let outside_dir = outside.path().join("folder");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("nested.png"), b"secret").unwrap();
+
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("real.png"), b"real").unwrap();
+        let canonical_root = canonical_root(root.path()).unwrap();
+        let file_link = canonical_root.join("link.png");
+        let has_file_link = create_symlink(&outside_file, &file_link);
+        let dir_link = canonical_root.join("linked");
+        let has_dir_link = create_symlink(&outside_dir, &dir_link);
+        if !has_file_link && !has_dir_link {
+            return;
+        }
+
+        let filter = FileFilter::new(&config());
+        let stop = AtomicBool::new(false);
+        let mut walked = Vec::new();
+        walk_files(root.path(), &filter, &stop, |_, rel| walked.push(rel)).unwrap();
+        assert_eq!(walked, vec!["real.png"]);
+
+        let collected: Vec<String> = collect_files(root.path(), root.path(), &filter, &stop)
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        assert_eq!(collected, vec!["real.png"]);
+
+        if has_file_link {
+            assert!(
+                fingerprint_if_stable(&file_link, Duration::from_secs(0))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(collect_files(root.path(), &file_link, &filter, &stop).is_empty());
+        }
+        if has_dir_link {
+            assert!(collect_files(root.path(), &dir_link, &filter, &stop).is_empty());
+        }
     }
 }

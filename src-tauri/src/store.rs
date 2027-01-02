@@ -15,6 +15,7 @@ const STATE_UPLOADED: &str = "uploaded";
 const STATE_RETRY_WAIT: &str = "retry_wait";
 const STATE_FAILED: &str = "failed";
 const STATE_CANCELED: &str = "canceled";
+pub const SOURCE_MISSING_MESSAGE: &str = "source file is no longer available";
 
 #[derive(Debug, Clone)]
 pub struct Job {
@@ -111,11 +112,13 @@ pub struct ScanSnapshotRow {
     pub fingerprint_size: Option<i64>,
     pub fingerprint_modified_ns: Option<i64>,
     pub state: String,
+    pub source_missing: bool,
 }
 
 impl ScanSnapshotRow {
     pub fn is_unchanged(&self, size: i64, modified_ns: Option<i64>) -> bool {
         self.state != STATE_CANCELED
+            && !self.source_missing
             && self.fingerprint_size == Some(size)
             && self.fingerprint_modified_ns.is_some()
             && self.fingerprint_modified_ns == modified_ns
@@ -145,6 +148,11 @@ const UPSERT_UPLOAD_SQL: &str = r#"
         md5 = excluded.md5,
         account_id = excluded.account_id,
         remote_root = excluded.remote_root,
+        source_missing = 0,
+        remote_file_id = CASE
+            WHEN uploads.source_missing = 1 AND uploads.fingerprint <> excluded.fingerprint THEN ''
+            ELSE uploads.remote_file_id
+        END,
         fingerprint_size = excluded.fingerprint_size,
         fingerprint_modified_ns = excluded.fingerprint_modified_ns,
         state = CASE
@@ -210,6 +218,7 @@ const UPSERT_UPLOAD_SQL: &str = r#"
     WHERE uploads.fingerprint <> excluded.fingerprint
         OR uploads.local_path <> excluded.local_path
         OR uploads.state = 'canceled'
+        OR uploads.source_missing = 1
         OR uploads.fingerprint_size IS NOT excluded.fingerprint_size
         OR uploads.fingerprint_modified_ns IS NOT excluded.fingerprint_modified_ns
     "#;
@@ -278,6 +287,7 @@ impl UploadStore {
                 last_error TEXT NOT NULL DEFAULT '',
                 bytes_total INTEGER NOT NULL DEFAULT 0,
                 history_hidden INTEGER NOT NULL DEFAULT 0,
+                source_missing INTEGER NOT NULL DEFAULT 0,
                 width INTEGER,
                 height INTEGER,
                 image_created_at INTEGER,
@@ -337,6 +347,7 @@ impl UploadStore {
             "ALTER TABLE uploads ADD COLUMN file_size INTEGER",
             "ALTER TABLE uploads ADD COLUMN fingerprint_size INTEGER",
             "ALTER TABLE uploads ADD COLUMN fingerprint_modified_ns INTEGER",
+            "ALTER TABLE uploads ADD COLUMN source_missing INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(statement, []);
         }
@@ -617,7 +628,7 @@ impl UploadStore {
     pub fn load_scan_snapshot(&self, config_id: &str) -> Result<HashMap<String, ScanSnapshotRow>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT relative_path, fingerprint_size, fingerprint_modified_ns, state \
+            "SELECT relative_path, fingerprint_size, fingerprint_modified_ns, state, source_missing \
              FROM uploads WHERE config_id = ?1",
         )?;
         let rows = stmt.query_map(params![config_id], |row| {
@@ -627,6 +638,7 @@ impl UploadStore {
                     fingerprint_size: row.get(1)?,
                     fingerprint_modified_ns: row.get(2)?,
                     state: row.get(3)?,
+                    source_missing: row.get(4)?,
                 },
             ))
         })?;
@@ -636,6 +648,57 @@ impl UploadStore {
             snapshot.insert(relative_path, entry);
         }
         Ok(snapshot)
+    }
+
+    /// Reconciles tracked files that disappeared from a watched folder. This is
+    /// strictly non-destructive: it never deletes upload rows, local files, or
+    /// Google Drive files. Queued/retry jobs are canceled with a source-missing
+    /// error and their resumable-session state is cleared; active uploads are
+    /// left for the worker; uploaded/failed/canceled rows only gain the
+    /// `source_missing` flag so the Gallery can hide them while preserving
+    /// their Drive identity and history.
+    pub fn mark_sources_missing(&self, config_id: &str, missing: &[String]) -> Result<usize> {
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                UPDATE uploads SET
+                    source_missing = 1,
+                    state = CASE WHEN state IN (?4, ?5) THEN ?6 ELSE state END,
+                    last_error = CASE WHEN state IN (?4, ?5) THEN ?7 ELSE last_error END,
+                    pregenerated_id = CASE WHEN state IN (?4, ?5) THEN '' ELSE pregenerated_id END,
+                    session_uri = CASE WHEN state IN (?4, ?5) THEN '' ELSE session_uri END,
+                    session_size = CASE WHEN state IN (?4, ?5) THEN 0 ELSE session_size END,
+                    session_remote_id = CASE WHEN state IN (?4, ?5) THEN '' ELSE session_remote_id END,
+                    updated_at = CASE WHEN state IN (?4, ?5) THEN ?8 ELSE updated_at END
+                WHERE config_id = ?1
+                    AND relative_path = ?2
+                    AND state <> ?3
+                    AND source_missing = 0
+                "#,
+            )?;
+            for relative_path in missing {
+                changed += stmt.execute(params![
+                    config_id,
+                    relative_path,
+                    STATE_UPLOADING,
+                    STATE_QUEUED,
+                    STATE_RETRY_WAIT,
+                    STATE_CANCELED,
+                    SOURCE_MISSING_MESSAGE,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()
+            .context("commit source-missing reconciliation")?;
+        Ok(changed)
     }
 
     pub fn claim_next(
@@ -832,6 +895,26 @@ impl UploadStore {
         let changed = conn.execute(
             "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
              session_uri = '', session_size = 0, session_remote_id = '', updated_at = ?3 \
+             WHERE id = ?4 AND fingerprint = ?5 AND lease_id = ?6 AND state = ?7",
+            params![
+                STATE_CANCELED,
+                message,
+                Utc::now().timestamp(),
+                job.id,
+                job.fingerprint,
+                job.lease_id,
+                STATE_UPLOADING
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_canceled_missing_source(&self, job: &Job, message: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE uploads SET state = ?1, last_error = ?2, pregenerated_id = '', \
+             session_uri = '', session_size = 0, session_remote_id = '', source_missing = 1, \
+             updated_at = ?3 \
              WHERE id = ?4 AND fingerprint = ?5 AND lease_id = ?6 AND state = ?7",
             params![
                 STATE_CANCELED,
@@ -1105,7 +1188,7 @@ impl UploadStore {
                     remote_file_id, remote_root, updated_at, \
                     width, height, image_created_at, file_modified_at, file_size \
              FROM uploads \
-             WHERE history_hidden = 0 \
+             WHERE history_hidden = 0 AND source_missing = 0 \
              ORDER BY image_created_at IS NULL, image_created_at DESC, id DESC \
              LIMIT ?1",
         )?;
@@ -1157,7 +1240,7 @@ impl UploadStore {
         let mut stmt = conn.prepare(
             "SELECT id, local_path, fingerprint, created_at \
              FROM uploads \
-             WHERE history_hidden = 0 AND image_created_at IS NULL \
+             WHERE history_hidden = 0 AND source_missing = 0 AND image_created_at IS NULL \
              ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1853,5 +1936,210 @@ mod tests {
         .unwrap();
         let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         assert_eq!(next.remote_file_id, "drive-legacy");
+    }
+
+    #[test]
+    fn scan_missing_reconciliation_updates_expected_states_and_hides_gallery() {
+        let dir = tempdir().unwrap();
+        let s = UploadStore::open(dir.path().join("uploads.db")).unwrap();
+        let enqueue = |relative_path: &str, fingerprint: &str| {
+            s.enqueue(
+                "cfg",
+                &format!("/tmp/{relative_path}"),
+                relative_path,
+                fingerprint,
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        };
+
+        enqueue("uploaded.png", "fp-uploaded");
+        let uploaded = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&uploaded, "remote-uploaded").unwrap();
+        s.update_gallery_metadata(&[GalleryMetadataUpdate {
+            id: uploaded.id,
+            fingerprint: "fp-uploaded".into(),
+            width: Some(10),
+            height: Some(20),
+            image_created_at: 1,
+            file_modified_at: None,
+            file_size: 100,
+        }])
+        .unwrap();
+
+        enqueue("retry.png", "fp-retry");
+        let retry = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert!(
+            s.set_pregenerated_id(retry.id, retry.lease_id, "pregen")
+                .unwrap()
+        );
+        assert!(
+            s.set_session(retry.id, retry.lease_id, "session", 99, "session-remote")
+                .unwrap()
+        );
+        s.mark_retry(&retry, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+
+        enqueue("uploading.png", "fp-uploading");
+        let uploading = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+
+        enqueue("failed.png", "fp-failed");
+        let failed = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_failed(&failed, "boom").unwrap();
+
+        enqueue("canceled.png", "fp-canceled");
+        let canceled = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&canceled, "manual").unwrap();
+
+        enqueue("queued.png", "fp-queued");
+
+        let missing: Vec<String> = [
+            "uploaded.png",
+            "retry.png",
+            "uploading.png",
+            "failed.png",
+            "canceled.png",
+            "queued.png",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(s.mark_sources_missing("cfg", &missing).unwrap(), 5);
+
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        assert!(snapshot["uploaded.png"].source_missing);
+        assert_eq!(snapshot["uploaded.png"].state, "uploaded");
+        assert!(snapshot["queued.png"].source_missing);
+        assert_eq!(snapshot["queued.png"].state, "canceled");
+        assert!(snapshot["retry.png"].source_missing);
+        assert_eq!(snapshot["retry.png"].state, "canceled");
+        assert!(snapshot["failed.png"].source_missing);
+        assert_eq!(snapshot["failed.png"].state, "failed");
+        assert!(snapshot["canceled.png"].source_missing);
+        assert_eq!(snapshot["canceled.png"].state, "canceled");
+        assert!(!snapshot["uploading.png"].source_missing);
+        assert_eq!(snapshot["uploading.png"].state, "uploading");
+
+        let activity = s.recent_activity(20).unwrap();
+        let error_for = |relative_path: &str| {
+            activity
+                .iter()
+                .find(|record| record.relative_path == relative_path)
+                .and_then(|record| record.last_error.clone())
+        };
+        assert_eq!(
+            error_for("queued.png").as_deref(),
+            Some(SOURCE_MISSING_MESSAGE)
+        );
+        assert_eq!(
+            error_for("retry.png").as_deref(),
+            Some(SOURCE_MISSING_MESSAGE)
+        );
+        assert_eq!(error_for("failed.png").as_deref(), Some("boom"));
+        assert_eq!(error_for("canceled.png").as_deref(), Some("manual"));
+
+        // The uploaded row retains its Drive identity even though the Gallery
+        // hides it while the source is missing.
+        assert_eq!(
+            s.gallery_target(uploaded.id).unwrap().unwrap().1,
+            "remote-uploaded"
+        );
+        let gallery = s.gallery_records(10).unwrap();
+        assert_eq!(gallery.len(), 1);
+        assert_eq!(gallery[0].relative_path, "uploading.png");
+
+        // Retry session fields are cleared when a deleted pending job is canceled.
+        let conn = rusqlite::Connection::open(dir.path().join("uploads.db")).unwrap();
+        let session: (String, String, i64, String) = conn
+            .query_row(
+                "SELECT pregenerated_id, session_uri, session_size, session_remote_id \
+                 FROM uploads WHERE relative_path = 'retry.png'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(session, (String::new(), String::new(), 0, String::new()));
+
+        // The worker still owns the active upload and can complete it.
+        assert!(s.mark_success(&uploading, "remote-uploading").unwrap());
+        assert_eq!(s.stats("cfg").unwrap().uploaded, 2);
+    }
+
+    #[test]
+    fn reappearing_source_clears_missing_and_remote_id_on_changed_content() {
+        let s = store();
+        let enqueue_with_meta = |relative_path: &str, fingerprint: &str, size: i64, mtime: i64| {
+            s.enqueue_with_fingerprint(
+                "cfg",
+                &format!("/tmp/{relative_path}"),
+                relative_path,
+                fingerprint,
+                "md5",
+                "account",
+                "Screenshots",
+                size,
+                Some(mtime),
+            )
+            .unwrap();
+        };
+        let missing = |relative_path: &str| vec![relative_path.to_owned()];
+
+        enqueue_with_meta("uploaded.png", "fp-old", 100, 111);
+        let uploaded = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&uploaded, "remote-old").unwrap();
+        assert_eq!(
+            s.mark_sources_missing("cfg", &missing("uploaded.png"))
+                .unwrap(),
+            1
+        );
+        assert!(s.load_scan_snapshot("cfg").unwrap()["uploaded.png"].source_missing);
+
+        // Same content returns: clear missing, keep uploaded state and Drive ID.
+        enqueue_with_meta("uploaded.png", "fp-old", 100, 111);
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        assert!(!snapshot["uploaded.png"].source_missing);
+        assert_eq!(snapshot["uploaded.png"].state, "uploaded");
+        assert_eq!(
+            s.gallery_target(uploaded.id).unwrap().unwrap().1,
+            "remote-old"
+        );
+        assert!(s.claim_next(&["cfg".into()], Utc::now()).unwrap().is_none());
+
+        // The path disappears again, then a different file reuses it. The old
+        // Drive file ID must be dropped so the new upload is not a PATCH.
+        assert_eq!(
+            s.mark_sources_missing("cfg", &missing("uploaded.png"))
+                .unwrap(),
+            1
+        );
+        enqueue_with_meta("uploaded.png", "fp-new", 200, 222);
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        assert!(!snapshot["uploaded.png"].source_missing);
+        assert_eq!(snapshot["uploaded.png"].state, "queued");
+        assert!(s.gallery_target(uploaded.id).unwrap().unwrap().1.is_empty());
+        let next = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        assert_eq!(next.fingerprint, "fp-new");
+        assert!(next.remote_file_id.is_empty());
+        s.mark_canceled(&next, "manual").unwrap();
+
+        // A deleted queued row becomes canceled; when the same file returns it
+        // is requeued even if size and mtime match.
+        enqueue_with_meta("pending.png", "fp-pending", 50, 333);
+        let pending = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&pending, "manual").unwrap();
+        assert_eq!(
+            s.mark_sources_missing("cfg", &missing("pending.png"))
+                .unwrap(),
+            1
+        );
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        assert!(snapshot["pending.png"].source_missing);
+        assert_eq!(snapshot["pending.png"].state, "canceled");
+        enqueue_with_meta("pending.png", "fp-pending", 50, 333);
+        let snapshot = s.load_scan_snapshot("cfg").unwrap();
+        assert!(!snapshot["pending.png"].source_missing);
+        assert_eq!(snapshot["pending.png"].state, "queued");
     }
 }

@@ -62,7 +62,7 @@ Embedded desktop OAuth credentials are extractable and must not be treated as se
 
 1. Click **Add folder**, choose a local folder, and enter a Drive destination such as `Screenshot Uploader/Work`.
 2. Click **Connect Google Drive** and finish sign-in in the browser.
-3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder.
+3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder. Deletions are reconciled locally and non-destructively: removed files are hidden from the Gallery and pending jobs are canceled, but the app never deletes local files or files already in Google Drive. If a file returns at the same path with identical content it keeps its uploaded state and Drive link; changed content is queued as a new upload instead of overwriting the previous Drive file.
 4. Closing the window keeps the app in the tray; use **Quit** to stop it. **Launch at login** and **Check for updates** are in the footer.
 5. Update checks run at startup and every 10 minutes. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually, and an update notification is shown at most once per day.
 

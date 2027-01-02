@@ -2520,6 +2520,117 @@ mod tests {
         service.engine.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn gallery_hides_missing_sources_and_restores_them() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Shots".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: None,
+                include_existing: None,
+            })
+            .unwrap();
+        let path = folder.join("shot.png");
+        std::fs::write(&path, png_with_dimensions(640, 360)).unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                path.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp-1",
+                "md5-1",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job = service
+            .uploads
+            .claim_next(std::slice::from_ref(&config.id), Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_success(&job, "remote-1").unwrap();
+
+        let items = service.gallery().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].remote_file_id.as_deref(), Some("remote-1"));
+
+        // Deleted source: hidden from the Gallery, but the row and its Drive
+        // identity are retained.
+        std::fs::remove_file(&path).unwrap();
+        service
+            .uploads
+            .mark_sources_missing(&config.id, &["shot.png".into()])
+            .unwrap();
+        assert!(service.gallery().unwrap().is_empty());
+        assert_eq!(
+            service.uploads.gallery_target(job.id).unwrap().unwrap().1,
+            "remote-1"
+        );
+        assert_eq!(
+            service.uploads.job_ids_for_config(&config.id).unwrap(),
+            vec![job.id]
+        );
+
+        // Identical content returns: missing clears, Gallery restores the item
+        // and the existing Drive link is preserved.
+        std::fs::write(&path, png_with_dimensions(640, 360)).unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                path.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp-1",
+                "md5-1",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let items = service.gallery().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "uploaded");
+        assert_eq!(items[0].remote_file_id.as_deref(), Some("remote-1"));
+
+        // Different content reusing the path drops the old Drive identity and
+        // is queued/displayed as a new upload.
+        std::fs::remove_file(&path).unwrap();
+        service
+            .uploads
+            .mark_sources_missing(&config.id, &["shot.png".into()])
+            .unwrap();
+        std::fs::write(&path, png_with_dimensions(100, 50)).unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                path.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp-2",
+                "md5-2",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let items = service.gallery().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "queued");
+        assert_eq!(items[0].remote_file_id, None);
+        assert_eq!((items[0].width, items[0].height), (Some(100), Some(50)));
+        service.engine.shutdown().await;
+    }
+
     fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
         let mut png = vec![0u8; 24];
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");

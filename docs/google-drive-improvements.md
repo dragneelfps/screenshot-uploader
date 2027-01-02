@@ -220,5 +220,5 @@ This document turns the Google Drive integration review into an execution plan. 
 - Using `appDataFolder` (would hide screenshots from the user's Drive).
 - Requesting full `drive` or `drive.readonly` restricted scopes.
 - Service accounts (no Drive storage quota; cannot own My Drive files).
-- Remote deletion/rename sync of local files (out of scope unless separately requested).
+- Remote deletion/rename sync of local files (out of scope unless separately requested). Reconciliation is non-destructive: missing local files are hidden/canceled locally, and neither local files nor Google Drive files are deleted automatically.
 - Replacing Desktop loopback OAuth with an embedded webview login (disallowed by Google OAuth policy).
