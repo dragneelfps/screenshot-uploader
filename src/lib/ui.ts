@@ -117,7 +117,10 @@ export function summarizeSources(status: AppStatus): {
 
   return {
     enabled,
-    configured: status.configs.length + 2,
+    configured:
+      status.configs.length +
+      (status.steam.available || status.steam.enabled ? 1 : 0) +
+      (status.nvidia.available || status.nvidia.enabled ? 1 : 0),
     connected,
     issues,
     detectedIntegrations: (status.steam.available ? 1 : 0) + (status.nvidia.available ? 1 : 0),

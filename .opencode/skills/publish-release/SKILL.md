@@ -5,7 +5,7 @@ description: Validate and publish a Screenshot Uploader release to GitHub. Use w
 
 # Publish Release
 
-Publishes a Windows release of Screenshot Uploader by validating the repository, then pushing an immutable version tag. The tag triggers `.github/workflows/release.yml`, which builds the configured NSIS installer with repository OAuth secrets and creates the GitHub Release.
+Publishes a Windows release of Screenshot Uploader by validating the repository, then pushing an immutable version tag. The tag triggers `.github/workflows/release.yml`, which builds the configured NSIS installer with configured OAuth secrets (repository-level or `production` environment) and creates the GitHub Release.
 
 ## Scripts
 
@@ -31,7 +31,7 @@ Run all commands from the repository root on Windows.
 1. If the user names a version, normalize `v0.3.0` or `0.3.0` to `0.3.0`.
 2. Otherwise use the version already in `package.json`.
 3. If the requested version differs from the current files, perform a separate version-bump commit first:
-   - Run `npm version <version> --no-git-tag-version` to update `package.json` and both version fields in `package-lock.json`.
+   - Run `npm.cmd version <version> --no-git-tag-version` (use `npm` on macOS/Linux) to update `package.json` and both version fields in `package-lock.json`.
    - Update the `[package]` version in `src-tauri/Cargo.toml`.
    - Update `version` in `src-tauri/tauri.conf.json`.
    - Run `cargo check --manifest-path src-tauri/Cargo.toml` so `src-tauri/Cargo.lock` records the new package version.

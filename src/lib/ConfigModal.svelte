@@ -451,7 +451,7 @@
             </div>
           </div>
           <div class="field-help form-help">
-            Created inside an app-managed area of your Google Drive. Nested folders mirror your local structure.
+            Stored in an app-managed folder inside your Google Drive. Nested folders mirror your local structure.
           </div>
 
           <button

@@ -60,7 +60,7 @@ This document turns the Google Drive integration review into an execution plan. 
 - [ ] Confirm UI card no longer shows green "Watching for images" while auth is required.
 
 ### 0.5 Quota & rate-limit handling
-- [ ] Treat `storageQuotaExceeded` as an account-level transient/blocked state: leave jobs queued (not `failed`) and auto-resume after a later successful upload or probe.
+- [ ] Treat `storageQuotaExceeded` as an account-level transient/blocked state: leave jobs pending/retrying (not `failed`), pause the account with a cooldown, and auto-resume on retry or after a later successful upload/probe.
 - [ ] Separate `dailyLimitExceeded` from per-minute limits: pause with a clear message until reset/manual retry, do not churn every 10 minutes.
 - [ ] Add short inline retry with truncated exponential backoff + jitter (honor `Retry-After`) for 429/5xx/rate-limit 403s before escalating to queue retry.
 - [ ] Apply a per-account/client cooldown across sibling workers on rate-limit responses.
@@ -76,7 +76,7 @@ This document turns the Google Drive integration review into an execution plan. 
 - Updating a modified screenshot targets the existing Drive file ID with `PATCH` and creates no duplicate.
 - Killing the session mid-upload or returning session 404 restarts the session and still succeeds.
 - Revoked refresh token produces zero further token-endpoint calls until reconnect; card shows "Authentication required".
-- Drive full during uploads leaves jobs queued and they upload automatically after space is freed.
+- Drive full during uploads leaves jobs pending/retrying (never permanently failed); they upload automatically once space is available on a later retry.
 - Clicking "Retry queue" does not interrupt an upload running for another folder.
 - Uploaded `.png`/`.jpg` have proper `image/*` MIME type in Drive.
 
@@ -209,10 +209,12 @@ This document turns the Google Drive integration review into an execution plan. 
 
 ## Phase checklist summary
 
-- [x] **Phase 0:** `PATCH` updates, real MIME types, safe session 4xx handling, timeouts, error taxonomy, account circuit breaker, quota/rate-limit fixes, no-reload retry, cleanup hygiene.
+The section-level status below reflects current implementation; the per-item checkboxes in Phases 0–2 above are retained from the original plan. External console checks that cannot be verified from the repository are called out explicitly.
+
+- [x] **Phase 0:** `PATCH` updates, real MIME types, safe session 4xx handling, timeouts, error taxonomy, account-scoped circuit breaker and cooldown, structural-error source blocking, quota/rate-limit fixes (storage-full keeps jobs retrying rather than failing), no-reload retry, cleanup hygiene.
 - [x] **Phase 1:** chunked resumable uploads with persisted sessions, MD5/size verification, pre-generated IDs, `appProperties`, persistent folder cache, `about.get`, injectable endpoints + mock tests.
-- [x] **Phase 2:** per-account tokens + migration, account email UI, conditional consent, explicit revoke, atomic fallback storage, destination/account change policy, surgical engine updates, folder UX decision (Option A: app-managed folder tree). Production OAuth consent setup and live client-secret-free verification remain external console checks tracked in Phase 3.
-- [ ] **Phase 3:** production verification, sandbox smoke test, logging/observability, README fixes, CI enforcement.
+- [x] **Phase 2:** per-account tokens + migration, account email UI, conditional consent, explicit revoke, atomic fallback storage, destination/account change policy with in-flight lease invalidation, surgical engine updates, folder UX decision (Option A: app-managed folder tree and "app-managed folder inside your Google Drive" wording). All Phase 0–2 code items above are implemented; production OAuth consent setup and live client-secret-free verification remain external console checks tracked in Phase 3.
+- [ ] **Phase 3 (partially complete):** README accuracy updates and CI enforcement (formatting, tests, Clippy, frontend checks/build, `cargo audit`, Drive mock tests) are in place. Production OAuth consent/verification, live client-secret-free checks, the sandbox smoke-test script, and fuller Drive error/account-health observability remain.
 
 ## Explicit non-goals
 

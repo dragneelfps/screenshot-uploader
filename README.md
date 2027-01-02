@@ -13,7 +13,7 @@ A cross-platform desktop app that watches folders for new images and uploads the
 - One-click **Steam Screenshots** and **NVIDIA Screenshots** integrations with per-game Drive folders.
 - Multiple folder configurations, shared Google accounts with one credential per account, bundled OAuth client, per-user tokens in the OS keychain (with a protected local fallback when the keychain is unavailable), tray operation, launch at login, and single-instance handling.
 - Optional automatic GitHub release checks (on by default) run shortly after startup and about once a day with jitter, then notify when a newer version is available and open its release page for manual download and installation.
-- Uses Google's non-sensitive `drive.file` scope. Folders are created inside an app-managed area of your Google Drive.
+- Uses Google's non-sensitive `drive.file` scope. Uploads go to an app-managed folder inside your Google Drive.
 - No telemetry, analytics, ads, or crash uploads. See [PRIVACY.md](PRIVACY.md) for the full data-flow and local-storage disclosure.
 
 ## Requirements
@@ -88,13 +88,13 @@ Embedded desktop OAuth credentials are extractable and must not be treated as se
 
 1. Click **Add folder**, choose a local folder, and enter a Drive destination such as `Screenshot Uploader/Work`.
 2. Click **Connect Google Drive** and finish sign-in in the browser.
-3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder. Deletions are reconciled locally and non-destructively: removed files are hidden from the Gallery and pending jobs are canceled, but the app never deletes local files or files already in Google Drive. If a file returns at the same path with identical content it keeps its uploaded state and Drive link; changed content is queued as a new upload instead of overwriting the previous Drive file.
+3. New images in enabled folders upload automatically. **Open in Google Drive** opens or creates the destination folder. Deletions are reconciled locally and non-destructively: removed files are hidden from the Gallery and pending jobs are canceled, but the app never deletes local files or files already in Google Drive. If a removed file returns at the same path with identical content it keeps its uploaded state and Drive link; if its content changed, it is queued as a new upload instead of overwriting the previous Drive file.
 4. Closing the window keeps the app in the tray; use **Quit** to stop it. **Launch at login** and **Check for updates** are in the footer.
 5. Automatic update checks are on by default and run in the background shortly after startup and about once every 24 hours with up to 2 hours of jitter. You can turn them off in **Settings → Updates**; **Check for updates** always works manually. When a newer GitHub release exists, a banner links to the release page so you can download and install it manually, and an update notification is shown at most once per day. Update checks use a generic User-Agent and conditional ETag requests that do not include your app version or Google account.
 
 **Steam Screenshots:** enable the card to auto-detect the Steam account and screenshots, then upload to `Steam Screenshots/<Game Name> [AppID]/<file>`. Game names come from local Steam manifests and the local `steam_games.json` cache. Online Store name lookup is an opt-in toggle in **Settings → Diagnostics & privacy** (off by default): when enabled, AppIDs are sent to `store.steampowered.com` only if no local manifest or cached name exists; when off, missing names fall back to `Steam App <AppID>`.
 
-**NVIDIA Screenshots:** enable the card to detect the NVIDIA gallery (with manual folder fallback), then upload `.png`/`.jpg`/`.jpeg` captures to `NVIDIA Screenshots/<Game or Profile>/<path>`. Both integrations reuse an existing Drive token when possible.
+**NVIDIA Screenshots:** enable the card to auto-detect the NVIDIA gallery on Windows (or choose the gallery folder manually on any platform), then upload `.png`/`.jpg`/`.jpeg` captures to `NVIDIA Screenshots/<Game or Profile>/<path>`. Both integrations reuse an existing Drive token when possible.
 
 ## Development
 
@@ -106,10 +106,20 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
+On Windows PowerShell, the `npm` command resolves to `npm.ps1`, which the default execution policy blocks. Use `npm.cmd` instead of `npm` for the frontend commands:
+
+```powershell
+npm.cmd ci
+npm.cmd run check       # svelte-check / TypeScript
+npm.cmd run build       # build frontend into dist/
+```
+
+The `cargo` commands are the same on all platforms.
+
 For local development, debug builds honor `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` as runtime overrides for compiled credentials. Release builds ignore runtime environment overrides and only use credentials compiled in at build time:
 
 ```powershell
-npm run build
+npm.cmd run build
 cargo run --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
@@ -163,7 +173,7 @@ CI runs frontend checks/build, Rust formatting, tests, Clippy, and `cargo audit`
 
 PR and manual-dispatch CI artifacts are short-lived test builds. They bundle the Google OAuth client only when repository-level `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` secrets are available to the build. Fork pull requests never receive repository secrets, so their installer is built without OAuth credentials and has Google Drive sign-in disabled; the artifact's `BUILD-INFO.txt` records whether OAuth was bundled. Never commit credentials to the repository.
 
-Pushing a version tag such as `v0.5.0` (matching `package.json`, `Cargo.toml`, and `tauri.conf.json`) runs the release workflow, which requires a successful CI run for the tagged commit, runs frontend checks/build plus Rust formatting, tests, and Clippy before bundling, requires repository secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET`, and publishes the installer, portable executable, and `SHA256SUMS.txt`.
+Pushing a version tag such as `v0.5.0` (matching `package.json`, `Cargo.toml`, and `tauri.conf.json`) runs the release workflow, which requires a successful CI run for the tagged commit, runs frontend checks/build plus Rust formatting, tests, and Clippy before bundling, requires OAuth secrets `SU_GOOGLE_CLIENT_ID` and `SU_GOOGLE_CLIENT_SECRET` configured as repository or `production` environment secrets, and publishes the installer, portable executable, and `SHA256SUMS.txt`.
 
 To validate and publish a release, use the `publish-release` skill (see [SKILL.md](.opencode/skills/publish-release/SKILL.md)):
 
