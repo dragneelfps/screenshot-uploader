@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppStatus,
+  ClearHistoryOutcome,
+  ClearThumbnailsOutcome,
   Config,
   ConfigInput,
   ConnectOutcome,
@@ -25,6 +27,8 @@ export const api = {
   ) => invoke<FolderPreview>("preview_folder", { localRoot, includeExtensions, excludePatterns }),
   setEnabled: (id: string, enabled: boolean) => invoke<void>("set_enabled", { id, enabled }),
   deleteConfig: (id: string) => invoke<void>("delete_config", { id }),
+  clearThumbnailCache: () => invoke<ClearThumbnailsOutcome>("clear_thumbnail_cache"),
+  clearUploadHistory: () => invoke<ClearHistoryOutcome>("clear_upload_history"),
   retryConfig: (id: string) => invoke<void>("retry_config", { id }),
   connectConfig: (id: string) => invoke<ConnectOutcome>("connect_config", { id }),
   disconnectConfig: (id: string) => invoke<void>("disconnect_config", { id }),

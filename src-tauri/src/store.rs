@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -122,6 +122,7 @@ impl UploadStore {
                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '',
                 bytes_total INTEGER NOT NULL DEFAULT 0,
+                history_hidden INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 UNIQUE(config_id, relative_path)
@@ -166,6 +167,7 @@ impl UploadStore {
             "ALTER TABLE uploads ADD COLUMN lease_id INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE uploads ADD COLUMN remote_root TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN history_hidden INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(statement, []);
         }
@@ -384,6 +386,10 @@ impl UploadStore {
                 session_remote_id = CASE
                     WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.session_remote_id
                     ELSE ''
+                END,
+                history_hidden = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.history_hidden
+                    ELSE 0
                 END,
                 updated_at = CASE
                     WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.updated_at
@@ -648,6 +654,7 @@ impl UploadStore {
                 remote_file_id = '', pregenerated_id = '', session_uri = '', session_size = 0, \
                 session_remote_id = '', lease_id = lease_id + 1, account_id = ?1, remote_root = ?2, \
                 state = CASE WHEN state IN ('uploaded', 'uploading') THEN 'queued' ELSE state END, \
+                history_hidden = CASE WHEN state IN ('uploaded', 'uploading') THEN 0 ELSE history_hidden END, \
                 attempts = CASE WHEN state IN ('uploaded', 'uploading') THEN 0 ELSE attempts END, \
                 next_attempt_at = CASE WHEN state IN ('uploaded', 'uploading') THEN 0 ELSE next_attempt_at END, \
                 last_error = CASE WHEN state IN ('uploaded', 'uploading') THEN '' ELSE last_error END, \
@@ -700,6 +707,56 @@ impl UploadStore {
             params![config_id],
         )?;
         Ok(())
+    }
+
+    pub fn job_ids_for_config(&self, config_id: &str) -> Result<Vec<i64>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id FROM uploads WHERE config_id = ?1")?;
+        let rows = stmt.query_map(params![config_id], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    pub fn all_job_ids(&self) -> Result<HashSet<i64>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id FROM uploads WHERE history_hidden = 0")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Hides completed history (`uploaded`, `failed`, `canceled`) from
+    /// Activity, Gallery, and queue stats while retaining fingerprint/dedup
+    /// rows for incremental scans. Active queue states are never hidden.
+    pub fn clear_completed_history(&self) -> Result<Vec<i64>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM uploads WHERE history_hidden = 0 AND state IN (?1, ?2, ?3) ORDER BY id",
+            )?;
+            let rows = stmt.query_map(
+                params![STATE_UPLOADED, STATE_FAILED, STATE_CANCELED],
+                |row| row.get(0),
+            )?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        tx.execute(
+            "UPDATE uploads SET history_hidden = 1 WHERE history_hidden = 0 AND state IN (?1, ?2, ?3)",
+            params![STATE_UPLOADED, STATE_FAILED, STATE_CANCELED],
+        )?;
+        tx.commit()?;
+        Ok(ids)
     }
 
     pub fn replace_baseline(&self, config_id: &str, entries: &[(String, i64, i64)]) -> Result<()> {
@@ -783,6 +840,7 @@ impl UploadStore {
             r#"
             SELECT id, config_id, relative_path, state, attempts, last_error, updated_at, bytes_total
             FROM uploads
+            WHERE history_hidden = 0
             ORDER BY CASE state
                 WHEN 'uploading' THEN 0
                 WHEN 'retry_wait' THEN 1
@@ -825,6 +883,7 @@ impl UploadStore {
             "SELECT id, config_id, local_path, relative_path, state, bytes_total, \
                     last_error, remote_file_id, remote_root, created_at, updated_at \
              FROM uploads \
+             WHERE history_hidden = 0 \
              ORDER BY id DESC \
              LIMIT ?1",
         )?;
@@ -882,7 +941,7 @@ impl UploadStore {
         let mut stats = QueueStats::default();
         {
             let mut stmt = conn.prepare(
-                "SELECT state, COUNT(*) FROM uploads WHERE config_id = ?1 GROUP BY state",
+                "SELECT state, COUNT(*) FROM uploads WHERE config_id = ?1 AND history_hidden = 0 GROUP BY state",
             )?;
             let rows = stmt.query_map(params![config_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -902,13 +961,13 @@ impl UploadStore {
         }
         stats.last_error = conn
             .query_row(
-                "SELECT last_error FROM uploads WHERE config_id = ?1 AND last_error <> '' ORDER BY updated_at DESC LIMIT 1",
+                "SELECT last_error FROM uploads WHERE config_id = ?1 AND history_hidden = 0 AND last_error <> '' ORDER BY updated_at DESC LIMIT 1",
                 params![config_id],
                 |row| row.get(0),
             )
             .optional()?;
         let last_success: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(updated_at), 0) FROM uploads WHERE config_id = ?1 AND state = ?2",
+            "SELECT COALESCE(MAX(updated_at), 0) FROM uploads WHERE config_id = ?1 AND state = ?2 AND history_hidden = 0",
             params![config_id, STATE_UPLOADED],
             |row| row.get(0),
         )?;
@@ -1269,6 +1328,92 @@ mod tests {
         assert_eq!(stats.queued, 1);
         let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
         assert!(job.remote_file_id.is_empty());
+    }
+
+    #[test]
+    fn clearing_history_removes_only_completed_jobs() {
+        let s = store();
+        let enqueue = |name: &str| {
+            s.enqueue(
+                "cfg",
+                &format!("/tmp/{name}"),
+                name,
+                &format!("fp-{name}"),
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        };
+        enqueue("uploaded.jpg");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_success(&job, "remote-uploaded").unwrap();
+        enqueue("failed.jpg");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_failed(&job, "boom").unwrap();
+        enqueue("canceled.jpg");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_canceled(&job, "missing").unwrap();
+        enqueue("retry.jpg");
+        let job = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        s.mark_retry(&job, "offline", Utc::now() + Duration::hours(1))
+            .unwrap();
+        enqueue("uploading.jpg");
+        let uploading = s.claim_next(&["cfg".into()], Utc::now()).unwrap().unwrap();
+        enqueue("queued.jpg");
+
+        assert_eq!(s.job_ids_for_config("cfg").unwrap().len(), 6);
+        assert_eq!(s.all_job_ids().unwrap().len(), 6);
+        let removed = s.clear_completed_history().unwrap();
+        assert_eq!(removed.len(), 3);
+        let remaining_ids = s.all_job_ids().unwrap();
+        assert_eq!(remaining_ids.len(), 3);
+        assert!(remaining_ids.contains(&uploading.id));
+        let stats = s.stats("cfg").unwrap();
+        assert_eq!(stats.uploaded, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.canceled, 0);
+        assert_eq!(stats.queued, 1);
+        assert_eq!(stats.uploading, 1);
+        assert_eq!(stats.retry_wait, 1);
+        assert!(s.clear_completed_history().unwrap().is_empty());
+        assert_eq!(s.job_ids_for_config("cfg").unwrap().len(), 6);
+        assert_eq!(s.gallery_records(10).unwrap().len(), 3);
+
+        // Unchanged rescanning must not re-upload history-hidden files.
+        s.enqueue(
+            "cfg",
+            "/tmp/uploaded.jpg",
+            "uploaded.jpg",
+            "fp-uploaded.jpg",
+            "md5",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        assert_eq!(s.stats("cfg").unwrap().uploaded, 0);
+        assert_eq!(s.stats("cfg").unwrap().queued, 1);
+        assert_eq!(s.gallery_records(10).unwrap().len(), 3);
+
+        // A changed file becomes visible again and is queued.
+        s.enqueue(
+            "cfg",
+            "/tmp/uploaded.jpg",
+            "uploaded.jpg",
+            "fp-uploaded.jpg-v2",
+            "md5-v2",
+            "account",
+            "Screenshots",
+        )
+        .unwrap();
+        assert_eq!(s.stats("cfg").unwrap().queued, 2);
+        let gallery = s.gallery_records(10).unwrap();
+        assert_eq!(gallery.len(), 4);
+        assert!(
+            gallery.iter().any(|record| {
+                record.relative_path == "uploaded.jpg" && record.state == "queued"
+            })
+        );
     }
 
     #[test]

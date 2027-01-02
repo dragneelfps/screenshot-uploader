@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -20,6 +20,7 @@ use crate::credentials::{
 use crate::drive::{AboutInfo, DriveClient, DriveError};
 use crate::engine::Engine;
 use crate::files;
+use crate::gallery;
 use crate::nvidia::{self, GalleryInfo};
 use crate::oauth::{self, AuthorizeOptions};
 use crate::oauth_config;
@@ -179,6 +180,20 @@ pub struct FolderPreview {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearThumbnailsOutcome {
+    pub removed_files: u64,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearHistoryOutcome {
+    pub removed_jobs: u64,
+    pub removed_thumbnails: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SteamRuntimeInfo {
     settings: SteamSettings,
@@ -231,6 +246,17 @@ impl Service {
         uploads
             .recover_interrupted()
             .context("recover interrupted uploads at startup")?;
+        if let Ok(valid_job_ids) = uploads.all_job_ids() {
+            let pruned =
+                gallery::prune_thumbnail_cache(&paths.data_dir, &valid_job_ids, SystemTime::now());
+            if pruned.removed > 0 {
+                tracing::debug!(
+                    removed = pruned.removed,
+                    freed_bytes = pruned.freed_bytes,
+                    "pruned gallery thumbnail cache"
+                );
+            }
+        }
         let http = Client::builder()
             .user_agent(format!("ScreenshotUploader/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
@@ -1207,13 +1233,37 @@ impl Service {
                 .map_err(|_| anyhow!("configuration lock poisoned"))?;
             store.delete(id)?;
         }
+        let job_ids: HashSet<i64> = self.uploads.job_ids_for_config(id)?.into_iter().collect();
         self.uploads.delete_config(id)?;
+        let removed = gallery::remove_thumbnails_for_jobs(&self.paths.data_dir, &job_ids);
+        if removed > 0 {
+            tracing::debug!(config = %id, removed, "removed cached thumbnails for deleted configuration");
+        }
         // Only legacy per-folder credentials use the config ID as key. Account
         // credentials remain available for other folders until explicitly revoked.
         if let Err(err) = self.credentials.delete_async(id).await {
             tracing::warn!(config = %id, error = %err, "remove legacy per-folder Google credentials");
         }
         self.reload().await
+    }
+
+    pub fn clear_thumbnail_cache(&self) -> Result<ClearThumbnailsOutcome> {
+        let (removed_files, freed_bytes) = gallery::clear_thumbnail_cache(&self.paths.data_dir)?;
+        Ok(ClearThumbnailsOutcome {
+            removed_files,
+            freed_bytes,
+        })
+    }
+
+    pub fn clear_upload_history(&self) -> Result<ClearHistoryOutcome> {
+        let removed_ids = self.uploads.clear_completed_history()?;
+        let job_ids: HashSet<i64> = removed_ids.iter().copied().collect();
+        let removed_thumbnails =
+            gallery::remove_thumbnails_for_jobs(&self.paths.data_dir, &job_ids);
+        Ok(ClearHistoryOutcome {
+            removed_jobs: removed_ids.len() as u64,
+            removed_thumbnails,
+        })
     }
 
     pub async fn retry_config(&self, id: &str) -> Result<()> {
@@ -1688,7 +1738,6 @@ impl Service {
                     if let Some(account_id) = about.permission_id.clone() {
                         tracing::info!(
                             config = %config.id,
-                            account = %account_id,
                             "migrated legacy per-folder Google credentials"
                         );
                         let used_fallback = self
@@ -1765,14 +1814,7 @@ impl Service {
             .clone()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("Google did not return an account identifier"))?;
-        tracing::info!(
-            name = about.display_name.as_deref().unwrap_or("unknown"),
-            email = about.email_address.as_deref().unwrap_or("unknown"),
-            permission_id = %account_id,
-            storage_limit = ?about.storage_limit,
-            storage_usage = ?about.storage_usage,
-            "verified Google Drive access"
-        );
+        tracing::info!("verified Google Drive access");
         let used_fallback = self
             .save_account_connection(&account_id, &token, &about)
             .await?;
@@ -2612,6 +2654,115 @@ mod tests {
         let stats = service.uploads.stats(&config.id).unwrap();
         assert_eq!(stats.uploaded, 0);
         assert_eq!(stats.queued, 1);
+        service.engine.shutdown().await;
+    }
+
+    #[test]
+    fn clearing_upload_history_and_thumbnails_preserves_active_jobs() {
+        let dir = tempdir().unwrap();
+        let service = test_service(dir.path());
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                "/tmp/done.png",
+                "done.png",
+                "fp-done",
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        let done = service
+            .uploads
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        service.uploads.mark_success(&done, "remote-id").unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                "/tmp/active.png",
+                "active.png",
+                "fp-active",
+                "md5",
+                "account",
+                "Screenshots",
+            )
+            .unwrap();
+        let active = service
+            .uploads
+            .gallery_records(10)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.state == "queued")
+            .unwrap();
+
+        let cache_dir = crate::gallery::thumbnail_cache_dir(&service.paths.data_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join(format!("{}-1-1.jpg", done.id)), b"done").unwrap();
+        std::fs::write(cache_dir.join(format!("{}-1-1.jpg", active.id)), b"active").unwrap();
+
+        let cleared = service.clear_upload_history().unwrap();
+        assert_eq!(cleared.removed_jobs, 1);
+        assert_eq!(cleared.removed_thumbnails, 1);
+        assert!(!cache_dir.join(format!("{}-1-1.jpg", done.id)).exists());
+        assert!(cache_dir.join(format!("{}-1-1.jpg", active.id)).exists());
+        let remaining = service.uploads.gallery_records(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].state, "queued");
+
+        let thumbnails = service.clear_thumbnail_cache().unwrap();
+        assert_eq!(thumbnails.removed_files, 1);
+        assert_eq!(thumbnails.freed_bytes, 6);
+        assert!(!cache_dir.join(format!("{}-1-1.jpg", active.id)).exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_config_removes_its_thumbnails() {
+        let dir = tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let service = test_service(dir.path());
+        let config = {
+            let mut store = service.configs.lock().unwrap();
+            store
+                .add(ConfigInput {
+                    name: "Folder".into(),
+                    local_root: source_root.to_string_lossy().into_owned(),
+                    remote_root: "Folder".into(),
+                    enabled: Some(false),
+                    include_extensions: None,
+                    exclude_patterns: None,
+                    account_id: None,
+                    include_existing: Some(true),
+                })
+                .unwrap()
+        };
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                "/tmp/shot.png",
+                "shot.png",
+                "fp",
+                "md5",
+                "",
+                "Folder",
+            )
+            .unwrap();
+        let job_id = service.uploads.gallery_records(10).unwrap()[0].id;
+        let cache_dir = crate::gallery::thumbnail_cache_dir(&service.paths.data_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let thumbnail = cache_dir.join(format!("{job_id}-1-1.jpg"));
+        std::fs::write(&thumbnail, b"thumb").unwrap();
+
+        service.delete_config(&config.id).await.unwrap();
+
+        assert!(!thumbnail.exists());
+        assert!(service.uploads.gallery_records(10).unwrap().is_empty());
+        assert!(service.configs.lock().unwrap().get(&config.id).is_none());
         service.engine.shutdown().await;
     }
 

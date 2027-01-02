@@ -408,7 +408,6 @@ fn load_fallback_token(
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
                         tracing::warn!(
-                            path = %path.display(),
                             error = %err,
                             "remove legacy OAuth token fallback file"
                         );
@@ -529,8 +528,6 @@ fn migrate_legacy_token_files(legacy_dir: &Path, token_dir: &Path) -> Result<()>
                     })?;
                 }
                 tracing::warn!(
-                    source = %source.display(),
-                    destination = %destination.display(),
                     "legacy OAuth token file was not migrated because a different destination file exists"
                 );
             }

@@ -767,7 +767,7 @@ fn load_cache(path: &Path) -> HashMap<u32, CachedGame> {
         return HashMap::new();
     };
     let Ok(file) = serde_json::from_slice::<CacheFile>(&bytes) else {
-        tracing::warn!(path = %path.display(), "ignoring unreadable Steam game cache");
+        tracing::warn!("ignoring unreadable Steam game cache");
         return HashMap::new();
     };
     file.games

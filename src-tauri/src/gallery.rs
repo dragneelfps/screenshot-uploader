@@ -1,11 +1,13 @@
 //! Custom `gallery://` protocol used to display local screenshots in the
 //! Gallery. Files are served by their upload ID, never by an arbitrary path.
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use tauri::http::{Response, StatusCode, Uri, header};
 
@@ -14,7 +16,18 @@ use crate::service::Service;
 
 const THUMB_WIDTH: u32 = 640;
 const THUMB_HEIGHT: u32 = 400;
+const THUMB_CACHE_DIR: &str = "gallery_thumbs";
+pub const THUMBNAIL_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const THUMBNAIL_CACHE_MAX_AGE_DAYS: u64 = 30;
+pub const THUMBNAIL_CACHE_MAX_AGE: Duration =
+    Duration::from_secs(THUMBNAIL_CACHE_MAX_AGE_DAYS * 24 * 60 * 60);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThumbnailPruneStats {
+    pub removed: u64,
+    pub freed_bytes: u64,
+}
 
 pub fn asset_response(service: &Service, uri: &Uri) -> Response<Vec<u8>> {
     let Some(id) = uri
@@ -54,7 +67,9 @@ fn image_response(bytes: Vec<u8>, content_type: &'static str) -> Response<Vec<u8
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        // Screenshots are private local files. Preventing WebView disk caching
+        // keeps copies out of the browser cache; thumbnails have their own cache.
+        .header(header::CACHE_CONTROL, "no-store")
         .header("x-content-type-options", "nosniff")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(bytes)
@@ -69,7 +84,7 @@ fn thumbnail_bytes(service: &Service, id: i64, path: &Path) -> Option<Vec<u8>> {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    let cache_dir = service.paths.data_dir.join("gallery_thumbs");
+    let cache_dir = thumbnail_cache_dir(&service.paths.data_dir);
     let cache_path = cache_dir.join(format!("{id}-{modified_ms}-{}.jpg", metadata.len()));
     if let Ok(bytes) = fs::read(&cache_path) {
         return Some(bytes);
@@ -93,11 +108,176 @@ fn thumbnail_bytes(service: &Service, id: i64, path: &Path) -> Option<Vec<u8>> {
             ".{id}-{}.tmp",
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        if fs::write(&temp, &bytes).is_ok() && fs::rename(&temp, &cache_path).is_err() {
+        let written = fs::write(&temp, &bytes).is_ok();
+        let renamed = written && fs::rename(&temp, &cache_path).is_ok();
+        if !renamed {
             let _ = fs::remove_file(&temp);
+        } else {
+            remove_superseded_thumbnails(&cache_dir, id, &cache_path);
         }
     }
     Some(bytes)
+}
+
+pub fn thumbnail_cache_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(THUMB_CACHE_DIR)
+}
+
+fn filename_job_id(name: &str) -> Option<i64> {
+    let name = name.strip_prefix('.').unwrap_or(name);
+    let (id, _) = name.split_once('-')?;
+    id.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn thumbnail_job_id(name: &str) -> Option<i64> {
+    if name.starts_with('.') || !name.ends_with(".jpg") {
+        return None;
+    }
+    filename_job_id(name)
+}
+
+fn remove_superseded_thumbnails(cache_dir: &Path, job_id: i64, keep: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let keep_name = keep.file_name();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name() == keep_name || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if filename_job_id(name) == Some(job_id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes all cached thumbnails belonging to the given upload job IDs.
+/// Returns the number of files removed.
+pub fn remove_thumbnails_for_jobs(data_dir: &Path, job_ids: &HashSet<i64>) -> u64 {
+    if job_ids.is_empty() {
+        return 0;
+    }
+    let dir = thumbnail_cache_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if filename_job_id(name).is_some_and(|id| job_ids.contains(&id))
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Deletes every file in the thumbnail cache directory. Missing cache
+/// directories are treated as empty.
+pub fn clear_thumbnail_cache(data_dir: &Path) -> Result<(u64, u64)> {
+    let dir = thumbnail_cache_dir(data_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) => return Err(err).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut removed = 0u64;
+    let mut freed = 0u64;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let path = entry.path();
+        let metadata =
+            fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        if metadata.is_dir() {
+            fs::remove_dir_all(&path).with_context(|| format!("remove {}", path.display()))?;
+        } else {
+            fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        }
+        removed += 1;
+        freed = freed.saturating_add(metadata.len());
+    }
+    Ok((removed, freed))
+}
+
+/// Prunes temporary, malformed, orphaned, expired, and least-recently-used
+/// thumbnails so the cache stays within its configured size and age limits.
+pub fn prune_thumbnail_cache(
+    data_dir: &Path,
+    valid_job_ids: &HashSet<i64>,
+    now: SystemTime,
+) -> ThumbnailPruneStats {
+    prune_thumbnail_cache_with_limits(
+        &thumbnail_cache_dir(data_dir),
+        valid_job_ids,
+        THUMBNAIL_CACHE_MAX_BYTES,
+        THUMBNAIL_CACHE_MAX_AGE,
+        now,
+    )
+}
+
+fn prune_thumbnail_cache_with_limits(
+    dir: &Path,
+    valid_job_ids: &HashSet<i64>,
+    max_bytes: u64,
+    max_age: Duration,
+    now: SystemTime,
+) -> ThumbnailPruneStats {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return ThumbnailPruneStats::default();
+    };
+    let mut stats = ThumbnailPruneStats::default();
+    let mut retained: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let size = metadata.len();
+        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+        let expired = now.duration_since(modified).is_ok_and(|age| age > max_age);
+        let orphan = thumbnail_job_id(name).is_none_or(|id| !valid_job_ids.contains(&id));
+        if expired || orphan {
+            if fs::remove_file(&path).is_ok() {
+                stats.removed += 1;
+                stats.freed_bytes = stats.freed_bytes.saturating_add(size);
+            }
+            continue;
+        }
+        retained.push((path, size, modified));
+    }
+
+    let mut total_bytes: u64 = retained.iter().map(|(_, size, _)| *size).sum();
+    if total_bytes > max_bytes {
+        retained.sort_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)));
+        for (path, size, _) in retained {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+                stats.removed += 1;
+                stats.freed_bytes = stats.freed_bytes.saturating_add(size);
+            }
+        }
+    }
+    stats
 }
 
 fn text_error(status: StatusCode, message: &'static str) -> Response<Vec<u8>> {
@@ -127,6 +307,13 @@ mod tests {
     use super::*;
     use crate::paths::AppPaths;
     use tempfile::tempdir;
+
+    fn write_with_mtime(path: &Path, bytes: &[u8], modified: SystemTime) {
+        fs::write(path, bytes).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
 
     #[test]
     fn creates_cached_jpeg_thumbnails() {
@@ -176,11 +363,162 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/jpeg"
         );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            response.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
         assert_eq!(response.body(), &first);
+        let full_uri = format!("http://gallery.localhost/{job_id}")
+            .parse::<Uri>()
+            .unwrap();
+        let full_response = asset_response(&service, &full_uri);
+        assert_eq!(
+            full_response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         let second = thumbnail_bytes(&service, job_id, &source).unwrap();
         assert_eq!(first, second);
         let decoded = image::load_from_memory(&first).unwrap();
         assert!(decoded.width() <= THUMB_WIDTH);
         assert!(decoded.height() <= THUMB_HEIGHT);
+    }
+
+    #[test]
+    fn writing_a_new_thumbnail_removes_superseded_files_and_temps() {
+        let dir = tempdir().unwrap();
+        let service = Service::new(
+            AppPaths::from_roots(dir.path().join("config"), dir.path().join("data")).unwrap(),
+        )
+        .unwrap();
+        let source = dir.path().join("shot.png");
+        image::RgbImage::from_pixel(200, 120, image::Rgb([10, 20, 30]))
+            .save(&source)
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                source.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let job_id = service.uploads.gallery_records(1).unwrap()[0].id;
+        let cache_dir = thumbnail_cache_dir(&service.paths.data_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+        let superseded = cache_dir.join(format!("{job_id}-1-1.jpg"));
+        let unrelated = cache_dir.join("999-1-1.jpg");
+        let temp = cache_dir.join(format!(".{job_id}-99.tmp"));
+        fs::write(&superseded, b"old").unwrap();
+        fs::write(&unrelated, b"other").unwrap();
+        fs::write(&temp, b"partial").unwrap();
+
+        let bytes = thumbnail_bytes(&service, job_id, &source).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(!superseded.exists());
+        assert!(!temp.exists());
+        assert!(unrelated.exists());
+        let current = cache_dir.join(format!(
+            "{job_id}-{}-{}.jpg",
+            fs::metadata(&source)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+            fs::metadata(&source).unwrap().len()
+        ));
+        assert!(current.exists());
+    }
+
+    #[test]
+    fn pruning_removes_temporary_orphaned_and_expired_thumbnails() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_dir = thumbnail_cache_dir(&data_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+        let now = SystemTime::now();
+        let recent = now - Duration::from_secs(60);
+        let old = now - THUMBNAIL_CACHE_MAX_AGE - Duration::from_secs(60);
+        write_with_mtime(&cache_dir.join("1-10-3.jpg"), b"valid", recent);
+        write_with_mtime(&cache_dir.join("2-10-3.jpg"), b"orphan", recent);
+        write_with_mtime(&cache_dir.join("3-10-3.jpg"), b"expired", old);
+        write_with_mtime(&cache_dir.join(".1-1.tmp"), b"temp", recent);
+        write_with_mtime(&cache_dir.join("not-a-thumb.jpg"), b"bad", recent);
+
+        let valid = HashSet::from([1, 3]);
+        let stats = prune_thumbnail_cache(&data_dir, &valid, now);
+        assert_eq!(stats.removed, 4);
+        assert!(cache_dir.join("1-10-3.jpg").exists());
+        assert!(!cache_dir.join("2-10-3.jpg").exists());
+        assert!(!cache_dir.join("3-10-3.jpg").exists());
+        assert!(!cache_dir.join(".1-1.tmp").exists());
+        assert!(!cache_dir.join("not-a-thumb.jpg").exists());
+    }
+
+    #[test]
+    fn pruning_enforces_size_cap_by_removing_oldest_thumbnails() {
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("gallery_thumbs");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        write_with_mtime(&cache_dir.join("1-1-1.jpg"), &[1u8; 100], now - day * 3);
+        write_with_mtime(&cache_dir.join("2-1-1.jpg"), &[2u8; 100], now - day * 2);
+        write_with_mtime(&cache_dir.join("3-1-1.jpg"), &[3u8; 100], now - day);
+        let valid = HashSet::from([1, 2, 3]);
+
+        let stats = prune_thumbnail_cache_with_limits(
+            &cache_dir,
+            &valid,
+            150,
+            THUMBNAIL_CACHE_MAX_AGE,
+            now,
+        );
+        assert_eq!(stats.removed, 2);
+        assert_eq!(stats.freed_bytes, 200);
+        assert!(!cache_dir.join("1-1-1.jpg").exists());
+        assert!(!cache_dir.join("2-1-1.jpg").exists());
+        assert!(cache_dir.join("3-1-1.jpg").exists());
+    }
+
+    #[test]
+    fn removing_job_thumbnails_only_touches_matching_jobs() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_dir = thumbnail_cache_dir(&data_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("1-10-3.jpg"), b"one").unwrap();
+        fs::write(cache_dir.join("10-10-3.jpg"), b"ten").unwrap();
+        fs::write(cache_dir.join(".1-2.tmp"), b"temp").unwrap();
+        fs::write(cache_dir.join("2-10-3.jpg"), b"two").unwrap();
+
+        let removed = remove_thumbnails_for_jobs(&data_dir, &HashSet::from([1]));
+        assert_eq!(removed, 2);
+        assert!(!cache_dir.join("1-10-3.jpg").exists());
+        assert!(!cache_dir.join(".1-2.tmp").exists());
+        assert!(cache_dir.join("10-10-3.jpg").exists());
+        assert!(cache_dir.join("2-10-3.jpg").exists());
+
+        let (cleared, freed) = clear_thumbnail_cache(&data_dir).unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(freed, 6);
+        assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+        assert_eq!(clear_thumbnail_cache(&data_dir).unwrap(), (0, 0));
     }
 }

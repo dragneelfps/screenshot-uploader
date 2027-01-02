@@ -19,6 +19,8 @@
     onQuit,
     onRevokeAccount,
     onNavigateSources,
+    onClearThumbnails,
+    onClearHistory,
   }: {
     status: AppStatus;
     autostart: boolean;
@@ -34,6 +36,8 @@
     onQuit: () => void;
     onRevokeAccount: (account: AccountView) => void;
     onNavigateSources: () => void;
+    onClearThumbnails: () => void;
+    onClearHistory: () => void;
   } = $props();
 
   function storagePercent(account: AccountView): number | null {
@@ -262,6 +266,26 @@
           </div>
           <button class="button ghost small" type="button" onclick={onOpenLog}>
             <Icon name="external" size={14} /> Open log
+          </button>
+        </div>
+        <div class="setting-row">
+          <span class="setting-icon"><Icon name="image" size={18} /></span>
+          <div class="setting-copy">
+            <strong>Cached thumbnails</strong>
+            <span>Delete cached gallery thumbnails. They are recreated when you browse the gallery.</span>
+          </div>
+          <button class="button ghost small quiet-danger" type="button" onclick={onClearThumbnails}>
+            Clear cached thumbnails
+          </button>
+        </div>
+        <div class="setting-row">
+          <span class="setting-icon"><Icon name="activity" size={18} /></span>
+          <div class="setting-copy">
+            <strong>Upload history</strong>
+            <span>Remove completed uploads, failures, and canceled items. Active queue entries are kept.</span>
+          </div>
+          <button class="button ghost small quiet-danger" type="button" onclick={onClearHistory}>
+            Clear upload history
           </button>
         </div>
         <div class="setting-row">

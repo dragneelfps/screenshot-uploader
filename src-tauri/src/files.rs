@@ -97,7 +97,7 @@ pub fn relative_path(root: &Path, candidate: &Path) -> Option<String> {
 }
 
 pub fn canonical_root(root: &Path) -> Result<PathBuf> {
-    fs::canonicalize(root).with_context(|| format!("resolve folder {}", root.display()))
+    fs::canonicalize(root).context("resolve watched folder")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,7 +322,17 @@ where
                     on_file(entry.into_path(), rel);
                 }
             }
-            Err(err) => tracing::warn!(error = %err, "walking folder for upload candidates"),
+            Err(err) => {
+                let relative = err
+                    .path()
+                    .and_then(|path| relative_path(&root, path))
+                    .unwrap_or_else(|| ".".to_owned());
+                let detail = err
+                    .io_error()
+                    .map(|error| format!("{:?}", error.kind()))
+                    .unwrap_or_else(|| "filesystem walk error".to_owned());
+                tracing::warn!(path = %relative, error = %detail, "walking folder for upload candidates");
+            }
         }
     }
     Ok(())

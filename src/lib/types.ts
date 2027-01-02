@@ -162,6 +162,16 @@ export interface RevokeOutcome {
   warning: string | null;
 }
 
+export interface ClearThumbnailsOutcome {
+  removedFiles: number;
+  freedBytes: number;
+}
+
+export interface ClearHistoryOutcome {
+  removedJobs: number;
+  removedThumbnails: number;
+}
+
 export interface UpdateStatus {
   currentVersion: string;
   latestVersion: string;

@@ -537,7 +537,7 @@ fn scan_once(
                     return;
                 }
                 if let Err(err) = store.remove_baseline(&config.id, &rel) {
-                    tracing::warn!(path = %path.display(), error = %err, "release file baseline");
+                    tracing::warn!(path = %rel, error = %err, "release file baseline");
                 }
             }
             match files::fingerprint_if_stable(&path, Duration::from_secs(2)) {
@@ -551,7 +551,7 @@ fn scan_once(
                         config.account_id.as_deref().unwrap_or(""),
                         &config.remote_root,
                     ) {
-                        tracing::warn!(path = %path.display(), error = %err, "queue discovered file");
+                        tracing::warn!(path = %rel, error = %err, "queue discovered file");
                         shared.set_error(
                             &config.id,
                             format!("Could not queue a discovered file: {err}"),
@@ -563,7 +563,10 @@ fn scan_once(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!(path = %path.display(), error = %err, "fingerprint file during scan")
+                    let message = err
+                        .to_string()
+                        .replace(&path.to_string_lossy().into_owned(), &rel);
+                    tracing::warn!(path = %rel, error = %message, "fingerprint file during scan")
                 }
             }
         },
@@ -620,7 +623,7 @@ async fn watch_root(
     shared.set_watcher_active(&config.id, true);
     shared.clear_error_with_prefix(&config.id, "Filesystem watcher");
     shared.clear_error_with_prefix(&config.id, "Filesystem scan failed");
-    tracing::info!(config = %config.id, root = %root.display(), "watching folder");
+    tracing::debug!(config = %config.id, "watching folder");
 
     let filter = Arc::new(FileFilter::new(config));
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
@@ -774,7 +777,7 @@ async fn verify_and_enqueue(
         config.account_id.as_deref().unwrap_or(""),
         &config.remote_root,
     ) {
-        tracing::warn!(path = %path.display(), error = %err, "queue changed file");
+        tracing::warn!(path = %relative, error = %err, "queue changed file");
         shared.set_error(
             &config.id,
             format!("Could not queue a discovered file: {err}"),
@@ -890,7 +893,7 @@ async fn process_job(
                 let message = format!("invalid Steam screenshot path: {}", job.relative_path);
                 let _ = store.mark_failed(job, &message);
                 shared.set_error(&job.config_id, message.clone());
-                tracing::error!(path = %job.local_path, error = %message, "upload failed permanently");
+                tracing::error!(path = %job.relative_path, error = %message, "upload failed permanently");
                 return false;
             };
             // Name resolution is cached and never blocks the watcher or other workers.
@@ -976,7 +979,7 @@ async fn process_job(
         Err(DriveError::Permanent { message, .. }) => {
             let _ = store.mark_failed(job, &message);
             shared.set_error(&job.config_id, message.clone());
-            tracing::error!(path = %job.local_path, error = %message, "upload failed permanently");
+            tracing::error!(path = %job.relative_path, error = %message, "upload failed permanently");
             false
         }
         Err(DriveError::AuthRequired(message)) => {
@@ -989,7 +992,7 @@ async fn process_job(
                 &job.config_id,
                 format!("Google Drive needs to be reconnected: {message}"),
             );
-            tracing::warn!(path = %job.local_path, error = %message, "upload requires reauthorization");
+            tracing::warn!(path = %job.relative_path, error = %message, "upload requires reauthorization");
             false
         }
         Err(DriveError::RateLimited {
@@ -1009,7 +1012,7 @@ async fn process_job(
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
             shared.set_error(&job.config_id, message.clone());
             tracing::warn!(
-                path = %job.local_path,
+                path = %job.relative_path,
                 attempt = job.attempts,
                 next = %next,
                 daily,
@@ -1025,7 +1028,7 @@ async fn process_job(
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
             shared.set_error(&job.config_id, message.clone());
             tracing::warn!(
-                path = %job.local_path,
+                path = %job.relative_path,
                 next = %next,
                 error = %message,
                 "Google Drive storage is full; upload paused"
@@ -1038,7 +1041,7 @@ async fn process_job(
             let _ = store.mark_retry(job, &message, next);
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
             shared.set_error(&job.config_id, message.clone());
-            tracing::warn!(path = %job.local_path, error = %message, "Google Drive configuration error");
+            tracing::warn!(path = %job.relative_path, error = %message, "Google Drive configuration error");
             false
         }
         Err(DriveError::Blocked(message)) => {
@@ -1047,7 +1050,7 @@ async fn process_job(
             let _ = store.mark_retry(job, &message, next);
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
             shared.set_error(&job.config_id, message.clone());
-            tracing::warn!(path = %job.local_path, error = %message, "Google Drive access blocked");
+            tracing::warn!(path = %job.relative_path, error = %message, "Google Drive access blocked");
             false
         }
         Err(DriveError::Transient(message)) => {
@@ -1055,7 +1058,7 @@ async fn process_job(
             let next = Utc::now() + delay;
             let _ = store.mark_retry(job, &message, next);
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
-            tracing::warn!(path = %job.local_path, attempt = job.attempts, next = %next, error = %message, "upload failed; will retry");
+            tracing::warn!(path = %job.relative_path, attempt = job.attempts, next = %next, error = %message, "upload failed; will retry");
             false
         }
     };

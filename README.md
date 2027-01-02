@@ -98,13 +98,17 @@ Start hidden in the tray with `--background`.
 
 ## Data locations
 
-| Platform | Configuration | Database, logs, and token fallback |
-|---|---|---|
-| Windows | `%APPDATA%\screenshot-uploader\config.json` | `%LOCALAPPDATA%\screenshot-uploader\` (`tokens\` for fallback files) |
-| macOS | `~/Library/Application Support/screenshot-uploader/config.json` | `~/Library/Caches/screenshot-uploader/` (`tokens/` for fallback files) |
-| Linux | `${XDG_CONFIG_HOME:-~/.config}/screenshot-uploader/config.json` | `${XDG_CACHE_HOME:-~/.cache}/screenshot-uploader/` (`tokens/` for fallback files) |
+| Platform | Configuration | Database, logs, tokens, and caches | WebView profile |
+|---|---|---|---|
+| Windows | `%APPDATA%\screenshot-uploader\config.json` | `%LOCALAPPDATA%\screenshot-uploader\` (`uploads.db`, `logs\`, `tokens\`, `steam_games.json`, `gallery_thumbs\`) | `%LOCALAPPDATA%\io.github.screenshot-uploader\` |
+| macOS | `~/Library/Application Support/screenshot-uploader/config.json` | `~/Library/Application Support/screenshot-uploader/` (same files) | Managed by the system WebKit view |
+| Linux | `${XDG_CONFIG_HOME:-~/.config}/screenshot-uploader/config.json` | `${XDG_DATA_HOME:-~/.local/share}/screenshot-uploader/` (same files) | Managed by the system WebKit view |
 
-Tokens are stored under the service name `screenshot-uploader` in the OS keychain. If the keychain is unavailable, they fall back to `tokens/` in the local data directory (shown above): encrypted with current-user DPAPI on Windows, or owner-only file permissions on macOS and Linux. Legacy fallback files are migrated from the configuration directory at startup. Logs rotate in `logs/app.log`.
+Tokens are stored under the service name `screenshot-uploader` in the OS keychain. If the keychain is unavailable, they fall back to `tokens/` in the local data directory (shown above): encrypted with current-user DPAPI on Windows, or owner-only file permissions on macOS and Linux. Legacy fallback files are migrated from the configuration directory at startup. On macOS and Linux, older builds stored the database, logs, tokens, and Steam cache under `~/Library/Caches/screenshot-uploader` or `${XDG_CACHE_HOME:-~/.cache}/screenshot-uploader`; startup migrates `uploads.db` together with its `-wal`/`-shm` files, `steam_games.json`, and fallback token files to the persistent data directory when the new database does not exist yet.
+
+Logs rotate daily, keeping the newest 7 daily files in `logs\app.<YYYY-MM-DD>.log` (older builds wrote `logs\app.log`). Default INFO logs avoid account identity (display name, email, account IDs) and absolute file paths; `RUST_LOG` can be set to adjust verbosity for diagnostics. Gallery thumbnails are cached in `gallery_thumbs\`, pruned at startup (up to 30 days old and capped at 256 MB), and cleaned when their folder or upload history is removed. The Settings page also provides **Clear cached thumbnails** and **Clear upload history** actions (history clearing keeps queued, uploading, and retrying jobs).
+
+On Windows, uninstalling removes the launch-at-login registry entry. In interactive uninstall the uninstaller offers to also delete local app data (`%APPDATA%\screenshot-uploader` and `%LOCALAPPDATA%\screenshot-uploader`), the WebView2 profile (`%LOCALAPPDATA%\io.github.screenshot-uploader`), and stored Windows Credential Manager tokens for `screenshot-uploader` (best-effort cleanup via a PowerShell Credential Manager helper). Silent uninstalls default to preserving user data unless `/DELETEAPPDATA` is passed. Uninstall never deletes your original screenshots or files already uploaded to Google Drive.
 
 ## Releases
 

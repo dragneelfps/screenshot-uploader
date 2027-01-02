@@ -449,7 +449,7 @@
     confirmState = {
       title: `Remove “${view.config.name}”?`,
       message:
-        "Its watcher and pending queue entries will be removed. Files already uploaded to Google Drive are not deleted.",
+        "Its watcher, pending queue entries, upload/gallery history, and cached thumbnails will be removed. Local files and files already uploaded to Google Drive are not deleted.",
       confirmLabel: "Remove folder",
       danger: true,
       action: async () => {
@@ -691,6 +691,42 @@
     } catch (err) {
       notify("error", `Could not open the log file: ${errorMessage(err)}`);
     }
+  }
+
+  function askClearThumbnails() {
+    confirmState = {
+      title: "Clear cached thumbnails?",
+      message:
+        "Cached gallery thumbnails will be deleted from local app data and recreated as you browse. Original screenshots and files already uploaded to Google Drive are not affected.",
+      confirmLabel: "Clear thumbnails",
+      danger: false,
+      action: async () => {
+        const outcome = await api.clearThumbnailCache();
+        confirmState = null;
+        await refresh(true);
+        if (view === "gallery") void loadGallery(false);
+        const count = outcome.removedFiles;
+        notify("success", `Cleared ${count} cached thumbnail${count === 1 ? "" : "s"}.`);
+      },
+    };
+  }
+
+  function askClearHistory() {
+    confirmState = {
+      title: "Clear upload history?",
+      message:
+        "Completed upload history (uploaded, failed, and canceled items) will be removed from Activity and Gallery, along with their cached thumbnails. Queued, uploading, and retrying jobs are kept. Local screenshots and files already uploaded to Google Drive are not deleted.",
+      confirmLabel: "Clear history",
+      danger: true,
+      action: async () => {
+        const outcome = await api.clearUploadHistory();
+        confirmState = null;
+        await refresh(true);
+        if (view === "gallery") void loadGallery(false);
+        const count = outcome.removedJobs;
+        notify("success", `Cleared ${count} history item${count === 1 ? "" : "s"}.`);
+      },
+    };
   }
 
   async function quitApp() {
@@ -935,6 +971,8 @@
               onQuit={() => void quitApp()}
               onRevokeAccount={(account) => askRevokeAccount(account)}
               onNavigateSources={() => navigate("sources")}
+              onClearThumbnails={askClearThumbnails}
+              onClearHistory={askClearHistory}
             />
           {/if}
         </div>

@@ -5,8 +5,10 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::config::{Config, ConfigInput};
+use crate::logging;
 use crate::service::{
-    AppStatus, ConnectOutcome, FolderPreview, GalleryItem, RevokeOutcome, Service,
+    AppStatus, ClearHistoryOutcome, ClearThumbnailsOutcome, ConnectOutcome, FolderPreview,
+    GalleryItem, RevokeOutcome, Service,
 };
 use crate::updates::UpdateStatus;
 
@@ -100,6 +102,28 @@ pub async fn set_enabled(
 #[tauri::command]
 pub async fn delete_config(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
     service.delete_config(&id).await.map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn clear_thumbnail_cache(
+    service: State<'_, Arc<Service>>,
+) -> Result<ClearThumbnailsOutcome, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.clear_thumbnail_cache())
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
+}
+
+#[tauri::command]
+pub async fn clear_upload_history(
+    service: State<'_, Arc<Service>>,
+) -> Result<ClearHistoryOutcome, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.clear_upload_history())
+        .await
+        .map_err(text_error)?
+        .map_err(text_error)
 }
 
 #[tauri::command]
@@ -217,7 +241,7 @@ pub async fn pick_folder() -> Option<String> {
 
 #[tauri::command]
 pub fn open_log(service: State<'_, Arc<Service>>) -> Result<(), String> {
-    open::that(&service.paths.log_file).map_err(text_error)
+    open::that(logging::latest_log_file(&service.paths.log_dir)).map_err(text_error)
 }
 
 #[tauri::command]
