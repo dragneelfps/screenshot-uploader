@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api, errorMessage } from "./lib/api";
   import type {
     AccountView,
@@ -89,7 +91,19 @@
   let updateStartupTimer: number | undefined;
   let updatePollTimer: number | undefined;
   let fallbackUpdateNotificationDay: string | null = null;
+  let pollingRunning = false;
+  let initialized = false;
+  let startupUpdateCheckDone = false;
+  let disposed = false;
+  let pageVisible = typeof document !== "undefined" ? document.visibilityState !== "hidden" : true;
+  let windowFocused = true;
+  let nativeWindowVisible = true;
+  let visibilityCheckSeq = 0;
+  let unlisteners: Array<() => void> = [];
 
+  const STATUS_POLL_INTERVAL_MS = 3_000;
+  const GALLERY_POLL_INTERVAL_MS = 20_000;
+  const UPDATE_STARTUP_DELAY_MS = 1_500;
   const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
   const UPDATE_NOTIFICATION_STORAGE_KEY = "screenshot-uploader.last-update-notification-day";
 
@@ -222,35 +236,187 @@
     if (view === "gallery") void loadGallery(false);
   }
 
+  function pollingAllowed(): boolean {
+    return mounted && pageVisible && nativeWindowVisible;
+  }
+
+  async function readNativeWindowVisible(): Promise<boolean | null> {
+    try {
+      const currentWindow = getCurrentWindow();
+      const [visible, minimized] = await Promise.all([
+        currentWindow.isVisible(),
+        currentWindow.isMinimized(),
+      ]);
+      return visible && !minimized;
+    } catch {
+      return null;
+    }
+  }
+
+  function stopPollingTimers() {
+    if (pollTimer !== undefined) {
+      window.clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+    if (galleryPollTimer !== undefined) {
+      window.clearInterval(galleryPollTimer);
+      galleryPollTimer = undefined;
+    }
+    if (updateStartupTimer !== undefined) {
+      window.clearTimeout(updateStartupTimer);
+      updateStartupTimer = undefined;
+    }
+    if (updatePollTimer !== undefined) {
+      window.clearInterval(updatePollTimer);
+      updatePollTimer = undefined;
+    }
+  }
+
+  function startPollingTimers() {
+    if (!pollingAllowed()) return;
+    if (pollTimer === undefined) {
+      pollTimer = window.setInterval(() => {
+        if (pollingAllowed() && !connecting) void refresh(true);
+      }, STATUS_POLL_INTERVAL_MS);
+    }
+    if (galleryPollTimer === undefined) {
+      galleryPollTimer = window.setInterval(() => {
+        if (pollingAllowed() && view === "gallery" && status?.running && !connecting && !galleryLoading) {
+          void loadGallery(false);
+        }
+      }, GALLERY_POLL_INTERVAL_MS);
+    }
+    if (updateStartupTimer === undefined && !startupUpdateCheckDone) {
+      updateStartupTimer = window.setTimeout(() => {
+        updateStartupTimer = undefined;
+        if (!pollingAllowed()) return;
+        startupUpdateCheckDone = true;
+        if (!connecting) void checkUpdates(true);
+      }, UPDATE_STARTUP_DELAY_MS);
+    }
+    if (updatePollTimer === undefined) {
+      updatePollTimer = window.setInterval(() => {
+        if (pollingAllowed() && !connecting) void checkUpdates(true);
+      }, UPDATE_CHECK_INTERVAL_MS);
+    }
+  }
+
+  function syncPolling() {
+    if (!mounted) return;
+    if (pollingAllowed()) {
+      if (!pollingRunning) {
+        pollingRunning = true;
+        startPollingTimers();
+        if (!initialized) {
+          initialized = true;
+          void initialize();
+        } else {
+          if (!connecting) void refresh(true);
+          if (view === "gallery") void loadGallery(false);
+        }
+      } else {
+        startPollingTimers();
+      }
+    } else if (pollingRunning) {
+      pollingRunning = false;
+      stopPollingTimers();
+    }
+  }
+
+  async function refreshNativeVisibility() {
+    const seq = ++visibilityCheckSeq;
+    const visible = await readNativeWindowVisible();
+    if (!mounted || disposed || seq !== visibilityCheckSeq) return;
+    if (visible !== null) nativeWindowVisible = visible;
+    syncPolling();
+  }
+
   onMount(() => {
     mounted = true;
-    void initialize();
-    pollTimer = window.setInterval(() => {
-      if (!connecting) void refresh(true);
-    }, 3000);
-    galleryPollTimer = window.setInterval(() => {
-      if (view === "gallery" && status?.running && !connecting && !galleryLoading) {
-        void loadGallery(false);
+    disposed = false;
+    pageVisible = typeof document !== "undefined" ? document.visibilityState !== "hidden" : true;
+    const handleVisibilityChange = () => {
+      pageVisible = document.visibilityState !== "hidden";
+      if (pageVisible) {
+        void refreshNativeVisibility();
+      } else {
+        syncPolling();
       }
-    }, 20000);
-    updateStartupTimer = window.setTimeout(() => {
-      if (!connecting) void checkUpdates(true);
-    }, 1500);
-    updatePollTimer = window.setInterval(() => {
-      if (!connecting) void checkUpdates(true);
-    }, UPDATE_CHECK_INTERVAL_MS);
+    };
+    const handleFocus = () => {
+      windowFocused = true;
+      nativeWindowVisible = true;
+      syncPolling();
+    };
+    const handleBlur = () => {
+      windowFocused = false;
+      syncPolling();
+    };
     const handleHashChange = () => {
       view = viewFromHash();
       if (view === "gallery") void loadGallery(false);
     };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", handleFocus);
+    window.addEventListener("blur", handleBlur);
     window.addEventListener("hashchange", handleHashChange);
+
+    let tauriSetupDisposed = false;
+    void (async () => {
+      try {
+        const currentWindow = getCurrentWindow();
+        const [unlistenFocus, unlistenResized, unlistenVisibility] = await Promise.all([
+          currentWindow.onFocusChanged(({ payload: focused }) => {
+            windowFocused = focused;
+            if (focused) nativeWindowVisible = true;
+            syncPolling();
+            if (focused) void refreshNativeVisibility();
+          }),
+          currentWindow.onResized(() => {
+            void refreshNativeVisibility();
+          }),
+          listen<boolean>("window-visibility", (event) => {
+            nativeWindowVisible = event.payload;
+            if (event.payload) {
+              windowFocused = true;
+              syncPolling();
+            } else {
+              syncPolling();
+            }
+          }),
+        ]);
+        if (tauriSetupDisposed) {
+          unlistenFocus();
+          unlistenResized();
+          unlistenVisibility();
+          return;
+        }
+        unlisteners.push(unlistenFocus, unlistenResized, unlistenVisibility);
+      } catch {
+        // Browser-only development falls back to document visibility/focus events.
+      }
+    })();
+
+    void (async () => {
+      const seq = ++visibilityCheckSeq;
+      const native = await readNativeWindowVisible();
+      if (!mounted || tauriSetupDisposed || seq !== visibilityCheckSeq) return;
+      if (native !== null) nativeWindowVisible = native;
+      syncPolling();
+    })();
+
     return () => {
       mounted = false;
+      disposed = true;
+      tauriSetupDisposed = true;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", handleFocus);
+      window.removeEventListener("blur", handleBlur);
       window.removeEventListener("hashchange", handleHashChange);
-      if (pollTimer) window.clearInterval(pollTimer);
-      if (galleryPollTimer) window.clearInterval(galleryPollTimer);
-      if (updateStartupTimer) window.clearTimeout(updateStartupTimer);
-      if (updatePollTimer) window.clearInterval(updatePollTimer);
+      for (const unlisten of unlisteners) unlisten();
+      unlisteners = [];
+      pollingRunning = false;
+      stopPollingTimers();
     };
   });
 
@@ -442,6 +608,7 @@
     } finally {
       connecting = null;
       await refresh(true);
+      syncPolling();
     }
   }
 

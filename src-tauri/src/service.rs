@@ -26,7 +26,7 @@ use crate::oauth::{self, AuthorizeOptions};
 use crate::oauth_config;
 use crate::paths::AppPaths;
 use crate::steam::{self, AccountSelection, SteamAccount, SteamInstallation};
-use crate::store::{AccountRecord, QueueStats, UploadStore};
+use crate::store::{AccountRecord, GalleryMetadataUpdate, QueueStats, UploadStore};
 use crate::updates::{self, UpdateStatus};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -845,12 +845,52 @@ impl Service {
         })
     }
 
-    /// Returns local screenshots for the gallery. Ordering uses the image file's
-    /// filesystem creation time (falling back to modification time), never the
-    /// upload/enqueue timestamp.
+    /// Computes and persists media metadata for gallery rows that have not
+    /// been read yet. Rows whose local file is missing stay uncached so they
+    /// are skipped (and retried cheaply) on the next load.
+    fn populate_missing_gallery_metadata(&self) -> Result<()> {
+        let candidates = self.uploads.gallery_metadata_candidates()?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut updates = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let local_path = files::clean_path(Path::new(&candidate.local_path));
+            let Ok(metadata) = fs::metadata(&local_path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let modified = metadata.modified().ok().map(chrono::DateTime::<Utc>::from);
+            let image_created_at = metadata
+                .created()
+                .ok()
+                .map(chrono::DateTime::<Utc>::from)
+                .or(modified)
+                .unwrap_or(candidate.created_at);
+            let dimensions = files::image_dimensions(&local_path);
+            updates.push(GalleryMetadataUpdate {
+                id: candidate.id,
+                fingerprint: candidate.fingerprint,
+                width: dimensions.map(|(width, _)| width),
+                height: dimensions.map(|(_, height)| height),
+                image_created_at: image_created_at.timestamp_millis(),
+                file_modified_at: modified.map(|time| time.timestamp_millis()),
+                file_size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+            });
+        }
+        self.uploads.update_gallery_metadata(&updates)
+    }
+
+    /// Returns local screenshots for the gallery. Cached media metadata is
+    /// reused without touching local files; ordering follows the image file's
+    /// persisted capture time (creation time, falling back to modification
+    /// time), never the upload/enqueue timestamp.
     pub fn gallery(&self) -> Result<Vec<GalleryItem>> {
         const MAX_GALLERY_ITEMS: usize = 5000;
 
+        self.populate_missing_gallery_metadata()?;
         let records = self.uploads.gallery_records(MAX_GALLERY_ITEMS)?;
         if records.is_empty() {
             return Ok(Vec::new());
@@ -915,6 +955,9 @@ impl Service {
                 // Steam stores small preview copies alongside full screenshots.
                 continue;
             }
+            let Some(image_created_at) = record.image_created_at else {
+                continue;
+            };
 
             let meta = config_meta.get(&record.config_id).cloned().or_else(|| {
                 if is_steam {
@@ -951,21 +994,6 @@ impl Service {
                 remote_root.as_str()
             };
 
-            let local_path = files::clean_path(Path::new(&record.local_path));
-            let Ok(metadata) = fs::metadata(&local_path) else {
-                continue;
-            };
-            if !metadata.is_file() {
-                continue;
-            }
-            let modified = metadata.modified().ok().map(chrono::DateTime::<Utc>::from);
-            let image_created_at = metadata
-                .created()
-                .ok()
-                .map(chrono::DateTime::<Utc>::from)
-                .or(modified)
-                .unwrap_or(record.created_at);
-
             let (title, destination) = match integration {
                 Some(IntegrationKind::Steam) => {
                     if let Some(app_id) = relative
@@ -975,11 +1003,7 @@ impl Service {
                     {
                         let game_name = game_name_cache
                             .entry(app_id)
-                            .or_insert_with(|| {
-                                self.engine
-                                    .steam_game_name(app_id)
-                                    .or_else(|| steam::installed_game_name(app_id))
-                            })
+                            .or_insert_with(|| self.engine.steam_game_name(app_id))
                             .clone();
                         let title = game_name
                             .clone()
@@ -1012,10 +1036,6 @@ impl Service {
             };
 
             let file_name = relative.rsplit('/').next().unwrap_or(&relative).to_owned();
-            let (width, height) = match files::image_dimensions(&local_path) {
-                Some((width, height)) => (Some(width), Some(height)),
-                None => (None, None),
-            };
             let remote_file_id = {
                 let trimmed = record.remote_file_id.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -1030,15 +1050,14 @@ impl Service {
                 is_steam,
                 is_nvidia,
                 state: record.state,
-                bytes_total: if metadata.len() > 0 {
-                    metadata.len()
-                } else {
-                    record.bytes_total
-                },
-                width,
-                height,
+                bytes_total: record
+                    .file_size
+                    .filter(|size| *size > 0)
+                    .unwrap_or(record.bytes_total),
+                width: record.width,
+                height: record.height,
                 image_created_at,
-                image_modified_at: modified,
+                image_modified_at: record.file_modified_at,
                 uploaded_at: record.updated_at,
                 destination,
                 remote_file_id,
@@ -1046,12 +1065,6 @@ impl Service {
             });
         }
 
-        items.sort_by(|left, right| {
-            right
-                .image_created_at
-                .cmp(&left.image_created_at)
-                .then_with(|| right.job_id.cmp(&left.job_id))
-        });
         Ok(items)
     }
 
@@ -2504,6 +2517,176 @@ mod tests {
                 .all(|item| !item.relative_path.contains("/thumbnails/"))
         );
         assert!(items.iter().all(|item| item.file_name != "missing.png"));
+        service.engine.shutdown().await;
+    }
+
+    fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[tokio::test]
+    async fn gallery_caches_media_metadata_and_resets_on_fingerprint_change() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Shots".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: None,
+                include_existing: None,
+            })
+            .unwrap();
+        let path = folder.join("shot.png");
+        std::fs::write(&path, png_with_dimensions(640, 360)).unwrap();
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                path.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp-1",
+                "md5-1",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+
+        let items = service.gallery().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].width, items[0].height), (Some(640), Some(360)));
+        assert_eq!(items[0].bytes_total, 24);
+
+        let conn = rusqlite::Connection::open(&service.paths.database).unwrap();
+        type CachedRow = (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let cached: CachedRow = conn
+            .query_row(
+                "SELECT width, height, image_created_at, file_modified_at, file_size \
+                 FROM uploads WHERE relative_path = 'shot.png'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(cached.0, Some(640));
+        assert_eq!(cached.1, Some(360));
+        assert!(cached.2.is_some());
+        assert!(cached.3.is_some());
+        assert_eq!(cached.4, Some(24));
+        drop(conn);
+
+        // Without a fingerprint change the cached metadata is reused and the
+        // local file is not read again.
+        let mut rewritten = png_with_dimensions(100, 50);
+        rewritten.resize(124, 0);
+        std::fs::write(&path, rewritten).unwrap();
+        let cached_items = service.gallery().unwrap();
+        assert_eq!(
+            (cached_items[0].width, cached_items[0].height),
+            (Some(640), Some(360))
+        );
+        assert_eq!(cached_items[0].bytes_total, 24);
+
+        service
+            .uploads
+            .enqueue(
+                &config.id,
+                path.to_string_lossy().as_ref(),
+                "shot.png",
+                "fp-2",
+                "md5-2",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let refreshed = service.gallery().unwrap();
+        assert_eq!(
+            (refreshed[0].width, refreshed[0].height),
+            (Some(100), Some(50))
+        );
+        assert_eq!(refreshed[0].bytes_total, 124);
+        service.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gallery_orders_by_capture_time_even_when_row_ids_are_reversed() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let service = test_service(dir.path());
+        let config = service
+            .configs
+            .lock()
+            .unwrap()
+            .add(ConfigInput {
+                name: "Shots".into(),
+                local_root: folder.to_string_lossy().into_owned(),
+                remote_root: "Screenshots".into(),
+                enabled: Some(false),
+                include_extensions: Some(vec![".png".into()]),
+                exclude_patterns: None,
+                account_id: None,
+                include_existing: None,
+            })
+            .unwrap();
+        let older = folder.join("older.png");
+        std::fs::write(&older, png_with_dimensions(320, 200)).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        let newer = folder.join("newer.png");
+        std::fs::write(&newer, png_with_dimensions(800, 600)).unwrap();
+
+        // Enqueue the newer capture first so the older capture has the higher ID.
+        for (path, name, fp) in [
+            (&newer, "newer.png", "fp-new"),
+            (&older, "older.png", "fp-old"),
+        ] {
+            service
+                .uploads
+                .enqueue(
+                    &config.id,
+                    path.to_string_lossy().as_ref(),
+                    name,
+                    fp,
+                    "md5",
+                    "",
+                    "Screenshots",
+                )
+                .unwrap();
+        }
+        let items: Vec<_> = service
+            .gallery()
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.config_id == config.id)
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].file_name, "newer.png");
+        assert_eq!(items[1].file_name, "older.png");
         service.engine.shutdown().await;
     }
 

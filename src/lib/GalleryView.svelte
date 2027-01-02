@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import type { AppStatus, GalleryItem } from "./types";
   import Icon from "./Icon.svelte";
   import {
@@ -52,6 +53,7 @@
     status: DayStatus;
     today: boolean;
   };
+  type IndexedGalleryItem = { item: GalleryItem; search: string; created: number };
 
   const PAGE_SIZE = 30;
   const VIEW_STORAGE_KEY = "screenshot-uploader.gallery-view";
@@ -73,6 +75,8 @@
   let viewMode = $state<GalleryMode>(storedViewMode());
   let filter = $state<GalleryFilter>("all");
   let query = $state("");
+  let appliedQuery = $state("");
+  let queryTimer: number | undefined;
   let sortOrder = $state<SortOrder>("newest");
   let visibleLimit = $state(PAGE_SIZE);
   let selectedId = $state<number | null>(null);
@@ -183,19 +187,36 @@
     return result;
   });
 
+  let indexedItems = $derived.by((): IndexedGalleryItem[] =>
+    allItems.map((item) => ({
+      item,
+      search:
+        `${item.fileName} ${item.title} ${item.configName} ${item.relativePath} ${item.destination}`.toLowerCase(),
+      created: createdTime(item),
+    })),
+  );
+
+  let sortedItems = $derived.by(() => {
+    const items = [...indexedItems];
+    const direction = sortOrder === "newest" ? 1 : -1;
+    items.sort((left, right) => {
+      const delta = right.created - left.created;
+      if (delta !== 0) return direction === 1 ? delta : -delta;
+      const idDelta = right.item.jobId - left.item.jobId;
+      return direction === 1 ? idDelta : -idDelta;
+    });
+    return items;
+  });
+
   let filtered = $derived.by(() => {
-    const search = query.trim().toLowerCase();
-    const list = allItems.filter((item) => {
-      if (!matchesFilter(item, filter)) return false;
-      if (!search) return true;
-      const haystack = `${item.fileName} ${item.title} ${item.configName} ${item.relativePath} ${item.destination}`;
-      return haystack.toLowerCase().includes(search);
-    });
-    return list.sort((left, right) => {
-      const delta = createdTime(right) - createdTime(left);
-      if (delta !== 0) return sortOrder === "newest" ? delta : -delta;
-      return sortOrder === "newest" ? right.jobId - left.jobId : left.jobId - right.jobId;
-    });
+    const search = appliedQuery;
+    const list: GalleryItem[] = [];
+    for (const entry of sortedItems) {
+      if (!matchesFilter(entry.item, filter)) continue;
+      if (search && !entry.search.includes(search)) continue;
+      list.push(entry.item);
+    }
+    return list;
   });
 
   let visibleItems = $derived(filtered.slice(0, visibleLimit));
@@ -299,17 +320,41 @@
     visibleLimit = PAGE_SIZE;
   }
 
+  function scheduleQuery(value: string) {
+    if (queryTimer !== undefined) window.clearTimeout(queryTimer);
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) {
+      queryTimer = undefined;
+      appliedQuery = "";
+      return;
+    }
+    queryTimer = window.setTimeout(() => {
+      queryTimer = undefined;
+      appliedQuery = normalized;
+    }, 120);
+  }
+
   function handleQueryInput(event: Event) {
     preserveSelection();
     query = (event.currentTarget as HTMLInputElement).value;
     visibleLimit = PAGE_SIZE;
+    scheduleQuery(query);
   }
 
   function clearQuery() {
     preserveSelection();
+    if (queryTimer !== undefined) {
+      window.clearTimeout(queryTimer);
+      queryTimer = undefined;
+    }
     query = "";
+    appliedQuery = "";
     visibleLimit = PAGE_SIZE;
   }
+
+  onDestroy(() => {
+    if (queryTimer !== undefined) window.clearTimeout(queryTimer);
+  });
 
   function toggleSort() {
     preserveSelection();

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -127,16 +127,42 @@ pub fn clean_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+const IMAGE_HEADER_LEN: usize = 32;
+const JPEG_READ_BUFFER: usize = 4 * 1024;
+const JPEG_SCAN_CAP: u64 = 512 * 1024;
+
 /// Reads just enough of an image header to determine its pixel dimensions.
 /// Supports PNG, JPEG, GIF, BMP, and WebP without decoding the full image.
+/// Non-JPEG formats need at most the first 32 bytes; JPEG markers are scanned
+/// incrementally, skipping segment payloads up to a bounded cap for malformed
+/// files.
 pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let mut data = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(512 * 1024)
-        .read_to_end(&mut data)
-        .ok()?;
-    parse_image_dimensions(&data)
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; IMAGE_HEADER_LEN];
+    let read = read_prefix(&mut file, &mut header)?;
+    let data = &header[..read];
+    if let Some(dimensions) = parse_image_dimensions(data) {
+        return Some(dimensions);
+    }
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut reader = BufReader::with_capacity(JPEG_READ_BUFFER, file);
+        reader.seek(SeekFrom::Start(2)).ok()?;
+        return jpeg_dimensions_stream(&mut reader);
+    }
+    None
+}
+
+fn read_prefix(file: &mut File, buffer: &mut [u8]) -> Option<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
 }
 
 fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -155,9 +181,6 @@ fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         let height = i32::from_le_bytes(data[22..26].try_into().ok()?).unsigned_abs();
         return (width > 0 && height > 0).then_some((width, height));
     }
-    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
-        return jpeg_dimensions(data);
-    }
     if data.len() >= 30 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
         match &data[12..16] {
             b"VP8X" => {
@@ -165,12 +188,12 @@ fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
                 let height = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
                 return (width > 0 && height > 0).then_some((width, height));
             }
-            b"VP8 " if data.len() >= 30 => {
+            b"VP8 " => {
                 let width = (u16::from_le_bytes(data[26..28].try_into().ok()?) & 0x3FFF) as u32;
                 let height = (u16::from_le_bytes(data[28..30].try_into().ok()?) & 0x3FFF) as u32;
                 return (width > 0 && height > 0).then_some((width, height));
             }
-            b"VP8L" if data.len() >= 25 && data[20] == 0x2F => {
+            b"VP8L" if data[20] == 0x2F => {
                 let bits = u32::from_le_bytes(data[21..25].try_into().ok()?);
                 let width = 1 + (bits & 0x3FFF);
                 let height = 1 + ((bits >> 14) & 0x3FFF);
@@ -182,30 +205,45 @@ fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    let mut index = 2usize;
-    while index + 1 < data.len() {
-        if data[index] != 0xFF {
-            index += 1;
+fn jpeg_dimensions_stream(reader: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
+    let mut scanned = 2u64;
+    loop {
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).ok()?;
+        scanned += 1;
+        if scanned > JPEG_SCAN_CAP {
+            return None;
+        }
+        if byte[0] != 0xFF {
             continue;
         }
-        while index < data.len() && data[index] == 0xFF {
-            index += 1;
-        }
-        if index >= data.len() {
-            break;
-        }
-        let marker = data[index];
-        index += 1;
+        let marker = loop {
+            let mut next = [0u8; 1];
+            reader.read_exact(&mut next).ok()?;
+            scanned += 1;
+            if scanned > JPEG_SCAN_CAP {
+                return None;
+            }
+            if next[0] == 0xFF {
+                continue;
+            }
+            break next[0];
+        };
         if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             continue;
         }
-        if marker == 0xD9 || marker == 0xDA || index + 1 >= data.len() {
-            break;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
         }
-        let length = u16::from_be_bytes([data[index], data[index + 1]]) as usize;
-        if length < 2 || index + length > data.len() {
-            break;
+        let mut length_bytes = [0u8; 2];
+        reader.read_exact(&mut length_bytes).ok()?;
+        scanned += 2;
+        if scanned > JPEG_SCAN_CAP {
+            return None;
+        }
+        let length = u16::from_be_bytes(length_bytes) as usize;
+        if length < 2 {
+            return None;
         }
         if matches!(
             marker,
@@ -222,16 +260,26 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
                 | 0xCE
                 | 0xCF
         ) {
-            if length >= 7 {
-                let height = u16::from_be_bytes([data[index + 3], data[index + 4]]) as u32;
-                let width = u16::from_be_bytes([data[index + 5], data[index + 6]]) as u32;
-                return (width > 0 && height > 0).then_some((width, height));
+            if length < 7 {
+                return None;
             }
+            let mut segment = [0u8; 5];
+            reader.read_exact(&mut segment).ok()?;
+            scanned += 5;
+            if scanned > JPEG_SCAN_CAP {
+                return None;
+            }
+            let height = u16::from_be_bytes([segment[1], segment[2]]) as u32;
+            let width = u16::from_be_bytes([segment[3], segment[4]]) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        let skip = (length - 2) as u64;
+        scanned += skip;
+        if scanned > JPEG_SCAN_CAP {
             return None;
         }
-        index += length;
+        reader.seek(SeekFrom::Current(skip as i64)).ok()?;
     }
-    None
 }
 
 pub fn hash_file(path: &Path) -> Result<FileHashes> {
@@ -525,9 +573,76 @@ mod tests {
         fs::write(&gif_path, gif).unwrap();
         assert_eq!(image_dimensions(&gif_path), Some((320, 200)));
 
+        let mut bmp = vec![0u8; 26];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[18..22].copy_from_slice(&800i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-600i32).to_le_bytes());
+        let bmp_path = root.path().join("image.bmp");
+        fs::write(&bmp_path, bmp).unwrap();
+        assert_eq!(image_dimensions(&bmp_path), Some((800, 600)));
+
+        let mut webp = vec![0u8; 30];
+        webp[..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        let width_minus_one = 1280u32 - 1;
+        let height_minus_one = 720u32 - 1;
+        webp[24..27].copy_from_slice(&width_minus_one.to_le_bytes()[..3]);
+        webp[27..30].copy_from_slice(&height_minus_one.to_le_bytes()[..3]);
+        let webp_path = root.path().join("image.webp");
+        fs::write(&webp_path, webp).unwrap();
+        assert_eq!(image_dimensions(&webp_path), Some((1280, 720)));
+
         let invalid = root.path().join("invalid.png");
         fs::write(&invalid, b"not an image").unwrap();
         assert_eq!(image_dimensions(&invalid), None);
+    }
+
+    fn jpeg_with_padding_before_sof(padding: usize) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8];
+        let mut remaining = padding;
+        while remaining > 0 {
+            let payload = remaining.min(65_533 - 2);
+            let length = (payload + 2) as u16;
+            data.extend_from_slice(&[0xFF, 0xE1]);
+            data.extend_from_slice(&length.to_be_bytes());
+            data.resize(data.len() + payload, 0);
+            remaining -= payload;
+        }
+        data.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        data.extend_from_slice(&2160u16.to_be_bytes());
+        data.extend_from_slice(&3840u16.to_be_bytes());
+        data.extend_from_slice(&[0u8; 10]);
+        data
+    }
+
+    #[test]
+    fn jpeg_header_scan_skips_large_padding_and_bounds_malformed_files() {
+        let root = tempdir().unwrap();
+
+        let padded = root.path().join("padded.jpg");
+        fs::write(&padded, jpeg_with_padding_before_sof(128 * 1024)).unwrap();
+        assert_eq!(image_dimensions(&padded), Some((3840, 2160)));
+
+        let oversized = root.path().join("oversized.jpg");
+        fs::write(&oversized, jpeg_with_padding_before_sof(600 * 1024)).unwrap();
+        assert_eq!(image_dimensions(&oversized), None);
+
+        let truncated = root.path().join("truncated.jpg");
+        fs::write(&truncated, [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08]).unwrap();
+        assert_eq!(image_dimensions(&truncated), None);
+
+        let bad_length = root.path().join("bad-length.jpg");
+        fs::write(
+            &bad_length,
+            [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x00, 0x00, 0x00],
+        )
+        .unwrap();
+        assert_eq!(image_dimensions(&bad_length), None);
+
+        let empty = root.path().join("empty.jpg");
+        fs::write(&empty, []).unwrap();
+        assert_eq!(image_dimensions(&empty), None);
     }
 
     #[test]

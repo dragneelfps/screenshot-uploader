@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::commands::{
     WindowState, add_config, check_for_updates, clear_thumbnail_cache, clear_upload_history,
@@ -203,6 +203,7 @@ pub fn run() {
                     && !state.quitting.load(Ordering::SeqCst)
                 {
                     api.prevent_close();
+                    let _ = window.emit("window-visibility", false);
                     let _ = window.hide();
                 }
             }

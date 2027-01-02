@@ -63,15 +63,37 @@ pub struct UploadRecord {
 pub struct GalleryRecord {
     pub id: i64,
     pub config_id: String,
-    pub local_path: String,
     pub relative_path: String,
     pub state: String,
     pub bytes_total: u64,
     pub last_error: Option<String>,
     pub remote_file_id: String,
     pub remote_root: String,
-    pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub image_created_at: Option<DateTime<Utc>>,
+    pub file_modified_at: Option<DateTime<Utc>>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GalleryMetadataCandidate {
+    pub id: i64,
+    pub local_path: String,
+    pub fingerprint: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GalleryMetadataUpdate {
+    pub id: i64,
+    pub fingerprint: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub image_created_at: i64,
+    pub file_modified_at: Option<i64>,
+    pub file_size: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -123,6 +145,11 @@ impl UploadStore {
                 last_error TEXT NOT NULL DEFAULT '',
                 bytes_total INTEGER NOT NULL DEFAULT 0,
                 history_hidden INTEGER NOT NULL DEFAULT 0,
+                width INTEGER,
+                height INTEGER,
+                image_created_at INTEGER,
+                file_modified_at INTEGER,
+                file_size INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 UNIQUE(config_id, relative_path)
@@ -168,9 +195,19 @@ impl UploadStore {
             "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE uploads ADD COLUMN remote_root TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE uploads ADD COLUMN history_hidden INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE uploads ADD COLUMN width INTEGER",
+            "ALTER TABLE uploads ADD COLUMN height INTEGER",
+            "ALTER TABLE uploads ADD COLUMN image_created_at INTEGER",
+            "ALTER TABLE uploads ADD COLUMN file_modified_at INTEGER",
+            "ALTER TABLE uploads ADD COLUMN file_size INTEGER",
         ] {
             let _ = conn.execute(statement, []);
         }
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uploads_gallery \
+             ON uploads(history_hidden, image_created_at, id)",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             folder_locks: Mutex::new(HashMap::new()),
@@ -390,6 +427,26 @@ impl UploadStore {
                 history_hidden = CASE
                     WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.history_hidden
                     ELSE 0
+                END,
+                width = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.width
+                    ELSE NULL
+                END,
+                height = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.height
+                    ELSE NULL
+                END,
+                image_created_at = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.image_created_at
+                    ELSE NULL
+                END,
+                file_modified_at = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.file_modified_at
+                    ELSE NULL
+                END,
+                file_size = CASE
+                    WHEN uploads.fingerprint = excluded.fingerprint AND uploads.local_path = excluded.local_path THEN uploads.file_size
+                    ELSE NULL
                 END,
                 updated_at = CASE
                     WHEN uploads.fingerprint = excluded.fingerprint AND uploads.state <> 'canceled' THEN uploads.updated_at
@@ -874,37 +931,52 @@ impl UploadStore {
         Ok(records)
     }
 
-    /// Returns tracked files for the gallery, newest database rows first.
-    /// The service reconciles these against the local filesystem and sorts
-    /// them by the image's own creation time.
+    /// Returns tracked files for the gallery, ordered by persisted capture
+    /// time (newest first) and then row ID. Rows whose media metadata has not
+    /// been cached yet sort last.
     pub fn gallery_records(&self, limit: usize) -> Result<Vec<GalleryRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, config_id, local_path, relative_path, state, bytes_total, \
-                    last_error, remote_file_id, remote_root, created_at, updated_at \
+            "SELECT id, config_id, relative_path, state, bytes_total, last_error, \
+                    remote_file_id, remote_root, updated_at, \
+                    width, height, image_created_at, file_modified_at, file_size \
              FROM uploads \
              WHERE history_hidden = 0 \
-             ORDER BY id DESC \
+             ORDER BY image_created_at IS NULL, image_created_at DESC, id DESC \
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
-            let error: String = row.get(6)?;
-            let created: i64 = row.get(9)?;
-            let updated: i64 = row.get(10)?;
+            let error: String = row.get(5)?;
+            let updated: i64 = row.get(8)?;
             Ok(GalleryRecord {
                 id: row.get(0)?,
                 config_id: row.get(1)?,
-                local_path: row.get(2)?,
-                relative_path: row.get(3)?,
-                state: row.get(4)?,
-                bytes_total: row.get::<_, i64>(5)?.max(0) as u64,
+                relative_path: row.get(2)?,
+                state: row.get(3)?,
+                bytes_total: row.get::<_, i64>(4)?.max(0) as u64,
                 last_error: if error.is_empty() { None } else { Some(error) },
-                remote_file_id: row.get(7)?,
-                remote_root: row.get(8)?,
-                created_at: DateTime::from_timestamp(created, 0)
-                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                remote_file_id: row.get(6)?,
+                remote_root: row.get(7)?,
                 updated_at: DateTime::from_timestamp(updated, 0)
                     .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                width: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0),
+                height: row
+                    .get::<_, Option<i64>>(10)?
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0),
+                image_created_at: row
+                    .get::<_, Option<i64>>(11)?
+                    .and_then(DateTime::from_timestamp_millis),
+                file_modified_at: row
+                    .get::<_, Option<i64>>(12)?
+                    .and_then(DateTime::from_timestamp_millis),
+                file_size: row
+                    .get::<_, Option<i64>>(13)?
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as u64),
             })
         })?;
         let mut records = Vec::new();
@@ -912,6 +984,64 @@ impl UploadStore {
             records.push(row?);
         }
         Ok(records)
+    }
+
+    /// Returns visible gallery rows whose media metadata has not been cached
+    /// yet. The service computes and persists metadata for these once.
+    pub fn gallery_metadata_candidates(&self) -> Result<Vec<GalleryMetadataCandidate>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, local_path, fingerprint, created_at \
+             FROM uploads \
+             WHERE history_hidden = 0 AND image_created_at IS NULL \
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let created: i64 = row.get(3)?;
+            Ok(GalleryMetadataCandidate {
+                id: row.get(0)?,
+                local_path: row.get(1)?,
+                fingerprint: row.get(2)?,
+                created_at: DateTime::from_timestamp(created, 0)
+                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+            })
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
+    }
+
+    /// Persists computed gallery metadata. Fingerprint guards prevent a stale
+    /// compute from overwriting metadata reset by a changed file.
+    pub fn update_gallery_metadata(&self, updates: &[GalleryMetadataUpdate]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE uploads \
+                 SET width = ?1, height = ?2, image_created_at = ?3, \
+                     file_modified_at = ?4, file_size = ?5 \
+                 WHERE id = ?6 AND fingerprint = ?7 AND history_hidden = 0",
+            )?;
+            for update in updates {
+                stmt.execute(params![
+                    update.width.map(i64::from),
+                    update.height.map(i64::from),
+                    update.image_created_at,
+                    update.file_modified_at,
+                    update.file_size,
+                    update.id,
+                    update.fingerprint,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn upload_local_path(&self, id: i64) -> Result<Option<String>> {
