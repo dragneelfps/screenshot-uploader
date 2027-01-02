@@ -455,6 +455,16 @@ impl UploadStore {
         Ok(())
     }
 
+    pub fn mark_account_connected(&self, permission_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE accounts SET auth_status = 'connected', updated_at = ?1 \
+             WHERE permission_id = ?2 AND auth_status <> 'connected'",
+            params![Utc::now().timestamp(), permission_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(

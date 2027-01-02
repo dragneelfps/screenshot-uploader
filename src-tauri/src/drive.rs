@@ -185,6 +185,30 @@ impl DriveClient {
         self
     }
 
+    /// Replaces the cached token with the latest credential stored for this
+    /// key, serialized against any in-flight refresh so a reload cannot
+    /// overwrite a newer refreshed token with stale data.
+    #[cfg(test)]
+    pub(crate) async fn cached_token_for_test(&self) -> OAuthToken {
+        self.token.lock().await.clone()
+    }
+
+    pub async fn sync_token_from_store(&self) -> Result<(), DriveError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let loaded = self
+            .credentials
+            .load_async(&self.credential_key)
+            .await
+            .map_err(|err| DriveError::Transient(format!("load Google credentials: {err}")))?;
+        if let Some(token) = loaded {
+            let mut current = self.token.lock().await;
+            if *current != token {
+                *current = token;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub fn with_endpoints(
         mut self,
@@ -429,6 +453,16 @@ impl DriveClient {
             .map_err(|err| {
                 DriveError::Transient(format!("save refreshed Google credentials: {err}"))
             })?;
+        if let Some(account_id) = self.credential_key.strip_prefix("account:")
+            && !account_id.is_empty()
+            && let Some(store) = &self.store
+            && let Err(err) = store.mark_account_connected(account_id)
+        {
+            tracing::warn!(
+                error = %err,
+                "reset Google account authentication status after token refresh"
+            );
+        }
         Ok(updated.access_token.clone())
     }
 
@@ -1607,6 +1641,8 @@ fn classify_response(status: StatusCode, headers: &HeaderMap, bytes: &[u8]) -> D
             .to_owned();
     }
     let reasons_include = |needle: &str| reasons.iter().any(|reason| reason == needle);
+    let reasons_include_any =
+        |needles: &[&str]| needles.iter().any(|needle| reasons_include(needle));
     let retry_after = parse_retry_after(headers);
     let code = status.as_u16();
     match code {
@@ -1640,6 +1676,27 @@ fn classify_response(status: StatusCode, headers: &HeaderMap, bytes: &[u8]) -> D
             } else if reasons_include("domainPolicy") {
                 DriveError::Blocked(format!(
                     "Google Drive access is blocked by Google Workspace policy: {message}"
+                ))
+            } else if reasons_include_any(&[
+                "insufficientFilePermissions",
+                "appNotAuthorizedToFile",
+            ]) {
+                DriveError::Blocked(format!(
+                    "Google Drive folder access is blocked: {message}. Check that the destination folder is accessible to this Google account or choose another remote root."
+                ))
+            } else if reasons_include_any(&[
+                "myDriveHierarchyDepthLimitExceeded",
+                "numChildrenInNonRootLimitExceeded",
+                "activeItemCreationLimitExceeded",
+                "teamDriveFileLimitExceeded",
+                "teamDriveHierarchyTooDeep",
+                "teamDriveMembershipLimitExceeded",
+                "sharedDriveFileLimitExceeded",
+                "sharedDriveHierarchyTooDeep",
+                "fileLimitExceeded",
+            ]) {
+                DriveError::Blocked(format!(
+                    "Google Drive folder structure limit reached: {message}. Choose a shallower destination folder, change the remote root, or remove folders in Google Drive."
                 ))
             } else {
                 DriveError::Permanent {
@@ -1731,13 +1788,47 @@ mod tests {
             &headers,
             br#"{"error":{"message":"no access","errors":[{"reason":"insufficientFilePermissions"}]}}"#,
         );
-        assert!(matches!(
-            forbidden,
-            DriveError::Permanent {
-                status: Some(403),
-                ..
-            }
-        ));
+        assert!(matches!(forbidden, DriveError::Blocked(_)));
+
+        let unmanaged = classify_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            br#"{"error":{"message":"not authorized","errors":[{"reason":"appNotAuthorizedToFile"}]}}"#,
+        );
+        assert!(matches!(unmanaged, DriveError::Blocked(_)));
+    }
+
+    #[test]
+    fn classifies_structural_folder_limits_as_blocked() {
+        let headers = HeaderMap::new();
+        for reason in [
+            "myDriveHierarchyDepthLimitExceeded",
+            "numChildrenInNonRootLimitExceeded",
+            "activeItemCreationLimitExceeded",
+            "teamDriveFileLimitExceeded",
+            "sharedDriveFileLimitExceeded",
+        ] {
+            let from_errors = classify_response(
+                StatusCode::FORBIDDEN,
+                &headers,
+                format!(r#"{{"error":{{"message":"limit","errors":[{{"reason":"{reason}"}}]}}}}"#)
+                    .as_bytes(),
+            );
+            assert!(
+                matches!(from_errors, DriveError::Blocked(ref message) if message.contains("folder structure limit")),
+                "{reason}: {from_errors:?}"
+            );
+            let from_details = classify_response(
+                StatusCode::FORBIDDEN,
+                &headers,
+                format!(r#"{{"error":{{"message":"limit","details":[{{"reason":"{reason}"}}]}}}}"#)
+                    .as_bytes(),
+            );
+            assert!(
+                matches!(from_details, DriveError::Blocked(ref message) if message.contains("folder structure limit")),
+                "{reason} details: {from_details:?}"
+            );
+        }
     }
 
     #[test]
@@ -2505,6 +2596,85 @@ mod tests {
                 .iter()
                 .any(|request| request.method == "POST" && request.target == "/token")
         );
+    }
+
+    #[tokio::test]
+    async fn shared_client_refreshes_once_for_concurrent_requests() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&refreshes);
+        let (base, _) = spawn_mock(move |request| {
+            if request.method == "POST" && request.target == "/token" {
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                return MockResponse::json(
+                    200,
+                    json!({"access_token": "new-access", "expires_in": 3600}),
+                );
+            }
+            if request.method == "GET" && request.target.starts_with("/drive/v3/about?") {
+                assert_eq!(request.header("authorization"), Some("Bearer new-access"));
+                return MockResponse::json(
+                    200,
+                    json!({
+                        "user": {"emailAddress": "ada@example.com"},
+                        "storageQuota": {"limit": "100", "usage": "10"}
+                    }),
+                );
+            }
+            panic!("unexpected request: {} {}", request.method, request.target);
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(dir.path().join("uploads.db")).unwrap());
+        store
+            .upsert_account(&crate::store::AccountRecord {
+                permission_id: "perm-1".into(),
+                email: "ada@example.com".into(),
+                display_name: "Ada".into(),
+                auth_status: "auth_required".into(),
+                storage_limit: None,
+                storage_usage: None,
+            })
+            .unwrap();
+        let credentials = Arc::new(CredentialStore::new(dir.path().join("tokens")).unwrap());
+        let oauth = ResolvedClient {
+            client_id: "client-id".into(),
+            client_secret: "client-secret".into(),
+            source: "test",
+        };
+        let token = OAuthToken {
+            access_token: "old-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let client = Arc::new(
+            DriveClient::new(
+                Client::new(),
+                oauth,
+                token,
+                "account:perm-1".into(),
+                credentials.clone(),
+            )
+            .with_store(store.clone())
+            .with_endpoints(
+                format!("{base}/drive/v3"),
+                format!("{base}/upload/drive/v3"),
+                format!("{base}/token"),
+            ),
+        );
+        let (first, second) = tokio::join!(client.test(), client.test());
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        assert_eq!(refreshes.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            credentials
+                .load("account:perm-1")
+                .unwrap()
+                .unwrap()
+                .access_token,
+            "new-access"
+        );
+        assert_eq!(store.list_accounts().unwrap()[0].auth_status, "connected");
     }
 
     #[tokio::test]

@@ -27,6 +27,30 @@ const DEBOUNCE: Duration = Duration::from_millis(800);
 const STABILITY_WAIT: Duration = Duration::from_millis(600);
 const SCAN_INTERVAL: Duration = Duration::from_secs(300);
 const WATCH_RETRY: Duration = Duration::from_secs(5);
+const AUTH_REQUIRED_PREFIX: &str = "Google Drive needs to be reconnected:";
+const ACCOUNT_ERROR_PREFIXES: [&str; 8] = [
+    AUTH_REQUIRED_PREFIX,
+    "Google Drive storage is full:",
+    "Google Drive rate limit",
+    "Google Drive daily upload quota",
+    "Google Drive is temporarily",
+    "Google Drive API is not",
+    "Google OAuth client configuration is invalid",
+    "Google Drive access is blocked",
+];
+const DRIVE_ERROR_PREFIXES: [&str; 11] = [
+    AUTH_REQUIRED_PREFIX,
+    "Google Drive storage is full:",
+    "Google Drive rate limit",
+    "Google Drive daily upload quota",
+    "Google Drive is temporarily",
+    "Google Drive rejected the",
+    "Google Drive permission",
+    "Google Drive API is not",
+    "Google Drive access is blocked",
+    "Google Drive folder access is blocked",
+    "Google Drive folder structure limit",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeSnapshot {
@@ -42,11 +66,45 @@ pub struct UploadProgressSnapshot {
     pub bytes_total: u64,
 }
 
+#[derive(Default)]
+struct BreakerState {
+    /// Maps each configured source to its account/credential scope key.
+    scopes: HashMap<String, String>,
+    /// Configs with a loaded Drive provider in the current runtime.
+    loaded: HashSet<String>,
+    /// Account/credential-scoped cooldowns (rate limits, quota, auth, transient).
+    cooldowns: HashMap<String, Instant>,
+    /// Source-scoped cooldowns for folder-specific blocking/configuration errors.
+    source_cooldowns: HashMap<String, Instant>,
+    /// Account/credential-scoped auth-required messages.
+    auth_required: HashMap<String, String>,
+}
+
+impl BreakerState {
+    fn scope_for(&self, config_id: &str) -> String {
+        self.scopes
+            .get(config_id)
+            .cloned()
+            .unwrap_or_else(|| config_id.to_owned())
+    }
+
+    fn configs_in_scope(&self, scope: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .scopes
+            .iter()
+            .filter(|(_, value)| value.as_str() == scope)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
 pub struct Shared {
     pub info: Mutex<RuntimeSnapshot>,
     pub wake: Notify,
     progress: Mutex<HashMap<i64, UploadProgressSnapshot>>,
-    cooldowns: Mutex<HashMap<String, Instant>>,
+    breaker: Mutex<BreakerState>,
 }
 
 impl Shared {
@@ -55,7 +113,7 @@ impl Shared {
             info: Mutex::new(RuntimeSnapshot::default()),
             wake: Notify::new(),
             progress: Mutex::new(HashMap::new()),
-            cooldowns: Mutex::new(HashMap::new()),
+            breaker: Mutex::new(BreakerState::default()),
         }
     }
 
@@ -84,36 +142,123 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    fn set_auth_required(&self, config_id: &str, message: String) {
-        if let Ok(mut info) = self.info.lock() {
-            info.auth_ready.remove(config_id);
-            info.errors.insert(config_id.to_owned(), message);
+    fn set_config_scopes(&self, scopes: HashMap<String, String>, loaded: HashSet<String>) {
+        let mut breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+        breaker.scopes = scopes;
+        breaker.loaded = loaded;
+    }
+
+    fn auth_required_messages(&self) -> HashMap<String, String> {
+        self.breaker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .auth_required
+            .clone()
+    }
+
+    fn scope_config_ids(&self, config_id: &str) -> Vec<String> {
+        let breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+        let scope = breaker.scope_for(config_id);
+        let mut ids = breaker.configs_in_scope(&scope);
+        if !ids.iter().any(|id| id == config_id) {
+            ids.push(config_id.to_owned());
         }
+        ids
+    }
+
+    fn set_auth_required(&self, config_id: &str, message: String) {
+        let (message, ids) = {
+            let mut breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+            let scope = breaker.scope_for(config_id);
+            breaker.auth_required.insert(scope.clone(), message.clone());
+            let mut ids = breaker.configs_in_scope(&scope);
+            if !ids.iter().any(|id| id == config_id) {
+                ids.push(config_id.to_owned());
+            }
+            (message, ids)
+        };
+        if let Ok(mut info) = self.info.lock() {
+            for id in ids {
+                info.auth_ready.remove(&id);
+                info.errors.insert(id, message.clone());
+            }
+        }
+    }
+
+    fn mark_connected(&self, config_id: &str) {
+        let (restored, all_ids) = {
+            let mut breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+            let scope = breaker.scope_for(config_id);
+            breaker.auth_required.remove(&scope);
+            breaker.cooldowns.remove(&scope);
+            breaker.source_cooldowns.remove(config_id);
+            let mut ids = breaker.configs_in_scope(&scope);
+            if !ids.iter().any(|id| id == config_id) {
+                ids.push(config_id.to_owned());
+            }
+            let restored: Vec<String> = ids
+                .iter()
+                .filter(|id| *id == config_id || breaker.loaded.contains(*id))
+                .cloned()
+                .collect();
+            (restored, ids)
+        };
+        if let Ok(mut info) = self.info.lock() {
+            for id in restored {
+                info.auth_ready.insert(id);
+            }
+            info.errors.remove(config_id);
+            for id in all_ids {
+                if id != config_id {
+                    clear_error_with_prefix_locked(&mut info, &id, AUTH_REQUIRED_PREFIX);
+                }
+            }
+        }
+        self.wake.notify_waiters();
     }
 
     fn set_cooldown(&self, config_id: &str, delay: Duration) {
-        if let Ok(mut cooldowns) = self.cooldowns.lock() {
-            cooldowns.insert(config_id.to_owned(), Instant::now() + delay);
-        }
+        let mut breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+        let scope = breaker.scope_for(config_id);
+        breaker.cooldowns.insert(scope, Instant::now() + delay);
+    }
+
+    fn set_source_cooldown(&self, config_id: &str, delay: Duration) {
+        let mut breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+        breaker
+            .source_cooldowns
+            .insert(config_id.to_owned(), Instant::now() + delay);
     }
 
     fn clear_cooldown(&self, config_id: &str) {
-        if let Ok(mut cooldowns) = self.cooldowns.lock() {
-            cooldowns.remove(config_id);
-        }
+        let mut breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
+        let scope = breaker.scope_for(config_id);
+        breaker.cooldowns.remove(&scope);
+        breaker.source_cooldowns.remove(config_id);
     }
 
     fn claimable_config_ids(&self) -> Vec<String> {
-        let Ok(info) = self.info.lock() else {
-            return Vec::new();
-        };
-        let cooldowns = self.cooldowns.lock().unwrap_or_else(|err| err.into_inner());
+        let auth_ready = self
+            .info
+            .lock()
+            .map(|info| info.auth_ready.clone())
+            .unwrap_or_default();
+        let breaker = self.breaker.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
-        let mut ids: Vec<String> = info
-            .auth_ready
-            .iter()
-            .filter(|config_id| cooldowns.get(*config_id).is_none_or(|until| *until <= now))
-            .cloned()
+        let mut ids: Vec<String> = auth_ready
+            .into_iter()
+            .filter(|config_id| {
+                let scope = breaker.scope_for(config_id);
+                !breaker.auth_required.contains_key(&scope)
+                    && breaker
+                        .cooldowns
+                        .get(&scope)
+                        .is_none_or(|until| *until <= now)
+                    && breaker
+                        .source_cooldowns
+                        .get(config_id)
+                        .is_none_or(|until| *until <= now)
+            })
             .collect();
         ids.sort();
         ids
@@ -125,14 +270,19 @@ impl Shared {
         }
     }
 
+    fn set_scope_error(&self, config_id: &str, message: impl Into<String>) {
+        let ids = self.scope_config_ids(config_id);
+        let message = message.into();
+        if let Ok(mut info) = self.info.lock() {
+            for id in ids {
+                info.errors.insert(id, message.clone());
+            }
+        }
+    }
+
     fn clear_error_with_prefix(&self, config_id: &str, prefix: &str) {
-        if let Ok(mut info) = self.info.lock()
-            && info
-                .errors
-                .get(config_id)
-                .is_some_and(|message| message.starts_with(prefix))
-        {
-            info.errors.remove(config_id);
+        if let Ok(mut info) = self.info.lock() {
+            clear_error_with_prefix_locked(&mut info, config_id, prefix);
         }
     }
 
@@ -147,8 +297,19 @@ impl Shared {
     }
 }
 
+fn clear_error_with_prefix_locked(info: &mut RuntimeSnapshot, config_id: &str, prefix: &str) {
+    if info
+        .errors
+        .get(config_id)
+        .is_some_and(|message| message.starts_with(prefix))
+    {
+        info.errors.remove(config_id);
+    }
+}
+
 struct DynamicState {
     providers: HashMap<String, Arc<DriveClient>>,
+    providers_by_key: HashMap<String, Arc<DriveClient>>,
     configs: HashMap<String, Config>,
 }
 
@@ -195,6 +356,7 @@ impl Engine {
             shared: Arc::new(Shared::new()),
             state: Arc::new(RwLock::new(DynamicState {
                 providers: HashMap::new(),
+                providers_by_key: HashMap::new(),
                 configs: HashMap::new(),
             })),
             watchers: AsyncMutex::new(HashMap::new()),
@@ -229,10 +391,10 @@ impl Engine {
         } else if let Ok(client) = &resolved {
             tracing::info!(source = client.source, "Google OAuth client configured");
         }
-        let previous_configs = self
+        let (previous_configs, previous_providers_by_key) = self
             .state
             .read()
-            .map(|state| state.configs.clone())
+            .map(|state| (state.configs.clone(), state.providers_by_key.clone()))
             .unwrap_or_default();
         let previous_auth_ready = self
             .shared
@@ -242,10 +404,19 @@ impl Engine {
             .unwrap_or_default();
 
         let mut providers: HashMap<String, Arc<DriveClient>> = HashMap::new();
+        let mut providers_by_key: HashMap<String, Arc<DriveClient>> = HashMap::new();
+        let mut credential_cache: HashMap<
+            String,
+            Result<Option<crate::credentials::OAuthToken>, String>,
+        > = HashMap::new();
+        let mut config_scopes: HashMap<String, String> = HashMap::new();
+        let mut loaded_ids: HashSet<String> = HashSet::new();
         let mut auth_ready: HashSet<String> = HashSet::new();
         let mut config_errors: Vec<(String, Option<String>)> = Vec::new();
         let mut changed_ids: Vec<String> = Vec::new();
         for cfg in configs {
+            let credential_key = crate::credentials::credential_key_for_config(cfg);
+            config_scopes.insert(cfg.id.clone(), credential_key.clone());
             let unchanged = previous_configs.get(&cfg.id) == Some(cfg);
             if !unchanged {
                 changed_ids.push(cfg.id.clone());
@@ -254,38 +425,76 @@ impl Engine {
             if cfg.enabled {
                 match &resolved {
                     Ok(client) => {
-                        let credential_key = crate::credentials::credential_key_for_config(cfg);
-                        match self.credentials.load_async(&credential_key).await {
+                        let loaded_credentials = if let Some(cached) =
+                            credential_cache.get(&credential_key)
+                        {
+                            cached.clone()
+                        } else {
+                            let loaded = match self.credentials.load_async(&credential_key).await {
+                                Ok(token) => Ok(token),
+                                Err(err) => Err(format!("load Google Drive credentials: {err}")),
+                            };
+                            credential_cache.insert(credential_key.clone(), loaded.clone());
+                            loaded
+                        };
+                        match loaded_credentials {
                             Ok(Some(token)) => {
-                                providers.insert(
-                                    cfg.id.clone(),
+                                let provider = if let Some(existing) =
+                                    providers_by_key.get(&credential_key)
+                                {
+                                    existing.clone()
+                                } else if let Some(existing) =
+                                    previous_providers_by_key.get(&credential_key)
+                                {
+                                    match existing.sync_token_from_store().await {
+                                        Ok(()) => existing.clone(),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "refresh cached Google credentials during reload"
+                                            );
+                                            Arc::new(
+                                                DriveClient::new(
+                                                    self.http.clone(),
+                                                    client.clone(),
+                                                    token,
+                                                    credential_key.clone(),
+                                                    self.credentials.clone(),
+                                                )
+                                                .with_store(self.store.clone()),
+                                            )
+                                        }
+                                    }
+                                } else {
                                     Arc::new(
                                         DriveClient::new(
                                             self.http.clone(),
                                             client.clone(),
                                             token,
-                                            credential_key,
+                                            credential_key.clone(),
                                             self.credentials.clone(),
                                         )
                                         .with_store(self.store.clone()),
-                                    ),
-                                );
+                                    )
+                                };
+                                providers_by_key.insert(credential_key, provider.clone());
+                                providers.insert(cfg.id.clone(), provider);
                                 loaded = true;
                             }
                             Ok(None) => config_errors.push((
                                 cfg.id.clone(),
                                 Some("Google Drive is not connected".into()),
                             )),
-                            Err(err) => config_errors.push((
-                                cfg.id.clone(),
-                                Some(format!("load Google Drive credentials: {err}")),
-                            )),
+                            Err(message) => {
+                                config_errors.push((cfg.id.clone(), Some(message)));
+                            }
                         }
                     }
                     Err(err) => config_errors.push((cfg.id.clone(), Some(err.to_string()))),
                 }
             }
             if loaded {
+                loaded_ids.insert(cfg.id.clone());
                 let ready = if unchanged {
                     previous_auth_ready.contains(&cfg.id)
                 } else {
@@ -299,10 +508,20 @@ impl Engine {
                 }
             }
         }
+        self.shared
+            .set_config_scopes(config_scopes.clone(), loaded_ids);
+        let auth_required = self.shared.auth_required_messages();
+        for (config_id, scope) in &config_scopes {
+            if let Some(message) = auth_required.get(scope) {
+                auth_ready.remove(config_id);
+                config_errors.push((config_id.clone(), Some(message.clone())));
+            }
+        }
         {
             let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
             *state = DynamicState {
                 providers,
+                providers_by_key,
                 configs: configs
                     .iter()
                     .map(|config| (config.id.clone(), config.clone()))
@@ -435,16 +654,20 @@ impl Engine {
     }
 
     pub fn mark_connected(&self, config_id: &str) {
-        if let Ok(mut info) = self.shared.info.lock() {
-            info.auth_ready.insert(config_id.to_owned());
-            info.errors.remove(config_id);
-        }
-        self.shared.wake.notify_waiters();
+        self.shared.mark_connected(config_id);
     }
 
     pub fn clear_cooldown(&self, config_id: &str) {
         self.shared.clear_cooldown(config_id);
         self.shared.wake.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn provider_for_config(&self, config_id: &str) -> Option<Arc<DriveClient>> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|state| state.providers.get(config_id).cloned())
     }
 
     pub async fn shutdown(&self) {
@@ -997,6 +1220,14 @@ async fn process_job(
                 );
             } else {
                 tracing::info!(path = %job.relative_path, config = %job.config_id, "uploaded");
+                if let Some(account_id) = &config.account_id
+                    && let Err(err) = store.mark_account_connected(account_id)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "reset Google account authentication status after upload"
+                    );
+                }
                 clear_drive_error(shared, &job.config_id);
             }
             false
@@ -1013,10 +1244,7 @@ async fn process_job(
             if let Some(account_id) = &config.account_id {
                 let _ = store.set_account_auth_status(account_id, "auth_required");
             }
-            shared.set_auth_required(
-                &job.config_id,
-                format!("Google Drive needs to be reconnected: {message}"),
-            );
+            shared.set_auth_required(&job.config_id, format!("{AUTH_REQUIRED_PREFIX} {message}"));
             tracing::warn!(path = %job.relative_path, error = %message, "upload requires reauthorization");
             false
         }
@@ -1035,7 +1263,7 @@ async fn process_job(
             let next = Utc::now() + delay;
             let _ = store.mark_retry(job, &message, next);
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
-            shared.set_error(&job.config_id, message.clone());
+            shared.set_scope_error(&job.config_id, message.clone());
             tracing::warn!(
                 path = %job.relative_path,
                 attempt = job.attempts,
@@ -1051,7 +1279,7 @@ async fn process_job(
             let next = Utc::now() + delay;
             let _ = store.mark_retry(job, &message, next);
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
-            shared.set_error(&job.config_id, message.clone());
+            shared.set_scope_error(&job.config_id, message.clone());
             tracing::warn!(
                 path = %job.relative_path,
                 next = %next,
@@ -1065,7 +1293,7 @@ async fn process_job(
             let next = Utc::now() + delay;
             let _ = store.mark_retry(job, &message, next);
             shared.set_cooldown(&job.config_id, chrono_to_std(delay));
-            shared.set_error(&job.config_id, message.clone());
+            shared.set_scope_error(&job.config_id, message.clone());
             tracing::warn!(path = %job.relative_path, error = %message, "Google Drive configuration error");
             false
         }
@@ -1073,7 +1301,9 @@ async fn process_job(
             let delay = ChronoDuration::hours(1);
             let next = Utc::now() + delay;
             let _ = store.mark_retry(job, &message, next);
-            shared.set_cooldown(&job.config_id, chrono_to_std(delay));
+            // Folder permission and structure errors are source-specific and
+            // must not stop sibling folders on the same Google account.
+            shared.set_source_cooldown(&job.config_id, chrono_to_std(delay));
             shared.set_error(&job.config_id, message.clone());
             tracing::warn!(path = %job.relative_path, error = %message, "Google Drive access blocked");
             false
@@ -1092,19 +1322,16 @@ async fn process_job(
 }
 
 fn clear_drive_error(shared: &Shared, config_id: &str) {
-    for prefix in [
-        "Google Drive needs to be reconnected:",
-        "Google Drive storage is full:",
-        "Google Drive rate limit",
-        "Google Drive daily upload quota",
-        "Google Drive is temporarily",
-        "Google Drive rejected the",
-        "Google Drive permission",
-        "Google Drive API is not",
-        "Google Drive access is blocked",
-        "Google OAuth client configuration is invalid",
-    ] {
+    for prefix in DRIVE_ERROR_PREFIXES {
         shared.clear_error_with_prefix(config_id, prefix);
+    }
+    for sibling in shared.scope_config_ids(config_id) {
+        if sibling == config_id {
+            continue;
+        }
+        for prefix in ACCOUNT_ERROR_PREFIXES {
+            shared.clear_error_with_prefix(&sibling, prefix);
+        }
     }
 }
 
@@ -1177,6 +1404,405 @@ mod tests {
                 .map(String::as_str),
             Some("reconnect")
         );
+    }
+
+    #[test]
+    fn shared_account_breaker_blocks_siblings_and_reconnect_restores_loaded_configs() {
+        let shared = Shared::new();
+        let scope = "account:perm-1";
+        let mut scopes = HashMap::new();
+        scopes.insert("a".to_owned(), scope.to_owned());
+        scopes.insert("b".to_owned(), scope.to_owned());
+        scopes.insert("c".to_owned(), "cfg-c".to_owned());
+        let loaded = ["a", "b", "c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        shared.set_config_scopes(scopes, loaded);
+        {
+            let mut info = shared.info.lock().unwrap();
+            for id in ["a", "b", "c"] {
+                info.auth_ready.insert(id.to_owned());
+            }
+        }
+        assert_eq!(shared.claimable_config_ids(), vec!["a", "b", "c"]);
+
+        shared.set_cooldown("a", Duration::from_secs(60));
+        assert_eq!(shared.claimable_config_ids(), vec!["c"]);
+        // Clearing the cooldown through any sibling clears the account scope.
+        shared.clear_cooldown("b");
+        assert_eq!(shared.claimable_config_ids(), vec!["a", "b", "c"]);
+
+        shared.set_auth_required("a", format!("{AUTH_REQUIRED_PREFIX} revoked"));
+        assert_eq!(shared.claimable_config_ids(), vec!["c"]);
+        {
+            let info = shared.info.lock().unwrap();
+            assert!(!info.auth_ready.contains("a"));
+            assert!(!info.auth_ready.contains("b"));
+            assert!(info.auth_ready.contains("c"));
+            assert_eq!(
+                info.errors.get("a").map(String::as_str),
+                Some("Google Drive needs to be reconnected: revoked")
+            );
+            assert_eq!(
+                info.errors.get("b").map(String::as_str),
+                Some("Google Drive needs to be reconnected: revoked")
+            );
+        }
+
+        shared.mark_connected("a");
+        assert_eq!(shared.claimable_config_ids(), vec!["a", "b", "c"]);
+        {
+            let info = shared.info.lock().unwrap();
+            assert!(info.auth_ready.contains("a"));
+            assert!(info.auth_ready.contains("b"));
+            assert!(!info.errors.contains_key("a"));
+            assert!(!info.errors.contains_key("b"));
+        }
+
+        // Source-scoped folder blocks only stop the affected folder.
+        shared.set_source_cooldown("a", Duration::from_secs(60));
+        assert_eq!(shared.claimable_config_ids(), vec!["b", "c"]);
+        shared.clear_cooldown("a");
+        assert_eq!(shared.claimable_config_ids(), vec!["a", "b", "c"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_shares_drive_runtime_per_account_and_sees_token_updates() {
+        let root_a = tempdir().unwrap();
+        let root_b = tempdir().unwrap();
+        let root_c = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let now = Utc::now();
+        let token = |access: &str| crate::credentials::OAuthToken {
+            access_token: access.into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: now + ChronoDuration::hours(1),
+        };
+        let account_key = crate::credentials::account_credential_key("perm-1");
+        credentials
+            .save(&account_key, &token("account-access"))
+            .unwrap();
+        credentials.save("c", &token("legacy-access")).unwrap();
+        let make_config = |id: &str, root: &Path, account_id: Option<&str>| Config {
+            id: id.into(),
+            name: id.into(),
+            local_root: root.to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: true,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: account_id.map(str::to_owned),
+            include_existing: true,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        };
+        let config_a = make_config("a", root_a.path(), Some("perm-1"));
+        let config_b = make_config("b", root_b.path(), Some("perm-1"));
+        let config_c = make_config("c", root_c.path(), None);
+        let engine = Engine::new(
+            store,
+            credentials.clone(),
+            Client::new(),
+            state.path().join("steam_games.json"),
+        );
+        let configs = vec![config_a, config_b, config_c];
+        let oauth = GoogleOAuth {
+            client_id: "client-id".into(),
+            client_secret: "client-secret".into(),
+        };
+        engine.reload(&configs, &oauth).await.unwrap();
+        let provider_a = engine.provider_for_config("a").unwrap();
+        let provider_b = engine.provider_for_config("b").unwrap();
+        let provider_c = engine.provider_for_config("c").unwrap();
+        assert!(Arc::ptr_eq(&provider_a, &provider_b));
+        assert!(!Arc::ptr_eq(&provider_a, &provider_c));
+        assert_eq!(
+            provider_a.cached_token_for_test().await.access_token,
+            "account-access"
+        );
+
+        credentials
+            .save(&account_key, &token("refreshed-access"))
+            .unwrap();
+        engine.reload(&configs, &oauth).await.unwrap();
+        let reloaded_a = engine.provider_for_config("a").unwrap();
+        let reloaded_b = engine.provider_for_config("b").unwrap();
+        assert!(Arc::ptr_eq(&provider_a, &reloaded_a));
+        assert!(Arc::ptr_eq(&reloaded_a, &reloaded_b));
+        assert_eq!(
+            reloaded_a.cached_token_for_test().await.access_token,
+            "refreshed-access"
+        );
+        engine.shutdown().await;
+    }
+
+    fn spawn_http_mock<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 8192];
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let mut parts = request.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let target = parts.next().unwrap_or("").to_owned();
+                    recorded.lock().unwrap().push(format!("{method} {target}"));
+                    let (status, body) = handler(&method, &target);
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn process_job_updates_account_auth_status_and_blocks_siblings() {
+        use crate::credentials::{OAuthToken, account_credential_key};
+        use crate::oauth_config::ResolvedClient;
+        use crate::store::AccountRecord;
+        use std::sync::atomic::AtomicBool;
+
+        let fail_token = Arc::new(AtomicBool::new(false));
+        let fail_token_flag = Arc::clone(&fail_token);
+        let (base, _) = spawn_http_mock(move |method, target| {
+            if method == "POST" && target == "/token" {
+                if fail_token_flag.load(Ordering::SeqCst) {
+                    return (
+                        400,
+                        r#"{"error":"invalid_grant","error_description":"revoked"}"#.into(),
+                    );
+                }
+                return (
+                    200,
+                    r#"{"access_token":"new-access","expires_in":3600}"#.into(),
+                );
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files/folder-1") {
+                return (
+                    200,
+                    r#"{"id":"folder-1","mimeType":"application/vnd.google-apps.folder","trashed":false}"#.into(),
+                );
+            }
+            if method == "GET" && target.contains("files/generateIds") {
+                return (200, r#"{"ids":["file-1"]}"#.into());
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files?") {
+                return (200, r#"{"files":[]}"#.into());
+            }
+            if method == "POST" && target.starts_with("/upload/drive/v3/files") {
+                return (
+                    200,
+                    r#"{"id":"file-1","size":"5","md5Checksum":"5d41402abc4b2a76b9719d911017c592","mimeType":"image/png"}"#.into(),
+                );
+            }
+            (404, r#"{"error":{"message":"not found"}}"#.into())
+        });
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = Arc::new(UploadStore::open(state.path().join("uploads.db")).unwrap());
+        let credentials = Arc::new(CredentialStore::new(state.path().join("tokens")).unwrap());
+        let account_id = "perm-1";
+        let key = account_credential_key(account_id);
+        store
+            .upsert_account(&AccountRecord {
+                permission_id: account_id.into(),
+                email: "ada@example.com".into(),
+                display_name: "Ada".into(),
+                auth_status: "auth_required".into(),
+                storage_limit: None,
+                storage_usage: None,
+            })
+            .unwrap();
+        let now = Utc::now();
+        let config = Config {
+            id: "cfg".into(),
+            name: "Test".into(),
+            local_root: root.path().to_string_lossy().into_owned(),
+            provider: crate::config::PROVIDER_GOOGLE_DRIVE.into(),
+            remote_root: "Screenshots".into(),
+            enabled: true,
+            include_extensions: vec![".png".into()],
+            exclude_patterns: vec![],
+            account_id: Some(account_id.into()),
+            include_existing: true,
+            created_at: now,
+            updated_at: now,
+            integration: None,
+        };
+        store
+            .folder_cache_put(&key, "root", "Screenshots", "folder-1")
+            .unwrap();
+        let file = root.path().join("shot.png");
+        std::fs::write(&file, b"hello").unwrap();
+        store
+            .enqueue(
+                "cfg",
+                &file.to_string_lossy(),
+                "shot.png",
+                "fp",
+                "5d41402abc4b2a76b9719d911017c592",
+                account_id,
+                "Screenshots",
+            )
+            .unwrap();
+        let job = store
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        let oauth = ResolvedClient {
+            client_id: "client-id".into(),
+            client_secret: "client-secret".into(),
+            source: "test",
+        };
+        let token = OAuthToken {
+            access_token: "access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+        };
+        let provider = DriveClient::new(
+            Client::new(),
+            oauth.clone(),
+            token,
+            key.clone(),
+            credentials.clone(),
+        )
+        .with_store(store.clone())
+        .with_endpoints(
+            format!("{base}/drive/v3"),
+            format!("{base}/upload/drive/v3"),
+            format!("{base}/token"),
+        );
+        let steam = GameNameResolver::new(Client::new(), state.path().join("steam.json"));
+        let shared = Arc::new(Shared::new());
+        let mut scopes = HashMap::new();
+        scopes.insert("cfg".to_owned(), key.clone());
+        scopes.insert("sib".to_owned(), key.clone());
+        shared.set_config_scopes(
+            scopes,
+            ["cfg", "sib"].into_iter().map(str::to_owned).collect(),
+        );
+        {
+            let mut info = shared.info.lock().unwrap();
+            info.auth_ready.insert("cfg".into());
+            info.auth_ready.insert("sib".into());
+        }
+        let cancel = CancellationToken::new();
+        assert!(!process_job(&store, &provider, &config, &shared, &cancel, &steam, &job).await);
+        assert_eq!(store.stats("cfg").unwrap().uploaded, 1);
+        assert_eq!(
+            store.list_accounts().unwrap()[0].auth_status,
+            "connected",
+            "successful upload resets auth_required"
+        );
+
+        // Revoked refresh token marks the account and blocks sibling sources.
+        fail_token.store(true, Ordering::SeqCst);
+        let file_two = root.path().join("two.png");
+        std::fs::write(&file_two, b"hello").unwrap();
+        store
+            .enqueue(
+                "cfg",
+                &file_two.to_string_lossy(),
+                "two.png",
+                "fp2",
+                "5d41402abc4b2a76b9719d911017c592",
+                account_id,
+                "Screenshots",
+            )
+            .unwrap();
+        let job_two = store
+            .claim_next(&["cfg".into()], Utc::now())
+            .unwrap()
+            .unwrap();
+        let expired = OAuthToken {
+            access_token: "old-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "refresh".into(),
+            expires_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let provider_two = DriveClient::new(Client::new(), oauth, expired, key, credentials)
+            .with_store(store.clone())
+            .with_endpoints(
+                format!("{base}/drive/v3"),
+                format!("{base}/upload/drive/v3"),
+                format!("{base}/token"),
+            );
+        shared.set_config_scopes(
+            {
+                let mut scopes = HashMap::new();
+                scopes.insert("cfg".to_owned(), account_credential_key(account_id));
+                scopes.insert("sib".to_owned(), account_credential_key(account_id));
+                scopes
+            },
+            ["cfg", "sib"].into_iter().map(str::to_owned).collect(),
+        );
+        {
+            let mut info = shared.info.lock().unwrap();
+            info.auth_ready.insert("cfg".into());
+            info.auth_ready.insert("sib".into());
+        }
+        assert!(
+            !process_job(
+                &store,
+                &provider_two,
+                &config,
+                &shared,
+                &cancel,
+                &steam,
+                &job_two
+            )
+            .await
+        );
+        assert_eq!(
+            store.list_accounts().unwrap()[0].auth_status,
+            "auth_required"
+        );
+        assert!(shared.claimable_config_ids().is_empty());
+        {
+            let info = shared.info.lock().unwrap();
+            assert!(!info.auth_ready.contains("cfg"));
+            assert!(!info.auth_ready.contains("sib"));
+            assert!(
+                info.errors
+                    .get("sib")
+                    .is_some_and(|message| message.starts_with(AUTH_REQUIRED_PREFIX))
+            );
+        }
+        shared.mark_connected("sib");
+        assert_eq!(shared.claimable_config_ids(), vec!["cfg", "sib"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

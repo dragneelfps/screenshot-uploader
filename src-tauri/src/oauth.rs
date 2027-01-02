@@ -480,7 +480,8 @@ fn classify_token_error(status: StatusCode, code: &str, text: String) -> OAuthEr
         | "unsupported_grant_type" => OAuthError::ClientConfig(format!(
             "Google OAuth client configuration is invalid: {text}"
         )),
-        _ if status.is_client_error() => OAuthError::AuthRequired(text),
+        // Captive portals, proxies, and other non-token 4xx responses must not
+        // force the user to reconnect their Google account.
         _ => OAuthError::Transient(text),
     }
 }
@@ -506,6 +507,38 @@ mod tests {
         ));
         assert!(matches!(
             classify_token_error(StatusCode::SERVICE_UNAVAILABLE, "", "down".into()),
+            OAuthError::Transient(_)
+        ));
+        for code in [
+            "invalid_client",
+            "unauthorized_client",
+            "invalid_request",
+            "invalid_scope",
+            "unsupported_grant_type",
+        ] {
+            assert!(matches!(
+                classify_token_error(StatusCode::BAD_REQUEST, code, "bad".into()),
+                OAuthError::ClientConfig(_)
+            ));
+        }
+        assert!(matches!(
+            classify_token_error(StatusCode::FORBIDDEN, "", "<html>login</html>".into()),
+            OAuthError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_token_error(
+                StatusCode::BAD_REQUEST,
+                "temporarily_unavailable",
+                "try later".into()
+            ),
+            OAuthError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_token_error(
+                StatusCode::BAD_REQUEST,
+                "",
+                "<html>captive portal</html>".into()
+            ),
             OAuthError::Transient(_)
         ));
     }

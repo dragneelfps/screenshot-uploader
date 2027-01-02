@@ -51,6 +51,9 @@
   }
 
   function accountSecondary(account: AccountView): string {
+    if (account.authStatus === "auth_required") {
+      return "Reconnect required — Google Drive authorization expired";
+    }
     if (account.email && account.displayName && account.displayName !== account.email) {
       return account.displayName;
     }
@@ -71,6 +74,9 @@
   );
   let connectedTargets = $derived(countConnectedTargets(status));
   let legacyConnected = $derived(status.accounts.length === 0 && connectedTargets > 0);
+  let connectedAccounts = $derived(
+    status.accounts.filter((account) => account.authStatus !== "auth_required").length,
+  );
 </script>
 
 <div class="settings-grid">
@@ -82,7 +88,11 @@
           <div class="panel-subtitle">Shared sign-ins used by your folders and integrations.</div>
         </div>
         {#if status.accounts.length > 0}
-          <span class="panel-count">{status.accounts.length} connected</span>
+          <span class="panel-count">
+            {connectedAccounts === status.accounts.length
+              ? `${status.accounts.length} connected`
+              : `${connectedAccounts} of ${status.accounts.length} connected`}
+          </span>
         {:else if legacyConnected}
           <span class="panel-count">Connected</span>
         {/if}
