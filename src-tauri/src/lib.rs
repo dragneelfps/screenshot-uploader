@@ -4,6 +4,7 @@ mod credentials;
 mod drive;
 mod engine;
 mod files;
+mod formats;
 mod gallery;
 mod logging;
 mod nvidia;

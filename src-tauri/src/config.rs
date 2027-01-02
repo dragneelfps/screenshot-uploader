@@ -12,12 +12,7 @@ pub const DEFAULT_STEAM_REMOTE_ROOT: &str = "Steam Screenshots";
 pub const DEFAULT_NVIDIA_REMOTE_ROOT: &str = "NVIDIA Screenshots";
 
 pub fn default_extensions() -> Vec<String> {
-    [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    crate::formats::default_extensions()
 }
 
 fn now() -> DateTime<Utc> {
@@ -232,6 +227,12 @@ impl ConfigStore {
             settings.version = SCHEMA_VERSION;
         }
         for cfg in &mut settings.configurations {
+            cfg.include_extensions = normalize_extensions(&cfg.include_extensions);
+            cfg.include_extensions
+                .retain(|extension| crate::formats::is_supported_extension(extension));
+            if cfg.include_extensions.is_empty() {
+                cfg.include_extensions = default_extensions();
+            }
             normalize_config(cfg).with_context(|| format!("invalid configuration {}", cfg.id))?;
         }
         if settings.steam.remote_root.trim().is_empty() {
@@ -607,7 +608,25 @@ pub fn validate_config(cfg: &Config, check_local_root: bool) -> Result<()> {
     if cfg.include_extensions.is_empty() {
         bail!("at least one file extension is required");
     }
+    validate_extensions(&cfg.include_extensions)?;
     normalize_patterns(&cfg.exclude_patterns)?;
+    Ok(())
+}
+
+pub fn validate_extensions(extensions: &[String]) -> Result<()> {
+    let unsupported: Vec<&str> = extensions
+        .iter()
+        .filter(|extension| !crate::formats::is_supported_extension(extension))
+        .map(String::as_str)
+        .collect();
+    if !unsupported.is_empty() {
+        bail!(
+            "unsupported image extension{}: {}; supported formats: {}",
+            if unsupported.len() == 1 { "" } else { "s" },
+            unsupported.join(", "),
+            crate::formats::supported_format_labels()
+        );
+    }
     Ok(())
 }
 
@@ -698,6 +717,79 @@ mod tests {
         let mut bad = input(root.path());
         bad.exclude_patterns = Some(vec!["[".into()]);
         assert!(store.add(bad).is_err());
+    }
+
+    #[test]
+    fn default_extensions_exclude_heic_and_reject_unsupported_formats() {
+        let defaults = default_extensions();
+        assert!(defaults.contains(&".png".to_owned()));
+        assert!(defaults.contains(&".webp".to_owned()));
+        assert!(defaults.contains(&".tiff".to_owned()));
+        assert!(!defaults.contains(&".heic".to_owned()));
+
+        let root = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let mut store = ConfigStore::open(dir.path().join("config.json")).unwrap();
+
+        let mut with_heic = input(root.path());
+        with_heic.include_extensions = Some(vec![".png".into(), ".heic".into()]);
+        let err = store.add(with_heic).unwrap_err().to_string();
+        assert!(err.contains("unsupported image extension"), "{err}");
+        assert!(err.contains(".heic"), "{err}");
+
+        let mut with_heic = input(root.path());
+        with_heic.include_extensions = Some(vec![".heic".into()]);
+        assert!(store.add(with_heic).is_err());
+    }
+
+    #[test]
+    fn loading_configs_migrates_legacy_heic_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let body = serde_json::json!({
+            "version": 4,
+            "google": {"clientId": "", "clientSecret": ""},
+            "configurations": [
+                {
+                    "id": "mixed",
+                    "name": "Mixed",
+                    "localRoot": root_a.to_string_lossy(),
+                    "provider": "google-drive",
+                    "remoteRoot": "Screenshots",
+                    "enabled": true,
+                    "includeExtensions": [".png", ".heic"],
+                    "excludePatterns": [],
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z"
+                },
+                {
+                    "id": "heic-only",
+                    "name": "HEIC only",
+                    "localRoot": root_b.to_string_lossy(),
+                    "provider": "google-drive",
+                    "remoteRoot": "Screenshots",
+                    "enabled": true,
+                    "includeExtensions": [".heic"],
+                    "excludePatterns": [],
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z"
+                }
+            ],
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+
+        let store = ConfigStore::open(&path).unwrap();
+        let configs = store.configs();
+        assert_eq!(configs[0].include_extensions, vec![".png"]);
+        assert_eq!(
+            configs[1].include_extensions,
+            crate::formats::default_extensions()
+        );
     }
 
     #[test]

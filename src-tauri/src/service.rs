@@ -1118,6 +1118,7 @@ impl Service {
         let defaults = crate::config::default_extensions();
         let extensions =
             crate::config::normalize_extensions(include_extensions.as_deref().unwrap_or(&defaults));
+        crate::config::validate_extensions(&extensions)?;
         let excludes =
             crate::config::normalize_patterns(exclude_patterns.as_deref().unwrap_or_default())?;
         let now = Utc::now();

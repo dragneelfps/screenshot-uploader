@@ -6,7 +6,9 @@
   import Icon from "./Icon.svelte";
   import { filePathStem, formatBytes } from "./ui";
 
-  const DEFAULT_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic"];
+  const DEFAULT_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"];
+  const SUPPORTED_EXTENSIONS = new Set(DEFAULT_EXTENSIONS);
+  const SUPPORTED_FORMAT_LABELS = "PNG, JPEG, GIF, WebP, BMP, and TIFF";
 
   let {
     config = null,
@@ -132,6 +134,11 @@
       .filter(Boolean);
   }
 
+  function normalizeExtension(value: string): string {
+    const lower = value.trim().toLowerCase();
+    return lower.startsWith(".") ? lower : `.${lower}`;
+  }
+
   function splitPatterns(value: string): string[] {
     return value
       .split(/\r?\n/)
@@ -202,6 +209,12 @@
     if (extensionList.length === 0) {
       showAdvanced = true;
       error = "Keep at least one image extension.";
+      return;
+    }
+    const unsupported = extensionList.filter((extension) => !SUPPORTED_EXTENSIONS.has(normalizeExtension(extension)));
+    if (unsupported.length > 0) {
+      showAdvanced = true;
+      error = `Unsupported image format${unsupported.length === 1 ? "" : "s"}: ${unsupported.join(", ")}. Supported formats: ${SUPPORTED_FORMAT_LABELS}.`;
       return;
     }
 
@@ -474,10 +487,12 @@
                   id="config-extensions"
                   class="text-input mono"
                   bind:value={includeText}
-                  placeholder=".png, .jpg, .jpeg, .webp"
+                  placeholder=".png, .jpg, .jpeg, .gif, .webp, .bmp, .tif, .tiff"
                   disabled={saving}
                 />
-                <span class="field-help">Comma or space separated. Defaults to common image formats.</span>
+                <span class="field-help">
+                  Comma or space separated. Supported formats: {SUPPORTED_FORMAT_LABELS}.
+                </span>
               </div>
               <div class="field">
                 <label class="field-label" for="config-exclusions">Exclusions <span class="optional">optional</span></label>

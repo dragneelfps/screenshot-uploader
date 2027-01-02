@@ -174,6 +174,16 @@ pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
         reader.seek(SeekFrom::Start(2)).ok()?;
         return jpeg_dimensions_stream(&mut reader);
     }
+    if crate::formats::format_for_path(path)
+        .is_some_and(|format| format.content_type == "image/tiff")
+    {
+        let reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        let (width, height) = reader.into_dimensions().ok()?;
+        return (width > 0 && height > 0).then_some((width, height));
+    }
     None
 }
 
@@ -650,6 +660,12 @@ mod tests {
         let webp_path = root.path().join("image.webp");
         fs::write(&webp_path, webp).unwrap();
         assert_eq!(image_dimensions(&webp_path), Some((1280, 720)));
+
+        let tiff_path = root.path().join("image.tiff");
+        image::RgbImage::from_pixel(640, 480, image::Rgb([10, 20, 30]))
+            .save(&tiff_path)
+            .unwrap();
+        assert_eq!(image_dimensions(&tiff_path), Some((640, 480)));
 
         let invalid = root.path().join("invalid.png");
         fs::write(&invalid, b"not an image").unwrap();

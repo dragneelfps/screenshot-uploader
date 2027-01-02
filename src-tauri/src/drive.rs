@@ -1446,22 +1446,9 @@ fn file_metadata(
 }
 
 fn mime_type_for_path(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
-        Some("tif" | "tiff") => "image/tiff",
-        Some("heic") => "image/heic",
-        Some("heif") => "image/heif",
-        Some("avif") => "image/avif",
-        _ => "application/octet-stream",
-    }
+    crate::formats::format_for_path(path)
+        .map(|format| format.content_type)
+        .unwrap_or("application/octet-stream")
 }
 
 fn session_http_method(is_update: bool) -> Method {
@@ -1850,7 +1837,14 @@ mod tests {
     fn infers_image_mime_types() {
         assert_eq!(mime_type_for_path(Path::new("shot.PNG")), "image/png");
         assert_eq!(mime_type_for_path(Path::new("shot.jpg")), "image/jpeg");
+        assert_eq!(mime_type_for_path(Path::new("shot.gif")), "image/gif");
         assert_eq!(mime_type_for_path(Path::new("shot.webp")), "image/webp");
+        assert_eq!(mime_type_for_path(Path::new("shot.bmp")), "image/bmp");
+        assert_eq!(mime_type_for_path(Path::new("shot.tif")), "image/tiff");
+        assert_eq!(
+            mime_type_for_path(Path::new("shot.heic")),
+            "application/octet-stream"
+        );
         assert_eq!(
             mime_type_for_path(Path::new("shot.bin")),
             "application/octet-stream"

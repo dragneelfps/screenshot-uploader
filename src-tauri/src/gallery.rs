@@ -22,6 +22,7 @@ const APP_ORIGINS: [&str; 3] = [
 const DEV_ORIGINS: [&str; 2] = ["http://127.0.0.1:1420", "http://localhost:1420"];
 const THUMB_WIDTH: u32 = 640;
 const THUMB_HEIGHT: u32 = 400;
+const THUMB_MAX_DIMENSION: u32 = 16_384;
 const THUMB_CACHE_DIR: &str = "gallery_thumbs";
 pub const THUMBNAIL_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const THUMBNAIL_CACHE_MAX_AGE_DAYS: u64 = 30;
@@ -103,7 +104,7 @@ pub fn asset_response(service: &Service, uri: &Uri, headers: &HeaderMap) -> Resp
         _ => return text_error(StatusCode::NOT_FOUND, "gallery item not found"),
     };
     let path = files::clean_path(Path::new(&local_path));
-    let Some(content_type) = content_type_for(&path) else {
+    let Some(format) = crate::formats::format_for_path(&path) else {
         return text_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported image format",
@@ -112,13 +113,22 @@ pub fn asset_response(service: &Service, uri: &Uri, headers: &HeaderMap) -> Resp
     let wants_thumbnail = uri
         .query()
         .is_some_and(|query| query.split('&').any(|part| part == "thumb=1"));
-    if wants_thumbnail && let Some(bytes) = thumbnail_bytes(service, id, &path) {
-        return image_response(bytes, "image/jpeg");
+    if wants_thumbnail || !format.webview_renderable {
+        // Never fall back to full-resolution original bytes when a thumbnail
+        // cannot be decoded: the browser fallback UI handles the error response
+        // without loading an unrenderable or unexpectedly large file.
+        return match thumbnail_bytes(service, id, &path) {
+            Some(bytes) => image_response(bytes, "image/jpeg"),
+            None => text_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "image preview could not be decoded",
+            ),
+        };
     }
     let Ok(bytes) = fs::read(&path) else {
         return text_error(StatusCode::NOT_FOUND, "image file is unavailable");
     };
-    image_response(bytes, content_type)
+    image_response(bytes, format.content_type)
 }
 
 fn image_response(bytes: Vec<u8>, content_type: &'static str) -> Response<Vec<u8>> {
@@ -148,16 +158,27 @@ fn thumbnail_bytes(service: &Service, id: i64, path: &Path) -> Option<Vec<u8>> {
         return Some(bytes);
     }
 
-    let image = image::open(path).ok()?;
-    let thumbnail = image.thumbnail(THUMB_WIDTH, THUMB_HEIGHT);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMB_MAX_DIMENSION);
+    limits.max_image_height = Some(THUMB_MAX_DIMENSION);
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut reader = reader;
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    // JPEG encoding requires RGB data; alpha/16-bit decoded formats (GIF, WebP,
+    // TIFF, PNG with alpha) must be flattened first.
+    let thumbnail = image.thumbnail(THUMB_WIDTH, THUMB_HEIGHT).to_rgb8();
     let mut bytes = Vec::new();
     let encoder = JpegEncoder::new_with_quality(&mut bytes, 82);
     image::ImageEncoder::write_image(
         encoder,
-        thumbnail.as_bytes(),
+        thumbnail.as_raw(),
         thumbnail.width(),
         thumbnail.height(),
-        thumbnail.color().into(),
+        image::ColorType::Rgb8.into(),
     )
     .ok()?;
 
@@ -349,20 +370,6 @@ fn text_error(status: StatusCode, message: &'static str) -> Response<Vec<u8>> {
         .expect("build gallery error response")
 }
 
-fn content_type_for(path: &Path) -> Option<&'static str> {
-    let extension = path.extension()?.to_string_lossy().to_lowercase();
-    match extension.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        "tif" | "tiff" => Some("image/tiff"),
-        "heic" | "heif" => Some("image/heic"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +463,176 @@ mod tests {
         let decoded = image::load_from_memory(&first).unwrap();
         assert!(decoded.width() <= THUMB_WIDTH);
         assert!(decoded.height() <= THUMB_HEIGHT);
+    }
+
+    #[test]
+    fn creates_jpeg_thumbnails_for_every_supported_format() {
+        let dir = tempdir().unwrap();
+        let service = Service::new(
+            AppPaths::from_roots(dir.path().join("config"), dir.path().join("data")).unwrap(),
+        )
+        .unwrap();
+        for extension in ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"] {
+            let relative = format!("shot.{extension}");
+            let source = dir.path().join(&relative);
+            image::RgbImage::from_fn(320, 200, |x, y| {
+                image::Rgb([(x % 255) as u8, (y % 255) as u8, 90])
+            })
+            .save(&source)
+            .unwrap();
+            service
+                .uploads
+                .enqueue(
+                    "cfg",
+                    source.to_string_lossy().as_ref(),
+                    &relative,
+                    &relative,
+                    "md5",
+                    "",
+                    "Screenshots",
+                )
+                .unwrap();
+            let job_id = service
+                .uploads
+                .gallery_records(100)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.relative_path == relative)
+                .unwrap()
+                .id;
+            let uri = format!("http://gallery.localhost/{job_id}?thumb=1")
+                .parse::<Uri>()
+                .unwrap();
+            let response = asset_response(&service, &uri, &HeaderMap::new());
+            assert_eq!(response.status(), StatusCode::OK, "format {extension}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/jpeg",
+                "format {extension}"
+            );
+            assert!(
+                response.body().starts_with(&[0xFF, 0xD8]),
+                "format {extension}"
+            );
+            let decoded = image::load_from_memory(response.body()).unwrap();
+            assert!(decoded.width() <= THUMB_WIDTH);
+            assert!(decoded.height() <= THUMB_HEIGHT);
+
+            let full_uri = format!("http://gallery.localhost/{job_id}")
+                .parse::<Uri>()
+                .unwrap();
+            let full_response = asset_response(&service, &full_uri, &HeaderMap::new());
+            assert_eq!(full_response.status(), StatusCode::OK);
+            let expected_type = if extension.starts_with("tif") {
+                "image/jpeg"
+            } else {
+                crate::formats::format_for_path(&source)
+                    .unwrap()
+                    .content_type
+            };
+            assert_eq!(
+                full_response.headers().get(header::CONTENT_TYPE).unwrap(),
+                expected_type,
+                "full response format {extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn thumbnail_requests_fail_instead_of_serving_full_originals() {
+        let dir = tempdir().unwrap();
+        let service = Service::new(
+            AppPaths::from_roots(dir.path().join("config"), dir.path().join("data")).unwrap(),
+        )
+        .unwrap();
+
+        let heic = dir.path().join("shot.heic");
+        fs::write(&heic, b"heic-original-bytes").unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                heic.to_string_lossy().as_ref(),
+                "shot.heic",
+                "heic",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let heic_id = service
+            .uploads
+            .gallery_records(100)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.relative_path == "shot.heic")
+            .unwrap()
+            .id;
+        let uri = format!("http://gallery.localhost/{heic_id}?thumb=1")
+            .parse::<Uri>()
+            .unwrap();
+        let response = asset_response(&service, &uri, &HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_ne!(response.body(), b"heic-original-bytes");
+
+        let corrupt = dir.path().join("corrupt.png");
+        fs::write(&corrupt, b"not-a-png").unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                corrupt.to_string_lossy().as_ref(),
+                "corrupt.png",
+                "corrupt",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let corrupt_id = service
+            .uploads
+            .gallery_records(100)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.relative_path == "corrupt.png")
+            .unwrap()
+            .id;
+        let uri = format!("http://gallery.localhost/{corrupt_id}?thumb=1")
+            .parse::<Uri>()
+            .unwrap();
+        let response = asset_response(&service, &uri, &HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.body(), b"image preview could not be decoded");
+
+        let oversized = dir.path().join("wide.png");
+        image::RgbImage::from_pixel(THUMB_MAX_DIMENSION + 1, 1, image::Rgb([1, 2, 3]))
+            .save(&oversized)
+            .unwrap();
+        service
+            .uploads
+            .enqueue(
+                "cfg",
+                oversized.to_string_lossy().as_ref(),
+                "wide.png",
+                "wide",
+                "md5",
+                "",
+                "Screenshots",
+            )
+            .unwrap();
+        let oversized_id = service
+            .uploads
+            .gallery_records(100)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.relative_path == "wide.png")
+            .unwrap()
+            .id;
+        let uri = format!("http://gallery.localhost/{oversized_id}?thumb=1")
+            .parse::<Uri>()
+            .unwrap();
+        let response = asset_response(&service, &uri, &HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[test]
