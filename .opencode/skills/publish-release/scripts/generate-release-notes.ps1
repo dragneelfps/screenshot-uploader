@@ -36,6 +36,118 @@ function Format-Count([int]$Count, [string]$Singular, [string]$Plural) {
     return "$Count $Plural"
 }
 
+# Escape arbitrary commit text for GitHub-flavored Markdown.
+# All ASCII punctuation is backslash-escaped (CommonMark renders these
+# literally), except "@", where a backslash would still produce an active
+# GitHub mention/email autolink. Inserting an inert HTML comment after "@"
+# prevents mentions and email autolinks without changing the rendered text.
+function ConvertTo-MarkdownLiteral([string]$Value) {
+    if ([string]::IsNullOrEmpty($Value)) { return "" }
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '@') {
+            [void]$builder.Append('@<!-- -->')
+        } elseif (
+            ($ch -ge [char]33 -and $ch -le [char]47) -or
+            ($ch -ge [char]58 -and $ch -le [char]64) -or
+            ($ch -ge [char]91 -and $ch -le [char]96) -or
+            ($ch -ge [char]123 -and $ch -le [char]126)
+        ) {
+            [void]$builder.Append('\').Append($ch)
+        } else {
+            [void]$builder.Append($ch)
+        }
+    }
+    return $builder.ToString()
+}
+
+# Resolve contributor GitHub handles for the given commit SHAs. Only handles
+# returned by GitHub are ever emitted; git author names/emails are never used.
+# If the lookup is unavailable or fails, callers omit the Contributors section
+# instead of failing release note generation.
+function Get-GitHubContributors([string]$RepoName, [string[]]$CommitHashes) {
+    $unavailable = [pscustomobject]@{ Succeeded = $false; Logins = @() }
+    try {
+        return Get-GitHubContributorsCore -RepoName $RepoName -CommitHashes $CommitHashes -Unavailable $unavailable
+    } catch {
+        return $unavailable
+    }
+}
+
+function Get-GitHubContributorsCore([string]$RepoName, [string[]]$CommitHashes, $Unavailable) {
+    $unavailable = $Unavailable
+    if (-not $RepoName) { return $unavailable }
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $gh) { return $unavailable }
+
+    $repoParts = @($RepoName -split '/', 2)
+    if ($repoParts.Count -ne 2 -or -not $repoParts[0] -or -not $repoParts[1]) {
+        return $unavailable
+    }
+    $owner = $repoParts[0]
+    $name = $repoParts[1]
+
+    $hashes = @(
+        $CommitHashes |
+            Where-Object { $_ -match '^[0-9a-fA-F]{40,64}$' } |
+            Select-Object -Unique
+    )
+    if ($hashes.Count -eq 0) {
+        return [pscustomobject]@{ Succeeded = $true; Logins = @() }
+    }
+
+    $logins = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $batchSize = 50
+    for ($offset = 0; $offset -lt $hashes.Count; $offset += $batchSize) {
+        $last = [Math]::Min($offset + $batchSize - 1, $hashes.Count - 1)
+        $batch = @($hashes[$offset..$last])
+        $queryLines = [System.Collections.Generic.List[string]]::new()
+        $queryLines.Add("query {")
+        $queryLines.Add("  repository(owner: `"$owner`", name: `"$name`") {")
+        for ($i = 0; $i -lt $batch.Count; $i++) {
+            $queryLines.Add("    c${i}: object(oid: `"$($batch[$i])`") { ... on Commit { author { user { login } } } }")
+        }
+        $queryLines.Add("  }")
+        $queryLines.Add("}")
+        $payload = @{ query = ($queryLines -join "`n") } | ConvertTo-Json -Compress
+        $tempFile = Join-Path ([System.IO.Path]::GetTempPath()) ("su-contributors-" + [guid]::NewGuid().ToString('N') + ".json")
+        try {
+            [System.IO.File]::WriteAllText($tempFile, $payload, [System.Text.UTF8Encoding]::new($false))
+            $result = Invoke-Capture gh @("api", "graphql", "--input", $tempFile)
+        } finally {
+            Remove-Item -Force $tempFile -ErrorAction SilentlyContinue
+        }
+        if ($result.ExitCode -ne 0) { return $unavailable }
+        $responseText = ($result.Output -join "`n").Trim()
+        if (-not $responseText) { return $unavailable }
+        try {
+            $response = $responseText | ConvertFrom-Json
+        } catch {
+            return $unavailable
+        }
+        if ($response.PSObject.Properties.Name -contains "errors" -and $null -ne $response.errors -and @($response.errors).Count -gt 0) {
+            return $unavailable
+        }
+        if (-not $response.data -or -not $response.data.repository) { return $unavailable }
+        $repoNode = $response.data.repository
+        for ($i = 0; $i -lt $batch.Count; $i++) {
+            $prop = $repoNode.PSObject.Properties["c$i"]
+            if (-not $prop -or -not $prop.Value) { continue }
+            $entry = $prop.Value
+            if (-not $entry.author -or -not $entry.author.user) { continue }
+            $login = [string]$entry.author.user.login
+            if ($login -and $login -match '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$') {
+                [void]$logins.Add($login)
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Succeeded = $true
+        Logins    = @($logins | Sort-Object)
+    }
+}
+
 foreach ($command in @("git", "node")) {
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
         Write-Host "Required command not found: $command" -ForegroundColor Red
@@ -150,7 +262,9 @@ try {
     $repoUrl = if ($Repo) { "$serverUrl/$Repo" } else { $null }
 
     $range = if ($previousTag) { "$previousTag..$toCommit" } else { $toCommit }
-    $format = "%H%x1f%h%x1f%s%x1f%an"
+    # Never read author names or emails from git; contributors are resolved
+    # separately to GitHub logins, and omitted if that lookup is unavailable.
+    $format = "%H%x1f%h%x1f%s"
     $logResult = Invoke-Capture git @("log", "--no-merges", "--format=$format", $range)
     if ($logResult.ExitCode -ne 0) {
         Write-Host "Could not read commits for $range." -ForegroundColor Red
@@ -162,12 +276,11 @@ try {
         $text = ($line -join "").Trim()
         if (-not $text) { continue }
         $parts = $text -split [char]0x1f
-        if ($parts.Length -lt 4) { continue }
+        if ($parts.Length -lt 3) { continue }
         $commits += [pscustomobject]@{
             Hash    = $parts[0]
             Short   = $parts[1]
             Subject = $parts[2]
-            Author  = $parts[3]
         }
     }
 
@@ -179,6 +292,8 @@ try {
         }
         exit 1
     }
+
+    $contributors = Get-GitHubContributors -RepoName $Repo -CommitHashes @($commits | ForEach-Object { $_.Hash })
 
     $categoryOrder = @(
         "Features",
@@ -220,7 +335,6 @@ try {
             Scope       = $scope
             Description = $description
             Hash        = $commit.Hash
-            Author      = $commit.Author
         })
     }
 
@@ -254,19 +368,19 @@ try {
         $lines.Add("### $name")
         $lines.Add("")
         foreach ($item in $items) {
-            $scopeText = if ($item.Scope) { "**$($item.Scope):** " } else { "" }
+            $scopeText = if ($item.Scope) { "**$(ConvertTo-MarkdownLiteral $item.Scope):** " } else { "" }
+            $descriptionText = ConvertTo-MarkdownLiteral $item.Description
             $commitLink = if ($repoUrl) { " ([$($item.Short)]($repoUrl/commit/$($item.Hash)))" } else { " ($($item.Short))" }
-            $lines.Add("- $scopeText$($item.Description)$commitLink")
+            $lines.Add("- $scopeText$descriptionText$commitLink")
         }
         $lines.Add("")
     }
 
-    $contributors = @($commits | ForEach-Object { $_.Author } | Sort-Object -Unique)
-    if ($contributors.Count -gt 0) {
+    if ($contributors.Succeeded -and $contributors.Logins.Count -gt 0) {
         $lines.Add("### Contributors")
         $lines.Add("")
-        foreach ($contributor in $contributors) {
-            $lines.Add("- $contributor")
+        foreach ($login in $contributors.Logins) {
+            $lines.Add("- $login")
         }
         $lines.Add("")
     }

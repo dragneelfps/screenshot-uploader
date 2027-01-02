@@ -122,6 +122,17 @@ $env:SU_DATA_DIR = "$env:TEMP\su-test\data"
 
 Start hidden in the tray with `--background`.
 
+### Commit privacy
+
+Contributors should keep personal email addresses out of commits: enable **Keep my email addresses private** (and optionally **Block command line pushes that expose my email**) in GitHub email settings, and commit with a GitHub noreply address. For a clone of this repository, configure a repository-local identity (this changes only `.git/config`, not global Git settings):
+
+```powershell
+git config --local user.name "dragneelfps"
+git config --local user.email "23515791+dragneelfps@users.noreply.github.com"
+```
+
+`.mailmap` maps legacy author name/email variants to the maintainer's GitHub handle and noreply address so tools such as `git log` and `git shortlog` display the public identity. It only affects display: it does not erase raw author names or emails already recorded in Git history. Removing those from history would require rewriting history, force-pushing, and rewriting published tags, so it is intentionally not done. Release notes list contributors only by GitHub handles resolved through the GitHub API and never print raw git author names or emails.
+
 ## Privacy
 
 Screenshot Uploader has no telemetry, analytics, ads, or crash uploads. Privacy-relevant controls live in **Settings**: automatic GitHub update checks (on by default), opt-in online Steam Store name lookup (off by default), clear cached thumbnails, clear upload history, and account revocation.

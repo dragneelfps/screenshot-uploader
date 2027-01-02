@@ -12,7 +12,7 @@ Publishes a Windows release of Screenshot Uploader by validating the repository,
 Run all commands from the repository root on Windows.
 
 - `scripts/validate-release.ps1` — read-only release preflight. Accepts optional `-Version 0.3.0` and `-Repo owner/name`; defaults to the version in `package.json` and the repository detected by `gh`.
-- `scripts/generate-release-notes.ps1` — builds the release summary from commits between the previous merged `v*` tag that has a published GitHub Release and the target ref. A tag left by a failed release is not counted as the previous release; if the GitHub Release list cannot be queried it falls back to the newest merged tag. Used by the preflight, the publish preview, and the release GitHub Action. Supports `-Version`, `-ToRef`, `-OutputPath`, and `-Repo`. Without `-OutputPath` it prints Markdown to stdout.
+- `scripts/generate-release-notes.ps1` — builds the release summary from commits between the previous merged `v*` tag that has a published GitHub Release and the target ref. A tag left by a failed release is not counted as the previous release; if the GitHub Release list cannot be queried it falls back to the newest merged tag. Commit subjects and scopes are escaped as literal Markdown, and contributors are resolved to GitHub handles through the GitHub CLI/API (omitted if the lookup is unavailable) rather than read from git author names or emails. Used by the preflight, the publish preview, and the release GitHub Action. Supports `-Version`, `-ToRef`, `-OutputPath`, and `-Repo`. Without `-OutputPath` it prints Markdown to stdout.
 - `scripts/publish-release.ps1` — re-runs the full preflight, previews the generated release summary, and is dry-run by default. With `-Execute`, creates an annotated tag and pushes only that tag without force.
 
 ## Guardrails
@@ -71,7 +71,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.opencode\skills\publish-r
 
 Without `-Execute`, this re-runs validation, prints the generated Markdown release summary, and prints the version/repository without creating or pushing anything.
 
-The summary is generated from `git log --no-merges` between the previous merged `v*` tag with a published GitHub Release and `HEAD`. Commits are grouped into Features, Fixes, Performance, Refactoring, Documentation, Tests, Build and CI, and Other Changes using their Conventional Commit prefix. It includes short commit links, contributors, and a compare link. If there is no previous published release, the whole history is summarized as the initial release.
+The summary is generated from `git log --no-merges` between the previous merged `v*` tag with a published GitHub Release and `HEAD`. Commits are grouped into Features, Fixes, Performance, Refactoring, Documentation, Tests, Build and CI, and Other Changes using their Conventional Commit prefix. It includes short commit links, GitHub contributor handles when they can be resolved, and a compare link. If there is no previous published release, the whole history is summarized as the initial release.
 
 To preview only the summary, run:
 
@@ -167,4 +167,4 @@ gh run view <run-id> --repo <owner/repo> --log-failed
 gh release list --repo <owner/repo> --limit 10
 ```
 
-Repository: `dragneelfps/screenshot-uploader` (private). Default branch: `main`. Release workflow: `.github/workflows/release.yml`.
+Repository: `dragneelfps/screenshot-uploader` (public). Default branch: `main`. Release workflow: `.github/workflows/release.yml`.
